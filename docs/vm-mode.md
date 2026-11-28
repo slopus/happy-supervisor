@@ -412,14 +412,15 @@ Phase 1 reports whether the node can boot a VM, and with what (node-info.md, `vm
 ```json
 "vm": {
   "available": true,
-  "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor", "version": "55.0" },
+  "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor" },
   "kernel": "/opt/kata/share/kata-containers/vmlinux-6.18.62-211"
 }
 ```
 
 It is checked at every collection. The checks are Linux, `/dev/kvm` answering
-`KVM_GET_API_VERSION` = 12, a static supervisor binary, the VMM's `--version`, and the kernel
-being an ELF `vmlinux`. `reason` names the first that failed. The node finds the VMM on `PATH`,
+`KVM_GET_API_VERSION` = 12, a static supervisor binary, an executable VMM, and the kernel being
+an ELF `vmlinux`. The probe only looks and spawns nothing, so a hung VMM can never stall a
+collection. `reason` names the first that failed. The node finds the VMM on `PATH`,
 then at Kata's path, and the kernel at Kata's path. Phase 2 adds `mke2fs`, `maxVcpus`,
 `maxMemoryBytes`, and the node's own `--vm-vmm <path>` and `--vm-kernel <path>`, which are never
 the control plane's to set. Phase 10 adds `hostLimits`. Booting a probe VM would cost about a

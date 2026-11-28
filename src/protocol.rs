@@ -1781,8 +1781,6 @@ pub enum VmInfo {
 pub struct VmmInfo {
     pub kind: VmmKind,
     pub path: String,
-    /// What `--version` printed, without the program's name and the `v`: `55.0`.
-    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2405,7 +2403,7 @@ mod tests {
         let mut json = node_info_json();
         json["vm"] = json!({
             "available": true,
-            "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor", "version": "55.0" },
+            "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor" },
             "kernel": "/opt/kata/share/kata-containers/vmlinux-6.18.62-211"
         });
         let parsed: NodeInfo = round_trip(json);
@@ -2414,8 +2412,7 @@ mod tests {
             Some(VmInfo::Available {
                 vmm: VmmInfo {
                     kind: VmmKind::CloudHypervisor,
-                    path: "/opt/kata/bin/cloud-hypervisor".to_string(),
-                    version: "55.0".to_string()
+                    path: "/opt/kata/bin/cloud-hypervisor".to_string()
                 },
                 kernel: "/opt/kata/share/kata-containers/vmlinux-6.18.62-211".to_string()
             })

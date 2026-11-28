@@ -32,20 +32,19 @@ pub const KATA_KERNEL: &str = "/opt/kata/share/kata-containers/vmlinux.container
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     pub vmm: PathBuf,
-    pub vmm_version: String,
     /// Canonical, so NodeInfo names the kernel that boots, not Kata's symlink to it.
     pub kernel: PathBuf,
 }
 
 /// NodeInfo `vm` (node-info.md): whether this node can boot VMs, checked at every collection.
-/// Cheap: it opens `/dev/kvm` and runs `cloud-hypervisor --version`, and boots nothing.
+/// It only looks: it opens `/dev/kvm`, reads ELF headers and file modes, and runs nothing, so a
+/// collection never waits on the VMM. A broken VMM shows at its first boot.
 pub fn probe() -> VmInfo {
     match host() {
         Ok(host) => VmInfo::Available {
             vmm: crate::protocol::VmmInfo {
                 kind: crate::protocol::VmmKind::CloudHypervisor,
                 path: host.vmm.display().to_string(),
-                version: host.vmm_version,
             },
             kernel: host.kernel.display().to_string(),
         },
@@ -67,11 +66,10 @@ pub fn host() -> Result<Host, String> {
 }
 
 impl Host {
-    /// The VMM, `cloud-hypervisor` on `PATH` or else Kata's, and Kata's guest kernel. Checks
-    /// neither KVM nor the guest binary.
+    /// The VMM, an executable `cloud-hypervisor` on `PATH` or else Kata's, and Kata's guest
+    /// kernel. Runs neither, and checks neither KVM nor the guest binary.
     pub fn find() -> Result<Host, String> {
-        let vmm = find_vmm()?;
-        let vmm_version = vmm_version(&vmm)?;
+        let vmm = find_vmm(std::env::var_os("PATH"), Path::new(KATA_VMM))?;
         let kernel = std::fs::canonicalize(KATA_KERNEL)
             .map_err(|err| format!("the guest kernel {KATA_KERNEL} is missing: {err}"))?;
         if !is_elf(&kernel) {
@@ -80,22 +78,8 @@ impl Host {
                 kernel.display()
             ));
         }
-        Ok(Host {
-            vmm,
-            vmm_version,
-            kernel,
-        })
+        Ok(Host { vmm, kernel })
     }
-}
-
-#[cfg(target_os = "linux")]
-fn vmm_version(vmm: &Path) -> Result<String, String> {
-    vmm::version(vmm)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn vmm_version(_: &Path) -> Result<String, String> {
-    Err("VM mode needs Linux with KVM".to_string())
 }
 
 /// `/dev/kvm` opens read-write and speaks KVM API 12, the only version Linux has had.
@@ -129,21 +113,37 @@ pub fn kvm() -> Result<(), String> {
     Err("VM mode needs Linux with KVM".to_string())
 }
 
-/// `cloud-hypervisor` on `PATH`, else Kata's.
-fn find_vmm() -> Result<PathBuf, String> {
-    let on_path = std::env::var_os("PATH").and_then(|path| {
+/// An executable `cloud-hypervisor` in an absolute directory of `path`, else `kata`, looked at
+/// and never run.
+fn find_vmm(path: Option<std::ffi::OsString>, kata: &Path) -> Result<PathBuf, String> {
+    let on_path = path.and_then(|path| {
         std::env::split_paths(&path)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("cloud-hypervisor"))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| executable(candidate))
     });
     on_path
-        .or_else(|| {
-            Path::new(KATA_VMM)
-                .is_file()
-                .then(|| PathBuf::from(KATA_VMM))
+        .or_else(|| executable(kata).then(|| kata.to_path_buf()))
+        .ok_or_else(|| {
+            format!(
+                "cloud-hypervisor is neither on PATH nor at {}, as an executable file",
+                kata.display()
+            )
         })
-        .ok_or_else(|| format!("cloud-hypervisor is neither on PATH nor at {KATA_VMM}"))
+}
+
+/// A regular file, following symlinks, with an execute bit.
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// A guest runs the host's own binary on a kernel with no libraries, so it must be static, as
@@ -239,6 +239,51 @@ mod tests {
                 script.display()
             ))
         );
+    }
+
+    /// The VMM is found by looking, never by running it: a stand-in that would leave a mark if
+    /// it ran leaves none, and a file without an execute bit is passed over.
+    #[cfg(unix)]
+    #[test]
+    fn the_vmm_is_found_without_running_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, bin, kata) = (
+            dir.path().join("plain"),
+            dir.path().join("bin"),
+            dir.path().join("kata"),
+        );
+        for sub in [&plain, &bin, &kata] {
+            std::fs::create_dir(sub).unwrap();
+        }
+        let mark = dir.path().join("ran");
+        let script = format!("#!/bin/sh\ntouch {}\n", mark.display());
+        let not_executable = plain.join("cloud-hypervisor");
+        std::fs::write(&not_executable, &script).unwrap();
+        std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let stand_in = bin.join("cloud-hypervisor");
+        std::fs::write(&stand_in, &script).unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kata_vmm = kata.join("cloud-hypervisor");
+        let path = std::env::join_paths([Path::new("relative"), &plain, &bin]).unwrap();
+
+        assert_eq!(find_vmm(Some(path), &kata_vmm), Ok(stand_in.clone()));
+        assert!(!mark.exists(), "finding the VMM ran it");
+
+        let only_plain = std::env::join_paths([&plain]).unwrap();
+        assert_eq!(
+            find_vmm(Some(only_plain.clone()), &kata_vmm),
+            Err(format!(
+                "cloud-hypervisor is neither on PATH nor at {}, as an executable file",
+                kata_vmm.display()
+            ))
+        );
+        std::fs::copy(&stand_in, &kata_vmm).unwrap();
+        std::fs::set_permissions(&kata_vmm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_vmm(Some(only_plain), &kata_vmm), Ok(kata_vmm.clone()));
+        assert_eq!(find_vmm(None, &kata_vmm), Ok(kata_vmm));
+        assert!(!mark.exists(), "finding the VMM ran it");
     }
 
     /// The test harness is a dynamic glibc build on Linux, unless built for musl.

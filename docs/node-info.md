@@ -220,18 +220,19 @@ names it. Its fields travel as text (api.md, Key registry).
 ### `vm`
 
 Whether this node can boot VMs (vm-mode.md), with the VMM and guest kernel it would use. It is
-checked at every collection, cheaply: the node opens `/dev/kvm` and runs the VMM's `--version`,
-and boots nothing.
+checked at every collection, by looking only: the node opens `/dev/kvm` and reads file headers
+and modes. It runs nothing, not even the VMM's `--version`, so a collection never waits on the
+VMM, and a broken VMM shows at its first boot.
 
 ```json
-{ "available": true, "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor", "version": "55.0" }, "kernel": "/opt/kata/share/kata-containers/vmlinux-6.18.62-211" }
+{ "available": true, "vmm": { "kind": "cloud-hypervisor", "path": "/opt/kata/bin/cloud-hypervisor" }, "kernel": "/opt/kata/share/kata-containers/vmlinux-6.18.62-211" }
 ```
 
 | Field | Type | Meaning |
 |---|---|---|
 | `available` | bool | Every check below passed. |
 | `reason` | string | When unavailable: the first check that failed, in one sentence. |
-| `vmm` | object | When available: `kind` (`"cloud-hypervisor"`), `path`, and `version`, what `--version` printed after the `v` (`"55.0"`). |
+| `vmm` | object | When available: `kind` (`"cloud-hypervisor"`) and `path`. |
 | `kernel` | string | When available: the guest kernel's path, with symlinks resolved. |
 
 The checks, in order:
@@ -241,8 +242,8 @@ The checks, in order:
 3. The running binary is static. A guest runs this same binary as its init, on a kernel with no
    libraries, as the Linux releases are built. A dynamically linked build, such as a `cargo
    build` for glibc, is unavailable.
-4. `cloud-hypervisor` on the supervisor's `PATH`, else Kata's `/opt/kata/bin/cloud-hypervisor`,
-   runs and prints `cloud-hypervisor v<version>`.
+4. An executable `cloud-hypervisor` (a regular file with an execute bit) in an absolute
+   directory of the supervisor's `PATH`, else Kata's `/opt/kata/bin/cloud-hypervisor`.
 5. Kata's guest kernel, `/opt/kata/share/kata-containers/vmlinux.container`, exists and is an
    uncompressed ELF `vmlinux`.
 

@@ -134,33 +134,6 @@ impl Drop for Process {
     }
 }
 
-/// What `<vmm> --version` printed, as `55.0` for `cloud-hypervisor v55.0`.
-pub fn version(vmm: &Path) -> Result<String, String> {
-    let output = Command::new(vmm)
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("{} cannot run: {err}", vmm.display()))?;
-    let printed = String::from_utf8_lossy(&output.stdout);
-    parse_version(&printed).ok_or_else(|| {
-        format!(
-            "{} --version printed {:?}, not cloud-hypervisor's version",
-            vmm.display(),
-            printed.trim()
-        )
-    })
-}
-
-fn parse_version(printed: &str) -> Option<String> {
-    let version = printed
-        .trim()
-        .strip_prefix("cloud-hypervisor v")?
-        .split_whitespace()
-        .next()?;
-    Some(version.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,19 +185,5 @@ mod tests {
             ]
             .map(OsString::from)
         );
-    }
-
-    #[test]
-    fn versions() {
-        assert_eq!(
-            parse_version("cloud-hypervisor v55.0\n"),
-            Some("55.0".to_string())
-        );
-        assert_eq!(
-            parse_version("cloud-hypervisor v48.0-12-gabc dirty"),
-            Some("48.0-12-gabc".to_string())
-        );
-        assert_eq!(parse_version("firecracker v1.9.0"), None);
-        assert_eq!(parse_version(""), None);
     }
 }

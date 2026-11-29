@@ -228,3 +228,10 @@ triggers and `release.yml` do.
   that account, its npm prefix (and what it installed there), its profile script and its cron and
   at deny lines, so the automatic update moves it; a sudo `install.sh` does the same. macOS keeps
   Homebrew's owner where Homebrew is, since `brew` refuses root. Windows has none.
+* **0.2.14.** `node.monitor` answers a live system monitor sample: CPU overall and per core,
+  load, frequency and temperature, memory, GPUs, the disks with their I/O rates, the 300 busiest
+  processes by name only, and the last 60 samples. The first request starts sampling every 2 s;
+  it stops 60 s after the last one. Earlier versions answer it as unsupported. On Linux the
+  sandbox allows stream and seqpacket socket pairs without `unixSockets`, so cargo, rustc's
+  linker, Node's `spawnSync` and `fork`, and `asyncio.run` work; datagram pairs and
+  `socket(AF_UNIX)` stay refused.

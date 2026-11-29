@@ -212,18 +212,38 @@ impl ExecManager {
         self.inner.reserve(&exec_id, memory_reserved)?;
         let inner = self.inner.clone();
         let runtime = tokio::runtime::Handle::current();
-        // Spawning and registering run to completion on a blocking thread, so a cancelled
-        // caller cannot leave a process running unregistered.
-        let started = tokio::task::spawn_blocking(move || {
-            let result = inner.launch(params, &confinement, proxy, user.as_deref(), &runtime);
-            if result.is_err() {
-                inner.fail(&exec_id);
-            }
-            result.map(|pid| ExecStartResult { exec_id, pid })
-        });
+        // The process is spawned on the thread that then waits for it, which lives as long as
+        // it does: bubblewrap's `--die-with-parent` kills the sandbox when the thread that
+        // forked it exits (`PR_SET_PDEATHSIG` follows the thread, not the process), and a
+        // blocking-pool thread exits once idle for 10 s. Spawning and registering run to
+        // completion there, so a cancelled caller cannot leave a process running unregistered.
+        let (sent, started) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("exec-wait".to_string())
+            .spawn({
+                let inner = inner.clone();
+                let exec_id = exec_id.clone();
+                move || match inner.launch(params, &confinement, proxy, user.as_deref(), &runtime) {
+                    Ok((pid, waiter, child)) => {
+                        let _ = sent.send(Ok(ExecStartResult { exec_id, pid }));
+                        waiter.run(child);
+                    }
+                    Err(err) => {
+                        inner.fail(&exec_id);
+                        let _ = sent.send(Err(err));
+                    }
+                }
+            });
+        if let Err(err) = thread {
+            inner.fail(&exec_id);
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("exec.start failed: {err}"),
+            ));
+        }
         started
             .await
-            .map_err(|err| Error::new(ErrorKind::Io, format!("exec.start failed: {err}")))?
+            .map_err(|_| Error::new(ErrorKind::Io, "exec.start failed: its thread stopped"))?
     }
 
     /// How `tcp.open` reaches the ports of `exec_id`: `not_found` unless it is running,
@@ -483,7 +503,8 @@ impl Inner {
         }
     }
 
-    /// Spawns the process and registers it as running. Returns its pid. Blocking.
+    /// Spawns the process and registers it as running. Returns its pid, and what waits for it,
+    /// for the calling thread to run. Blocking.
     fn launch(
         self: &Arc<Self>,
         params: ExecStartParams,
@@ -491,7 +512,7 @@ impl Inner {
         proxy: Option<CommandProxy>,
         workload: Option<&Workload>,
         runtime: &tokio::runtime::Handle,
-    ) -> Result<u32> {
+    ) -> Result<(u32, Waiter, Child)> {
         let ExecStartParams {
             exec_id,
             argv,
@@ -633,13 +654,6 @@ impl Inner {
             readers,
             cgroup,
         };
-        if let Err(err) = std::thread::Builder::new()
-            .name("exec-wait".to_string())
-            .spawn(move || waiter.run(child))
-        {
-            let _ = tree.signal(KillSignal::Kill);
-            return Err(err.into());
-        }
         let entry = table
             .execs
             .get_mut(&exec_id)
@@ -669,7 +683,7 @@ impl Inner {
             _placeholders: placeholders,
             tunnel,
         });
-        Ok(pid)
+        Ok((pid, waiter, child))
     }
 
     /// Applies a timeout's action, if the process it was set for still runs.

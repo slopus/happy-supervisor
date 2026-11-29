@@ -752,6 +752,42 @@ async fn a_sandboxed_command_runs_through_the_helper() {
     assert!(!state.path().join("x.log").exists());
 }
 
+/// A sandboxed command outlives the thread that started it. bubblewrap's `--die-with-parent`
+/// kills the sandbox when the thread that forked it exits, and the runtime retires an idle
+/// blocking thread (after 10 s by default, here at once), so a command spawned on one was killed
+/// soon after its start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_command_outlives_the_thread_that_started_it() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_keep_alive(Duration::from_millis(1))
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        happy_supervisor::helper::set_exe(env!("CARGO_BIN_EXE_happy-supervisor").into());
+        let sandbox = happy_supervisor::sandbox::probe();
+        sandbox.require_available().expect("Linux must sandbox");
+        let mut node = Node::new();
+        let state = tempfile::tempdir().unwrap();
+        let policy = allow_list(
+            sandbox.baseline_read.clone(),
+            Vec::<String>::new(),
+            false,
+            false,
+        );
+        let resolved = ResolvedPolicy::resolve(&policy, state.path()).unwrap();
+        node.start_with(
+            sh("kept", "sleep 1; echo kept"),
+            Confinement::Sandboxed(resolved),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node.exit("kept").await.exit, ExitStatus::Exited { code: 0 });
+        assert_eq!(node.streamed("kept", Stream::Stdout), "kept\n");
+    });
+}
+
 /// A bind the sandbox refuses (`localBind: false`) is reported as `net.bindDenied`, before the
 /// exit of the process that asked for it.
 #[cfg(target_os = "linux")]

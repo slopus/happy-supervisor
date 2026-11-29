@@ -184,6 +184,10 @@ Every command, raw or sandboxed, is its own process group (Unix, `setsid` in the
 `KILL_ON_JOB_CLOSE` (Windows). Kill and timeout signal the whole group. When the supervisor exits
 normally it kills every running group.
 
+Each command is spawned on the thread that then waits for it and lives until it exits, never on
+a pooled thread: bubblewrap's `--die-with-parent` (`PR_SET_PDEATHSIG`) follows the thread that
+forked it, so a sandboxed command would be killed when the pool retired that thread.
+
 The supervisor waits for every child it starts. Processes whose parent exits are reparented to
 PID 1, which the host's init is, but a container's entry point may be the supervisor itself.
 bubblewrap's own init, PID 1 of the sandbox, outlives the bubblewrap the supervisor waits for by a

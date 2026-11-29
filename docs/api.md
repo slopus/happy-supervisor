@@ -410,7 +410,7 @@ it, each side sends through **lanes** and splits large messages into **parts**.
 | `stream:<streamId>` | every `proxy.*` and `tcp.*` message of that stream |
 | `msg:<id>` | a command not covered above, alone (for example `fs.write` with 16 MiB) |
 | `reply:<commandId>` | the reply to such a command (for example a large `fs.read` result) |
-| `control` | `node.*` commands, their replies, and `node.ready`. Always small. |
+| `control` | `node.*` commands, their replies, and `node.ready`. Small: the largest, a `node.monitor` reply, is at most about 64 KiB. |
 
 A reply goes in the lane of its command when the command has an entity lane (an `exec.write`
 reply travels in `exec:<execId>`, a `tcp.open` reply in `stream:<streamId>`). Otherwise it gets its
@@ -597,6 +597,83 @@ sandboxing replies to sandboxed commands with `sandbox_unavailable`. It never fa
 ### `node.info`
 
 Params `{}`. Result: a freshly collected NodeInfo (node-info.md).
+
+### `node.monitor`
+
+Params `{}`. Result: a live sample of the machine, for a system monitor. NodeInfo is inventory;
+this is what the machine is doing now.
+
+```json
+{
+  "sampledAt": 1795918035483, "intervalMs": 2000,
+  "host": { "hostname": "build-box-3", "platform": "linux", "arch": "x64", "osName": "Debian GNU/Linux 13", "uptimeSeconds": 97630 },
+  "cpu": {
+    "model": "AMD EPYC 9654 96-Core Processor", "logicalCores": 4, "usagePercent": 31.4,
+    "perCoreUsagePercent": [12.5, 80.2, 20.0, 13.1], "loadAverage": [1.25, 0.98, 0.7],
+    "speedMhz": 3700, "temperatureCelsius": 48.5
+  },
+  "memory": {
+    "totalBytes": 134217728000, "usedBytes": 41943040000, "availableBytes": 92274688000,
+    "cachedBytes": 52428800000, "swapTotalBytes": 0, "swapUsedBytes": 0
+  },
+  "gpus": [
+    { "name": "NVIDIA L4", "vendor": "nvidia", "usagePercent": 37.0, "memoryTotalBytes": 24152899584, "memoryUsedBytes": 1352663040, "temperatureCelsius": 41.0, "powerWatts": 27.85 }
+  ],
+  "disks": [
+    { "mountPoint": "/", "device": "/dev/nvme0n1p2", "fileSystem": "ext4", "totalBytes": 1000000000000, "usedBytes": 600000000000, "availableBytes": 400000000000 }
+  ],
+  "diskIo": { "readBytesPerSecond": 1048576, "writeBytesPerSecond": 524288 },
+  "processes": {
+    "total": 412, "threads": 1287,
+    "items": [
+      { "pid": 4242, "parentPid": 1, "name": "cargo", "user": "me", "state": "running", "cpuPercent": 180.5, "memoryBytes": 734003200, "threads": 17, "startedAt": 1795917000000 },
+      { "pid": 77, "name": "kworker/0:1", "state": "idle", "cpuPercent": 0.0, "memoryBytes": 0, "startedAt": 1795820000000 }
+    ]
+  },
+  "history": [
+    { "sampledAt": 1795918033481, "cpuPercent": 29.8, "memoryUsedBytes": 41900000000, "gpuPercent": 35.0, "diskReadBytesPerSecond": 0, "diskWriteBytesPerSecond": 4096 },
+    { "sampledAt": 1795918035483, "cpuPercent": 31.4, "memoryUsedBytes": 41943040000, "gpuPercent": 37.0, "diskReadBytesPerSecond": 1048576, "diskWriteBytesPerSecond": 524288 }
+  ]
+}
+```
+
+A field the machine cannot report is absent (null). Times are milliseconds since the Unix epoch.
+
+* **Sampling.** The node samples only while it is watched. The first `node.monitor` starts a
+  sampler, which takes two readings 400 ms apart (CPU usage is the change between two), so that
+  reply comes in about half a second. It then samples every `intervalMs` and keeps the last 60
+  points in `history`, oldest first, the last one being this sample. A request returns the latest
+  sample, at most `intervalMs` old. After 60 s without a request the sampler stops and drops its
+  history, so the next request starts again from one point.
+* **`host`.** `platform` is `linux`, `darwin` or `win32` and `arch` is `x64` or `arm64`, as Node's
+  `process.platform` and `process.arch` name them. `arch` is the machine's (NodeInfo `os.arch`).
+  `osName` is NodeInfo's `os.name` and `os.version`.
+* **`cpu`.** Percentages have one decimal. `loadAverage` is over 1, 5 and 15 minutes, absent on
+  Windows. `speedMhz` is the cores' average current frequency. `temperatureCelsius` is the
+  hottest CPU sensor (Linux hwmon, macOS SMC), absent on Windows.
+* **`memory`.** `usedBytes` is `totalBytes` less `availableBytes`, which counts reclaimable cache
+  as available. `cachedBytes` is the page cache, on Linux only. Swap is the page file on Windows.
+* **`gpus`.** NodeInfo's `gpus` with live readings. NVIDIA GPUs (Linux and Windows) have all
+  fields from `nvidia-smi`. On macOS, `usagePercent` comes from `ioreg`. Other GPUs have only the
+  name, vendor and `memoryTotalBytes`. GPUs are read every `intervalMs` on a thread of their own,
+  cut off after 1.5 s, and a sample carries the latest reading, so a slow tool delays nothing.
+* **`disks`.** NodeInfo's disks, with the `device` they are on. `usedBytes` is `totalBytes` less
+  `availableBytes`, so it includes blocks reserved for root. `diskIo` is what these disks read and
+  wrote per second since the previous sample, a device counted once. It is absent when no disk
+  has counters (ZFS on Linux).
+* **`processes`.** `total` counts every process, `threads` every thread (Linux only).
+  `items` lists at most 300, the busiest by `cpuPercent` and then `memoryBytes`. A process is
+  only its `name`, never its arguments or environment, which can hold secrets. `cpuPercent` is
+  of one core, so a busy multithreaded process goes past 100. `memoryBytes` is resident memory.
+  `state` is `running`, `sleeping`, `stopped`, `zombie`, `idle` or `other`, absent on Windows.
+  `threads` is on Linux only. `user` is absent when the account has no name.
+* **`history`.** `cpuPercent` is `cpu.usagePercent`, `gpuPercent` the busiest GPU's
+  `usagePercent`, and the disk rates `diskIo`'s.
+
+A reading that fails leaves its fields absent, and never fails the command. The reply is
+usually a few KiB and at most about 64 KiB, with 300 processes. A node older than `node.monitor`
+replies `unknown_kind`. `node.monitor` and its fields are newer than the key registry, so they
+travel as text, like `net.bindDenied`.
 
 ### `node.update`
 
@@ -1104,6 +1181,7 @@ session, `node.ready` goes first.
 | Memory log | 1 MiB default, 16 MiB max per process, 256 MiB per node |
 | File log | 64 MiB default, 1 GiB max per process |
 | Watches | 64 |
+| `node.monitor` processes | 300 listed, all counted |
 | Outgoing queue, droppable messages | 16 MiB |
 | Outgoing queue, everything else | 64 MiB, then the session is lost |
 

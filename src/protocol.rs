@@ -308,6 +308,7 @@ fn tagged(kind: &str, body: Value) -> Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandKind {
     NodeInfo,
+    NodeMonitor,
     NodeUpdate,
     NodeUpgrade,
     ExecStart,
@@ -329,8 +330,9 @@ pub enum CommandKind {
 }
 
 impl CommandKind {
-    pub const ALL: [CommandKind; 19] = [
+    pub const ALL: [CommandKind; 20] = [
         CommandKind::NodeInfo,
+        CommandKind::NodeMonitor,
         CommandKind::NodeUpdate,
         CommandKind::NodeUpgrade,
         CommandKind::ExecStart,
@@ -354,6 +356,7 @@ impl CommandKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             CommandKind::NodeInfo => "node.info",
+            CommandKind::NodeMonitor => "node.monitor",
             CommandKind::NodeUpdate => "node.update",
             CommandKind::NodeUpgrade => "node.upgrade",
             CommandKind::ExecStart => "exec.start",
@@ -726,6 +729,199 @@ pub struct NodeReady {
     pub previous_session: Option<SessionId>,
     pub execs: Vec<ExecSummary>,
     pub watches: Vec<WatchId>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// System monitor (api.md, `node.monitor`)
+
+/// `node.monitor`'s result: one live reading of the machine. An absent field is one this
+/// machine cannot report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMonitorSample {
+    /// Milliseconds since the Unix epoch.
+    pub sampled_at: u64,
+    /// How often the node samples while it is watched.
+    pub interval_ms: u64,
+    pub host: MonitorHost,
+    pub cpu: MonitorCpu,
+    pub memory: MonitorMemory,
+    pub gpus: Vec<MonitorGpu>,
+    pub disks: Vec<MonitorDisk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_io: Option<MonitorDiskIo>,
+    pub processes: MonitorProcesses,
+    /// Oldest first, at most [`MONITOR_HISTORY_POINTS`], the last one this sample.
+    pub history: Vec<MonitorHistoryPoint>,
+}
+
+/// The most points a `node.monitor` sample's `history` holds.
+pub const MONITOR_HISTORY_POINTS: usize = 60;
+
+/// The most processes a `node.monitor` sample's `processes.items` lists.
+pub const MONITOR_PROCESS_ITEMS: usize = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorHost {
+    pub hostname: String,
+    pub platform: MonitorPlatform,
+    pub arch: MonitorArch,
+    /// The OS's name and version, such as `Debian GNU/Linux 13` or `macOS 15.1`.
+    pub os_name: String,
+    pub uptime_seconds: u64,
+}
+
+/// The OS, named as Node's `process.platform` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorPlatform {
+    #[serde(rename = "linux")]
+    Linux,
+    #[serde(rename = "darwin")]
+    Darwin,
+    #[serde(rename = "win32")]
+    Win32,
+}
+
+/// The machine's architecture, named as Node's `process.arch` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorArch {
+    #[serde(rename = "x64")]
+    X64,
+    #[serde(rename = "arm64")]
+    Arm64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorCpu {
+    pub model: String,
+    pub logical_cores: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_core_usage_percent: Option<Vec<f64>>,
+    /// Over 1, 5 and 15 minutes. Windows has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_average: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mhz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorMemory {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_used_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorGpu {
+    pub name: String,
+    pub vendor: GpuVendor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_watts: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorDisk {
+    pub mount_point: String,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_system: Option<String>,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// What the listed disks read and wrote per second since the previous sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorDiskIo {
+    pub read_bytes_per_second: u64,
+    pub write_bytes_per_second: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProcesses {
+    /// Every process, including those `items` leaves out.
+    pub total: u32,
+    /// Every thread of every process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
+    /// The busiest processes, by CPU and then memory.
+    pub items: Vec<MonitorProcess>,
+}
+
+/// A process by its name alone: its arguments and environment can hold secrets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProcess {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ProcessState>,
+    /// Percent of one core, so a busy multithreaded process goes past 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    /// Resident memory.
+    pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// Milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessState {
+    Running,
+    Sleeping,
+    Stopped,
+    Zombie,
+    Idle,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorHistoryPoint {
+    pub sampled_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    pub memory_used_bytes: u64,
+    /// The busiest GPU's usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes_per_second: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_bytes_per_second: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2021,6 +2217,38 @@ mod tests {
         "target",
         "restarts",
         "lastExit",
+        // node.monitor
+        "sampledAt",
+        "intervalMs",
+        "platform",
+        "osName",
+        "uptimeSeconds",
+        "usagePercent",
+        "perCoreUsagePercent",
+        "loadAverage",
+        "speedMhz",
+        "temperatureCelsius",
+        "usedBytes",
+        "cachedBytes",
+        "swapUsedBytes",
+        "memoryTotalBytes",
+        "memoryUsedBytes",
+        "powerWatts",
+        "device",
+        "diskIo",
+        "readBytesPerSecond",
+        "writeBytesPerSecond",
+        "total",
+        "threads",
+        "items",
+        "parentPid",
+        "user",
+        "cpuPercent",
+        "startedAt",
+        "history",
+        "gpuPercent",
+        "diskReadBytesPerSecond",
+        "diskWriteBytesPerSecond",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -3026,6 +3254,105 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn node_monitor() {
+        assert_eq!(round_trip::<Empty>(json!({})), Empty {});
+        let sample: SystemMonitorSample = round_trip(json!({
+          "sampledAt": 1795918035483u64, "intervalMs": 2000,
+          "host": { "hostname": "build-box-3", "platform": "linux", "arch": "x64", "osName": "Debian GNU/Linux 13", "uptimeSeconds": 97630 },
+          "cpu": {
+            "model": "AMD EPYC 9654 96-Core Processor", "logicalCores": 4, "usagePercent": 31.4,
+            "perCoreUsagePercent": [12.5, 80.2, 20.0, 13.1], "loadAverage": [1.25, 0.98, 0.7],
+            "speedMhz": 3700, "temperatureCelsius": 48.5
+          },
+          "memory": {
+            "totalBytes": 134217728000u64, "usedBytes": 41943040000u64, "availableBytes": 92274688000u64,
+            "cachedBytes": 52428800000u64, "swapTotalBytes": 0, "swapUsedBytes": 0
+          },
+          "gpus": [
+            { "name": "NVIDIA L4", "vendor": "nvidia", "usagePercent": 37.0, "memoryTotalBytes": 24152899584u64, "memoryUsedBytes": 1352663040u64, "temperatureCelsius": 41.0, "powerWatts": 27.85 }
+          ],
+          "disks": [
+            { "mountPoint": "/", "device": "/dev/nvme0n1p2", "fileSystem": "ext4", "totalBytes": 1000000000000u64, "usedBytes": 600000000000u64, "availableBytes": 400000000000u64 }
+          ],
+          "diskIo": { "readBytesPerSecond": 1048576, "writeBytesPerSecond": 524288 },
+          "processes": {
+            "total": 412, "threads": 1287,
+            "items": [
+              { "pid": 4242, "parentPid": 1, "name": "cargo", "user": "me", "state": "running", "cpuPercent": 180.5, "memoryBytes": 734003200, "threads": 17, "startedAt": 1795917000000u64 },
+              { "pid": 77, "name": "kworker/0:1", "state": "idle", "cpuPercent": 0.0, "memoryBytes": 0, "startedAt": 1795820000000u64 }
+            ]
+          },
+          "history": [
+            { "sampledAt": 1795918033481u64, "cpuPercent": 29.8, "memoryUsedBytes": 41900000000u64, "gpuPercent": 35.0, "diskReadBytesPerSecond": 0, "diskWriteBytesPerSecond": 4096 },
+            { "sampledAt": 1795918035483u64, "cpuPercent": 31.4, "memoryUsedBytes": 41943040000u64, "gpuPercent": 37.0, "diskReadBytesPerSecond": 1048576, "diskWriteBytesPerSecond": 524288 }
+          ]
+        }));
+        assert_eq!(
+            sample.host,
+            MonitorHost {
+                hostname: "build-box-3".into(),
+                platform: MonitorPlatform::Linux,
+                arch: MonitorArch::X64,
+                os_name: "Debian GNU/Linux 13".into(),
+                uptime_seconds: 97630,
+            }
+        );
+        assert_eq!(sample.cpu.load_average, Some([1.25, 0.98, 0.7]));
+        assert_eq!(sample.gpus[0].vendor, GpuVendor::Nvidia);
+        assert_eq!(
+            sample.processes.items[1],
+            MonitorProcess {
+                pid: 77,
+                parent_pid: None,
+                name: "kworker/0:1".into(),
+                user: None,
+                state: Some(ProcessState::Idle),
+                cpu_percent: Some(0.0),
+                memory_bytes: 0,
+                threads: None,
+                started_at: Some(1795820000000),
+            }
+        );
+        assert_eq!(sample.history[1].gpu_percent, Some(37.0));
+
+        // What a Windows node cannot report is absent.
+        let windows: SystemMonitorSample = round_trip(json!({
+          "sampledAt": 1795918035483u64, "intervalMs": 2000,
+          "host": { "hostname": "win-1", "platform": "win32", "arch": "arm64", "osName": "Windows 11 Pro 10.0.26100", "uptimeSeconds": 60 },
+          "cpu": { "model": "Snapdragon X Elite", "logicalCores": 12, "usagePercent": 5.0, "perCoreUsagePercent": [5.0] },
+          "memory": { "totalBytes": 34359738368u64, "usedBytes": 1, "availableBytes": 2 },
+          "gpus": [],
+          "disks": [ { "mountPoint": "C:\\", "device": "", "totalBytes": 3, "usedBytes": 1, "availableBytes": 2 } ],
+          "processes": { "total": 1, "items": [ { "pid": 4, "name": "System", "memoryBytes": 0 } ] },
+          "history": [ { "sampledAt": 1795918035483u64, "memoryUsedBytes": 1 } ]
+        }));
+        assert_eq!(
+            (
+                windows.cpu.load_average,
+                windows.disk_io,
+                windows.processes.threads
+            ),
+            (None, None, None)
+        );
+        assert_eq!(windows.host.platform, MonitorPlatform::Win32);
+        for state in ["running", "sleeping", "stopped", "zombie", "other"] {
+            let process: MonitorProcess =
+                round_trip(json!({ "pid": 1, "name": "init", "state": state, "memoryBytes": 0 }));
+            assert!(process.state.is_some());
+        }
+        assert!(
+            rejects::<MonitorProcess>(
+                json!({ "pid": 1, "name": "init", "state": "dead", "memoryBytes": 0 })
+            )
+            .contains("unknown variant `dead`")
+        );
+        assert!(
+            rejects::<MonitorHost>(json!({ "hostname": "h", "platform": "macos", "arch": "x64", "osName": "", "uptimeSeconds": 0 }))
+                .contains("unknown variant `macos`")
+        );
     }
 
     #[test]

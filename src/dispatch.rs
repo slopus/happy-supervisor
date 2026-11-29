@@ -19,8 +19,8 @@ use crate::protocol::{
     Access, CommandKind, Empty, ExecId, ExecKillParams, ExecListResult, ExecLogParams,
     ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams, FsMkdirParams, FsPathParams,
     FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams, NodeInfo, NodeUpdate, NodeUpgrade,
-    ProxyMessage, ProxySpec, SandboxInfo, TcpMessage, TcpOpenParams, Value, WatchId,
-    WatchStartParams, WatchStopParams, WithAccess,
+    ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample, TcpMessage, TcpOpenParams, Value,
+    WatchId, WatchStartParams, WatchStopParams, WithAccess,
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
@@ -43,6 +43,7 @@ pub struct Node {
     watch: WatchManager,
     proxy: ProxyManager,
     tunnels: TunnelManager,
+    monitor: Arc<crate::node_info::Monitor>,
     /// Names the next directory under `private/net` for an isolated exec's proxy sockets.
     net_dirs: AtomicU64,
 }
@@ -96,6 +97,7 @@ impl Node {
             watch: WatchManager::new(outbox),
             tunnels: TunnelManager::new(&proxy),
             proxy,
+            monitor: Arc::new(crate::node_info::Monitor::new()),
             net_dirs: AtomicU64::new(0),
         }
     }
@@ -115,6 +117,14 @@ impl Node {
         })
         .await
         .map_err(|err| Error::new(ErrorKind::Io, format!("node info collection failed: {err}")))
+    }
+
+    /// A live sample of the machine (api.md, `node.monitor`).
+    pub async fn monitor(&self) -> Result<SystemMonitorSample> {
+        let monitor = self.monitor.clone();
+        tokio::task::spawn_blocking(move || monitor.sample())
+            .await
+            .map_err(|err| Error::new(ErrorKind::Io, format!("system monitor failed: {err}")))?
     }
 
     /// The processes and watches a new session's `node.ready` lists, with fresh NodeInfo. The
@@ -357,6 +367,10 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             let Empty {} = parse(params)?;
             to_value(node.info().await?)
         }
+        CommandKind::NodeMonitor => {
+            let Empty {} = parse(params)?;
+            to_value(node.monitor().await?)
+        }
         CommandKind::NodeUpdate => {
             node.update(parse(params)?).await?;
             to_value(Empty {})
@@ -576,6 +590,13 @@ mod tests {
             err,
             Error::invalid_params("node.update needs nodeToken, endpoint or both")
         );
+    }
+
+    #[tokio::test]
+    async fn node_monitor_replies_with_a_sample() {
+        let sample = call("node.monitor", json!({})).await.unwrap();
+        let sample: SystemMonitorSample = crate::wire::from_value(sample).unwrap();
+        assert_eq!((sample.interval_ms, sample.history.len()), (2000, 1));
     }
 
     #[tokio::test]

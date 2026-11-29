@@ -50,6 +50,7 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `boot` (the channel to happy-supervisor-boot when it started `run`, boot.md: `attach` reads its status from stdin, `status` for NodeInfo `boot`, `statuses` for `node.boot`, `upgrade` and `connected` write to stdout, `closed` when stdin ends, and on Linux `pid` for the cgroup handoff) | `boot` | scaffold |
 | `system_account` (Linux: `remove` takes away `happy-system`, the account 0.2.12 and earlier ran system access as, with its processes, home, npm prefix, profile script and `cron.deny` and `at.deny` lines, when system access moves to root: `identity::enable_system`, and `identity::upgrade_system` as the service starts) | `system_account` | scaffold |
 | `node_info::collect(installation_id, name, &SandboxInfo, &Identity) -> NodeInfo` | `node_info/*` | node-info track |
+| `node_info::Monitor` (`node.monitor`: `sample() -> SystemMonitorSample`, from a sampler thread the first request starts and 60 s without one stops) | `node_info/monitor` | node-info track |
 | `Node`, `dispatch(&Node, kind, body) -> Option<Result<Value>>`: a reply for every command kind, `None` for a `proxy.*` or `tcp.*` stream message | `dispatch` | scaffold wires kinds to the functions above |
 
 `dispatch` is the command boundary. It parses bodies into the `protocol` types, which validate

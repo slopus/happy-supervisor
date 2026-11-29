@@ -1,13 +1,15 @@
 //! NodeInfo collection (docs/node-info.md). Each platform module reads how its OS describes
 //! itself (os, arch, disks), `gpu` finds display adapters, and sysinfo supplies the CPU, memory
-//! and hostname. Parsers are pure functions over captured text, compiled on every platform under
-//! `cfg(test)` so their fixtures run everywhere.
+//! and hostname. `monitor` samples the same machine live for `node.monitor` (api.md). Parsers
+//! are pure functions over captured text, compiled on every platform under `cfg(test)` so their
+//! fixtures run everywhere.
 
 mod gpu;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+mod monitor;
 #[cfg(any(windows, test))]
 mod windows;
 
@@ -28,6 +30,8 @@ use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 use crate::identity::Identity;
 use crate::protocol::{Arch, CpuInfo, MemoryInfo, NodeInfo, SandboxInfo};
+
+pub use monitor::Monitor;
 
 /// The cutoff for every external probe (`nvidia-smi`, `system_profiler`, PowerShell).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -118,6 +122,11 @@ fn binary_arch() -> Arch {
 /// Runs `program` and returns its stdout when it exits successfully within [`PROBE_TIMEOUT`].
 /// A program missing from `PATH`, failing, printing non-UTF-8 or running too long yields `None`.
 fn probe_output(program: &str, args: &[&str]) -> Option<String> {
+    probe_output_within(program, args, PROBE_TIMEOUT)
+}
+
+/// [`probe_output`] with another cutoff.
+fn probe_output_within(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -133,7 +142,7 @@ fn probe_output(program: &str, args: &[&str]) -> Option<String> {
         let read = stdout.read_to_end(&mut out);
         let _ = sender.send(read.map(|_| out));
     });
-    let out = receiver.recv_timeout(PROBE_TIMEOUT);
+    let out = receiver.recv_timeout(timeout);
     if out.is_err() {
         let _ = child.kill();
     }

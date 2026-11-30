@@ -93,6 +93,11 @@ to run boot, and the old binary is replaced by the script. `install.sh --uninsta
 `$env:HAPPY_UNINSTALL='1'`) removes it, with boot and its directory. `HAPPY_SUPERVISOR_VERSION`
 pins a release and `HAPPY_INSTALL_BASE` serves releases from elsewhere.
 
+On Linux and macOS, run `install.sh` with a fresh join URL and token in the same install scope
+to switch links without uninstalling. The installer asks for confirmation on the terminal, even
+when piped into `sh`. See [the re-link contract](../docs/install.md#re-linking-on-linux-and-macos)
+for headless callers.
+
 ## Releasing
 
 Push a change to `VERSION` to `main`. `.github/workflows/release.yml` then:
@@ -152,6 +157,8 @@ exists. Commits between releases do not bump `VERSION`, since a bump on `main` i
 release; a binary built from them reports `VERSION` only if built as a release, which only the
 triggers and `release.yml` do.
 
+* **Unreleased.** On Linux and macOS, `install.sh` can re-link an existing installation after
+  confirmation, without uninstalling or losing the existing link if the new join fails.
 * **0.2.0-linux.1.** The first release from this repository. On Windows the sandbox's install
   record is now version 2 (accounts pooled per network profile): run `install.ps1` again, or
   `happy-supervisor install-sandbox` as an administrator, on every Windows node; it deletes the

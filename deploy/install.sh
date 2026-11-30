@@ -34,6 +34,8 @@
 # a sudo upgrade enables system access too, unless --no-system, and on Linux moves it from
 # happy-system, the account 0.2.12 and earlier used, to root, removing that account and its npm
 # prefix (the service does the same as it starts, so an automatic update moves it too).
+# With a fresh token, confirm on the terminal to re-link without uninstalling. Headless callers
+# must obtain confirmation before retrying with HAPPY_CONFIRM_RELINK=1 (docs/install.md).
 # Uninstall (removes the service, its state, the binary and, for a system install, the
 # happy-workload user and on Linux what 0.2.12 and earlier made for happy-system):
 #
@@ -66,6 +68,23 @@ fail() {
   echo "happy-supervisor install: $*" >&2
   exit 1
 }
+
+# fd 3 is the controlling terminal, even when stdin is the installer itself (curl | sh).
+prompt_relink() (
+  terminal=$(stty -g <&3) || exit 4
+  trap 'stty "$terminal" <&3; printf "\n" >&3' 0
+  trap 'exit 1' HUP INT TERM
+  # Read a single key without echoing it or letting Ctrl-C interrupt terminal restoration.
+  stty -echo -icanon -isig min 1 time 0 <&3 || exit 4
+  printf '%s\n%s' \
+    'This computer is already linked. Re-linking replaces its current connection and gives the new account the same access to this computer. Local files stay in place.' \
+    'Re-link this computer? [Enter/Y to confirm, Esc/Ctrl-C/N to cancel] ' >&3 || exit 4
+  key=$(dd bs=1 count=1 <&3 2>/dev/null | od -An -t u1 | tr -d '[:space:]')
+  case "$key" in
+    10 | 13 | 89 | 121) exit 0 ;; # Enter, CR, Y, y
+    *) exit 1 ;;
+  esac
+)
 
 case "$(uname -s)" in
   Linux) os=linux ;;
@@ -118,10 +137,18 @@ service_stop() {
     launchctl unload "$UNIT" 2>/dev/null || true
   fi
 }
+service_stop_for_relink() {
+  # A running supervisor can still write its old credentials. Don't replace them until it stops.
+  if [ "$os" = linux ]; then
+    units stop happy-supervisor || [ "$(units show -p ActiveState --value happy-supervisor)" = inactive ]
+  else
+    launchctl unload "$UNIT" 2>/dev/null || ! launchctl list "$LABEL" >/dev/null 2>&1
+  fi
+}
 service_start() {
   if [ "$os" = linux ]; then
-    units daemon-reload
-    units enable happy-supervisor
+    units daemon-reload || return
+    units enable happy-supervisor || return
     units restart happy-supervisor
   else
     launchctl load -w "$UNIT"
@@ -184,15 +211,33 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
-# A joined computer has credentials; running this again upgrades it.
+# A joined computer has credentials; running this again upgrades or re-links it.
 upgrade=
+relink=
 if [ -f "$STATE/private/credentials.json" ]; then
-  [ -z "${HAPPY_JOIN_TOKEN:-}" ] || fail "this computer has already joined; run this without HAPPY_JOIN_TOKEN to upgrade it, or with --uninstall first to join again"
-  if [ ! -x "$BIN" ] || [ ! -f "$UNIT" ]; then
-    fail "an upgrade needs the installed binary ($BIN) and service ($UNIT)"
+  if [ -z "${HAPPY_JOIN_TOKEN:-}" ]; then
+    if [ ! -x "$BIN" ] || [ ! -f "$UNIT" ]; then
+      fail "an upgrade needs the installed binary ($BIN) and service ($UNIT)"
+    fi
+    upgrade=1
+  else
+    if [ "${HAPPY_CONFIRM_RELINK:-}" != 1 ]; then
+      answer=4
+      { prompt_relink && answer=0 || answer=$?; } 2>/dev/null 3<>/dev/tty || :
+      case "$answer" in
+        0) ;;
+        1) fail "re-link canceled; the existing link is unchanged" ;;
+        *)
+          echo 'HAPPY_RELINK_REQUIRED' >&2
+          echo 'happy-supervisor install: this computer has already joined; run interactively to confirm re-linking, or without HAPPY_JOIN_TOKEN to upgrade it' >&2
+          exit 4
+          ;;
+      esac
+    fi
+    relink=1
   fi
-  upgrade=1
-else
+fi
+if [ -z "$upgrade" ]; then
   : "${HAPPY_JOIN_URL:?set HAPPY_JOIN_URL to the join URL the control plane gave you (https://...)}"
   : "${HAPPY_JOIN_TOKEN:?set HAPPY_JOIN_TOKEN to the join token the control plane gave you}"
 fi
@@ -205,7 +250,7 @@ fi
 
 # Linux: bubblewrap, and user namespaces it may create. Checked before anything is downloaded.
 bwrap=
-if [ "$os" = linux ] && [ -z "$upgrade" ]; then
+if [ "$os" = linux ] && [ -z "$upgrade$relink" ]; then
   bwrap=$(command -v bwrap || true)
   if [ -z "$bwrap" ]; then
     [ -n "$root" ] || fail "sandboxed commands need bubblewrap, which is not installed and which an install without sudo cannot add: install the bubblewrap package, or run this with sudo"
@@ -258,7 +303,12 @@ else
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' 0
+relink_state=
+cleanup() {
+  if [ -n "$relink_state" ]; then rm -rf "$relink_state"; fi
+  rm -rf "$work"
+}
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 version="${HAPPY_SUPERVISOR_VERSION:-}"
@@ -382,19 +432,57 @@ PLIST
 }
 
 # Verified: only now does anything reach a system path, or the user's own.
-if [ -n "$upgrade" ]; then
+if [ -n "$relink" ]; then
+  # Stage next to the live state so publishing credentials is a same-filesystem rename.
+  # Join may change state even on failure; give it only a copy of the stable installation ID.
+  relink_state=$(mktemp -d "$STATE/private/.relink.XXXXXXXX")
+  mkdir -m 700 "$relink_state/private"
+  cp "$STATE/private/installation-id" "$relink_state/private/installation-id" ||
+    fail "could not read the existing installation ID; the existing link is unchanged"
+  chmod 755 "$work/$supervisor"
+  # Don't print server-supplied join errors: the endpoint may echo a credential.
+  # shellcheck disable=SC2086 # $workload is two words or none.
+  HAPPY_JOIN_TOKEN="$HAPPY_JOIN_TOKEN" "$work/$supervisor" join --url "$HAPPY_JOIN_URL" \
+    ${HAPPY_NODE_NAME:+--name "$HAPPY_NODE_NAME"} --state-dir "$relink_state" $workload >/dev/null 2>&1 ||
+    fail "re-link failed; check the join URL and use a fresh token. The existing link is unchanged"
+  unset HAPPY_JOIN_TOKEN
+  [ -f "$relink_state/private/credentials.json" ] || fail "the join did not return new credentials; the existing link is unchanged"
+fi
+
+if [ -n "$upgrade$relink" ]; then
   install_boot
   # Before the service stops, so a refusal with --system leaves the running one as it was.
-  enable_system "$(cat "$work/supervisor")" || {
-    rm -f "$BOOT.new"
-    fail "could not enable system access; the running service is unchanged"
-  }
-  service_stop
+  # Re-linking keeps the existing access unless the caller explicitly requests --system.
+  if [ -n "$upgrade" ] || [ "$system" = required ]; then
+    enable_system "$(cat "$work/supervisor")" || {
+      rm -f "$BOOT.new"
+      fail "could not enable system access; the running service is unchanged"
+    }
+  fi
+  if [ -n "$relink" ]; then
+    service_stop_for_relink || {
+      rm -f "$BOOT.new"
+      fail "could not stop the existing service; the saved link is unchanged"
+    }
+  else
+    service_stop
+  fi
   mv -f "$BOOT.new" "$BOOT"
   write_wrapper
   write_unit
-  service_start
-  echo "happy-supervisor upgraded to $version"
+  if [ -n "$relink" ]; then
+    mv -f "$relink_state/private/credentials.json" "$STATE/private/credentials.json" || {
+      service_start || :
+      fail "could not replace the credentials; the existing link is unchanged"
+    }
+  fi
+  if [ -n "$relink" ]; then
+    service_start || fail "the new link is saved, but the service could not start; fix the service error above and run the installer again without HAPPY_JOIN_TOKEN"
+    echo "happy-supervisor re-linked and running ($version)"
+  else
+    service_start
+    echo "happy-supervisor upgraded to $version"
+  fi
   exit 0
 fi
 

@@ -3,14 +3,19 @@ fake downloads, services and supervisor.
 
     python3 -m unittest discover -s deploy -p 'test_*.py'
 """
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import select
+import signal
 import shutil
 import subprocess
 import tempfile
+import termios
 import unittest
 
 
@@ -55,6 +60,12 @@ elif name == 'curl':
     shutil.copyfile(root / 'release' / args[-1].rsplit('/', 1)[-1], args[args.index('-o') + 1])
 elif name in ('minisign', 'minisign.exe'):
     sys.exit(1 if os.environ.get('MOCK_BAD_SIGNATURE') else 0)
+elif name == 'launchctl':
+    if args[0] == 'load' and os.environ.get('MOCK_START_FAILS'):
+        print('launchctl: failed to load service', file=sys.stderr)
+        sys.exit(1)
+    if args[0] == 'unload' and os.environ.get('MOCK_STOP_FAILS'):
+        sys.exit(1)
 elif name == 'cat':
     if args == ['/proc/sys/kernel/apparmor_restrict_unprivileged_userns']:
         print(os.environ.get('MOCK_RESTRICTED', '0'))
@@ -75,8 +86,18 @@ if sys.argv[1] == 'join':
     out.write(json.dumps(['join token', os.environ.get('HAPPY_JOIN_TOKEN')]) + '\n')
     out.close()
     state = pathlib.Path(sys.argv[sys.argv.index('--state-dir') + 1])
-    (state / 'private').mkdir(parents=True)
-    (state / 'private' / 'credentials.json').write_text('{}')
+    (state / 'private').mkdir(parents=True, exist_ok=True)
+    installation_id = state / 'private/installation-id'
+    if installation_id.exists():
+        with (root / 'events').open('a') as out:
+            out.write(json.dumps(['installation id', installation_id.read_text()]) + '\n')
+    else:
+        installation_id.write_text('tz4a98xxat96iws9zmbrgj3a')
+    (state / 'private/credentials.json').write_text(os.environ.get('MOCK_CREDENTIALS', '{}'))
+    if os.environ.get('MOCK_JOIN_FAILS'):
+        # Model a failed join after writing state and a server that echoes what was sent.
+        print(os.environ['HAPPY_JOIN_TOKEN'], file=sys.stderr)
+        sys.exit(1)
 '''
 
 # happy-supervisor-boot: `install --from` stores the supervisor the installer downloaded as current
@@ -198,11 +219,56 @@ class InstallTests(unittest.TestCase):
 
     def run_install(self, *args, success=True):
         result = subprocess.run(['sh', str(self.installer), *args], env=self.env,
+                                input='y\n', start_new_session=True,
                                 capture_output=True, text=True, timeout=60)
+        self.status = result.returncode
         self.output = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, success, self.output)
+        return self.events()
+
+    def events(self):
         events = self.root / 'events'
         return [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+
+    def run_piped_install_at_tty(self, key):
+        pid, tty = pty.fork()
+        if pid == 0:
+            os.execve('/bin/sh', ['sh', '-c', 'cat "$1" | sh', 'sh', str(self.installer)], self.env)
+        original = termios.tcgetattr(tty)
+        output = b''
+        alive = True
+        try:
+            def read_until(text):
+                nonlocal output
+                while text not in output:
+                    self.assertTrue(select.select([tty], [], [], 10)[0], output)
+                    output += os.read(tty, 4096)
+
+            read_until(b'Esc/Ctrl-C/N to cancel] ')
+            os.write(tty, key)
+            # The terminal is restored before either the download or cancellation is printed.
+            read_until(b'downloading happy-supervisor' if key in (b'\r', b'Y', b'y') else b're-link canceled')
+            self.assertEqual(termios.tcgetattr(tty), original)
+            # The child closes the terminal at exit. Linux reports EIO; BSD reports EOF.
+            while select.select([tty], [], [], 10)[0]:
+                try:
+                    chunk = os.read(tty, 4096)
+                except OSError as error:
+                    self.assertEqual(error.errno, errno.EIO)
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            else:
+                self.fail(f'installer did not exit: {output!r}')
+            _, status = os.waitpid(pid, 0)
+            alive = False
+            return os.waitstatus_to_exitcode(status), output.decode()
+        finally:
+            if alive:
+                os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(tty)
 
     def test_a_system_install_runs_its_work_as_happy_workload(self):
         self.fresh(HAPPY_NODE_NAME='box', MOCK_NO_WORKLOAD='1')
@@ -410,7 +476,103 @@ class InstallTests(unittest.TestCase):
 
         self.env['HAPPY_JOIN_TOKEN'] = 'another'
         self.run_install(success=False)
+        self.assertEqual(self.status, 4)
+        self.assertIn('HAPPY_RELINK_REQUIRED', self.output.splitlines())
         self.assertIn('this computer has already joined', self.output)
+
+    def linked_macos(self):
+        release = self.root / 'release'
+        for name in ['happy-supervisor', 'happy-supervisor-boot']:
+            (release / f'{name}-linux-x86_64').rename(release / f'{name}-macos-x86_64')
+        (release / 'SHA256SUMS').write_text(''.join(
+            f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n'
+            for f in sorted(release.glob('happy-supervisor-*'))))
+        self.fresh(MOCK_UID='1000', MOCK_OS='Darwin', MOCK_FILE='happy-supervisor-macos-x86_64')
+        self.run_install()
+        home = self.root / 'home'
+        self.bin = home / '.local/bin/happy-supervisor'
+        self.boot = home / '.local/bin/happy-supervisor-boot'
+        self.boot_dir = home / '.local/lib/happy-supervisor'
+        self.state = home / 'Library/Application Support/happy-supervisor'
+        self.unit = home / 'Library/LaunchAgents/engineering.happy.supervisor.plist'
+
+    def test_macos_user_relink_requires_explicit_confirmation_without_tty(self):
+        self.linked_macos()
+        (self.root / 'events').unlink()
+        self.env.update(HAPPY_JOIN_TOKEN='replacement-token', HAPPY_CONFIRM_RELINK='yes')
+        events = self.run_install(success=False)
+        self.assertEqual(self.status, 4)
+        self.assertEqual(self.output.splitlines()[-2], 'HAPPY_RELINK_REQUIRED')
+        self.assertIn('run interactively to confirm', self.output.splitlines()[-1])
+        self.assertFalse(any(e[0] in ('curl', 'candidate', 'boot', 'launchctl') for e in events))
+        self.assertEqual((self.state / 'private/credentials.json').read_text(), '{}')
+
+    def test_macos_user_relink_restarts_service_after_join_and_keeps_its_identity(self):
+        self.linked_macos()
+        workspace = self.state / 'existing-workspace'
+        workspace.write_text('keep me')
+        (self.root / 'events').unlink()
+        self.env.update(HAPPY_JOIN_TOKEN='replacement-token', HAPPY_CONFIRM_RELINK='1',
+                        MOCK_CREDENTIALS='{"nodeId":"new"}')
+        events = self.run_install()
+        self.assertIn(['installation id', 'tz4a98xxat96iws9zmbrgj3a'], events)
+        join = next(e for e in events if e[:2] == ['candidate', 'join'])
+        self.assertEqual(join[1:4], JOIN)
+        self.assertNotIn('replacement-token', join)
+        self.assertLess(events.index(join), events.index(self.boot_install(events)))
+        self.assertLess(events.index(join), events.index(['launchctl', 'unload', str(self.unit)]))
+        self.assertIn(['launchctl', 'load', '-w', str(self.unit)], events)
+        self.assertEqual((self.state / 'private/credentials.json').read_text(), '{"nodeId":"new"}')
+        self.assertEqual((self.state / 'private/installation-id').read_text(), 'tz4a98xxat96iws9zmbrgj3a')
+        self.assertEqual(workspace.read_text(), 'keep me')
+        self.assertFalse(list((self.state / 'private').glob('.relink.*')))
+
+    def test_failed_relink_does_not_change_live_credentials_binaries_or_service(self):
+        self.linked_macos()
+        files = [self.boot, self.bin, self.unit, self.boot_dir / 'state.json',
+                 self.state / 'private/installation-id', self.state / 'private/credentials.json']
+        before = [f.read_bytes() for f in files]
+        (self.root / 'events').unlink()
+        self.env.update(HAPPY_JOIN_TOKEN='invalid-secret', HAPPY_CONFIRM_RELINK='1',
+                        MOCK_CREDENTIALS='{"nodeId":"discard"}', MOCK_JOIN_FAILS='1')
+        events = self.run_install(success=False)
+        self.assertIn('The existing link is unchanged', self.output)
+        self.assertNotIn('invalid-secret', self.output)
+        self.assertEqual([f.read_bytes() for f in files], before)
+        self.assertFalse(any(e[0] in ('boot', 'launchctl') for e in events))
+        self.assertFalse(list((self.state / 'private').glob('.relink.*')))
+
+    def test_relink_does_not_replace_credentials_if_the_old_service_cannot_stop(self):
+        self.linked_macos()
+        self.env.update(HAPPY_CONFIRM_RELINK='1', MOCK_STOP_FAILS='1', MOCK_CREDENTIALS='new')
+        self.run_install(success=False)
+        self.assertIn('could not stop the existing service', self.output)
+        self.assertEqual((self.state / 'private/credentials.json').read_text(), '{}')
+
+    def test_relink_keeps_the_new_credentials_and_reports_how_to_retry_a_failed_start(self):
+        self.linked_macos()
+        self.env.update(HAPPY_CONFIRM_RELINK='1', MOCK_START_FAILS='1', MOCK_CREDENTIALS='new')
+        self.run_install(success=False)
+        self.assertIn('the new link is saved, but the service could not start', self.output)
+        self.assertIn('without HAPPY_JOIN_TOKEN', self.output)
+        self.assertEqual((self.state / 'private/credentials.json').read_text(), 'new')
+
+    def test_piped_installer_reads_confirm_and_cancel_keys_on_controlling_tty(self):
+        self.fresh()
+        self.run_install()
+        self.env.update(HAPPY_JOIN_TOKEN='replacement-token')
+        for key, expected in [(b'\r', 0), (b'Y', 0), (b'y', 0), (b'\x1b', 1),
+                              (b'\x03', 1), (b'N', 1), (b'n', 1)]:
+            with self.subTest(key=key):
+                (self.root / 'events').unlink()
+                status, output = self.run_piped_install_at_tty(key)
+                self.assertEqual(status, expected, output)
+                self.assertNotIn('replacement-token', output)
+                events = self.events()
+                if expected == 0:
+                    self.assertIn(['join token', 'replacement-token'], events)
+                else:
+                    self.assertFalse(any(e[0] in ('curl', 'candidate', 'boot', 'systemctl') for e in events))
 
     def test_a_release_without_boot_is_refused_before_anything_is_installed(self):
         release = self.root / 'release'

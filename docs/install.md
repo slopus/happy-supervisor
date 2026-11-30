@@ -10,6 +10,26 @@ $env:HAPPY_JOIN_URL='<join url>'; $env:HAPPY_JOIN_TOKEN='<token>'; irm https://g
 [deploy/README.md](../deploy/README.md) says what they do, without sudo too. The rest of this
 page is the same by hand.
 
+## Re-linking on Linux and macOS
+
+Run `install.sh` with a fresh `HAPPY_JOIN_URL` and `HAPPY_JOIN_TOKEN` in the same install scope
+(with or without sudo as before). This replaces the current link, not adds a second one. Press
+Enter or Y to confirm, or Esc, Ctrl-C or N to cancel (Y and N are case-insensitive). The prompt
+reads the controlling terminal, not stdin, so it also works with `curl | sh`.
+
+Without a usable terminal, an already linked install with a join token exits `4` and writes the
+exact line `HAPPY_RELINK_REQUIRED` to stderr before downloading or using the token. An app can ask
+the user to confirm, then retry with a fresh token and `HAPPY_CONFIRM_RELINK=1`. Do not set it on
+the first attempt or inherit it from the app's environment. With no token, the same installer
+upgrades without changing the link.
+
+The installation keeps one ID and one active credential file. Re-linking keeps the workload user,
+state directory and local files, but gives the new control plane access through the same service.
+The installer first joins using temporary state. If the join fails, the existing link and service
+stay in place. After a successful join, it stops the old service, atomically replaces its
+credentials and starts the service. If the new link is saved but the service fails to start, fix
+the service error and run the installer without a token to retry the start.
+
 ## Linux
 
 On Linux the supervisor's work never runs as root (SECURITY.md). The supervisor runs as root and

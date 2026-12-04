@@ -1,15 +1,18 @@
 //! TCP tunnels in-process, against real local servers, with the test playing the control
 //! plane's end of each stream (docs/tunnels.md).
 
+use std::io;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use happy_supervisor::ErrorKind;
 use happy_supervisor::exec::TunnelRoute;
+use happy_supervisor::policy::{Default, Egress, HostEntry, HostRules};
 use happy_supervisor::protocol::{
     Bytes, LoopbackHost, ProxyMessage, StreamId, TcpCredit, TcpData, TcpEnd, TcpMessage,
-    TcpOpenParams, TcpReset,
+    TcpOpenParams, TcpReset, TcpTarget,
 };
-use happy_supervisor::proxy::{NodeCa, ProxyManager};
+use happy_supervisor::proxy::{NodeCa, ProxyManager, Resolver};
 use happy_supervisor::streams::Upstream;
 use happy_supervisor::tunnel::TunnelManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +20,20 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 const WINDOW: usize = 1 << 20;
+
+/// Test names: `*.test` never resolves through the system, so every answer comes from here.
+struct Names;
+
+impl Resolver for Names {
+    fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        let ips: &[&str] = match host {
+            "allowed.test" => &["127.0.0.1"],
+            "intranet.test" => &["10.0.0.5"],
+            _ => return Err(io::Error::new(io::ErrorKind::NotFound, "no such name")),
+        };
+        Ok(ips.iter().map(|ip| ip.parse().unwrap()).collect())
+    }
+}
 
 struct Channel(mpsc::UnboundedSender<TcpMessage>);
 
@@ -48,7 +65,8 @@ impl Harness {
             Channel(tx),
             NodeCa::load_or_create(&private, &public).unwrap(),
             |_| {},
-        );
+        )
+        .with_resolver(Names);
         Harness {
             tunnels: TunnelManager::new(&proxy),
             from_node,
@@ -110,9 +128,37 @@ impl Harness {
 fn params(id: StreamId, host: LoopbackHost, port: u16) -> TcpOpenParams {
     TcpOpenParams {
         stream_id: id,
-        host,
         port,
-        exec_id: None,
+        target: TcpTarget::Loopback {
+            host,
+            exec_id: None,
+        },
+    }
+}
+
+fn remote(id: StreamId, host: &str, port: u16, egress: Egress) -> TcpOpenParams {
+    let wire = serde_json::json!({
+        "streamId": format!("u'{id}'"),
+        "host": host,
+        "port": port,
+        "egress": egress,
+    });
+    happy_supervisor::wire::from_value(happy_supervisor::testkit::cbor(wire)).unwrap()
+}
+
+fn egress(default: Default, allow: &[&str], deny: &[&str], ports: Option<Vec<u16>>) -> Egress {
+    let entries = |list: &[&str]| -> Vec<HostEntry> {
+        list.iter()
+            .map(|s| HostEntry::try_from(*s).unwrap())
+            .collect()
+    };
+    Egress {
+        rules: HostRules {
+            default,
+            allow: entries(allow),
+            deny: entries(deny),
+        },
+        ports,
     }
 }
 
@@ -331,4 +377,86 @@ async fn a_lost_session_resets_every_tunnel() {
     let mut buf = [0; 1];
     let err = local.read(&mut buf).await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn a_host_egress_allows_is_reached_from_the_nodes_network() {
+    let mut h = Harness::start();
+    let (port, server) = echo_after_eof(b"remote:").await;
+    let id = StreamId::generate();
+    // allowed.test is 127.0.0.1, internal, so only the prefix lets it through.
+    let allowed = egress(
+        Default::Deny,
+        &["allowed.test", "127.0.0.1/32"],
+        &[],
+        Some(vec![port]),
+    );
+    h.tunnels
+        .open(
+            remote(id, "Allowed.Test.", port, allowed),
+            TunnelRoute::Loopback,
+        )
+        .await
+        .unwrap();
+    h.data(id, b"ping");
+    h.end(id);
+    assert_eq!(h.read_to_end(id).await, b"remote:ping");
+    assert_eq!(server.await.unwrap(), b"ping");
+}
+
+#[tokio::test]
+async fn egress_refusals_are_permission_denied_or_not_found_and_leave_no_stream() {
+    let h = Harness::start();
+    let (port, _server) = accept_one().await;
+    let id = StreamId::generate();
+    let cases = [
+        (
+            "blocked.test",
+            egress(Default::Deny, &["allowed.test"], &[], None),
+            ErrorKind::PermissionDenied,
+            "the egress policy refused blocked.test:443: host not allowed",
+        ),
+        (
+            "allowed.test",
+            egress(Default::Deny, &["allowed.test"], &[], Some(vec![80])),
+            ErrorKind::PermissionDenied,
+            "the egress policy refused allowed.test:443: port not allowed",
+        ),
+        (
+            "intranet.test",
+            egress(Default::Allow, &[], &[], None),
+            ErrorKind::PermissionDenied,
+            "the egress policy refused intranet.test:443: resolves only to internal addresses",
+        ),
+        (
+            "127.0.0.2",
+            egress(Default::Allow, &[], &[], None),
+            ErrorKind::PermissionDenied,
+            "the egress policy refused 127.0.0.2:443: resolves only to internal addresses",
+        ),
+        (
+            "64:ff9b::a00:5",
+            egress(Default::Allow, &[], &["10.0.0.0/8"], None),
+            ErrorKind::PermissionDenied,
+            "the egress policy refused 64:ff9b::a00:5:443: host not allowed",
+        ),
+        (
+            "nowhere.test",
+            egress(Default::Allow, &[], &[], None),
+            ErrorKind::NotFound,
+            "nowhere.test does not resolve",
+        ),
+    ];
+    for (host, rules, kind, message) in cases {
+        let err = h
+            .tunnels
+            .open(remote(id, host, 443, rules), TunnelRoute::Loopback)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (kind, message), "{host}");
+    }
+    h.tunnels
+        .open(params(id, LoopbackHost::V4, port), TunnelRoute::Loopback)
+        .await
+        .expect("the refusals left nothing behind");
 }

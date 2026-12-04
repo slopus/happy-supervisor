@@ -1599,26 +1599,40 @@ impl ProxyMessage {
 // ---------------------------------------------------------------------------------------------
 // TCP tunnels (docs/tunnels.md)
 
-/// `tcp.open`'s params. The host is loopback by construction.
+/// `tcp.open`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", try_from = "TcpOpenWire")]
+#[serde(try_from = "TcpOpenWire", into = "TcpOpenWire")]
 pub struct TcpOpenParams {
     pub stream_id: StreamId,
-    pub host: LoopbackHost,
     pub port: u16,
-    /// Connect to the loopback as this running process sees it (tunnels.md).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exec_id: Option<ExecId>,
+    pub target: TcpTarget,
 }
 
-#[derive(Deserialize)]
+/// Where a tunnel connects (tunnels.md, Opening).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpTarget {
+    /// The node's loopback, or the loopback as a running process sees it.
+    Loopback {
+        host: LoopbackHost,
+        exec_id: Option<ExecId>,
+    },
+    /// Any other host, from the node's own network, where `egress` allows it.
+    Remote {
+        host: RemoteHost,
+        egress: crate::policy::Egress,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TcpOpenWire {
     stream_id: StreamId,
-    host: LoopbackHost,
+    host: String,
     port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     exec_id: Option<ExecId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress: Option<crate::policy::Egress>,
 }
 
 impl TryFrom<TcpOpenWire> for TcpOpenParams {
@@ -1628,18 +1642,91 @@ impl TryFrom<TcpOpenWire> for TcpOpenParams {
         if wire.port == 0 {
             return Err(Error::invalid_params("port must be 1 to 65535, got 0"));
         }
+        let target = match LoopbackHost::parse(&wire.host) {
+            Some(host) => TcpTarget::Loopback {
+                host,
+                exec_id: wire.exec_id,
+            },
+            None => {
+                let host = RemoteHost::try_from(wire.host)?;
+                if wire.exec_id.is_some() {
+                    return Err(Error::invalid_params(format!(
+                        "execId reaches a process's loopback, not {host}"
+                    )));
+                }
+                let Some(egress) = wire.egress else {
+                    return Err(Error::invalid_params(format!(
+                        "a tunnel to {host}, which is not loopback, needs egress"
+                    )));
+                };
+                egress.validate()?;
+                TcpTarget::Remote { host, egress }
+            }
+        };
         Ok(TcpOpenParams {
             stream_id: wire.stream_id,
-            host: wire.host,
             port: wire.port,
-            exec_id: wire.exec_id,
+            target,
         })
     }
 }
 
-/// The hosts a tunnel may reach.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+impl From<TcpOpenParams> for TcpOpenWire {
+    fn from(params: TcpOpenParams) -> TcpOpenWire {
+        let (host, exec_id, egress) = match params.target {
+            TcpTarget::Loopback { host, exec_id } => (host.into(), exec_id, None),
+            TcpTarget::Remote { host, egress } => (host.0, None, Some(egress)),
+        };
+        TcpOpenWire {
+            stream_id: params.stream_id,
+            host,
+            port: params.port,
+            exec_id,
+            egress,
+        }
+    }
+}
+
+/// A tunnel's host that is not loopback: a DNS name or an IP literal, lowercase, with no
+/// trailing dot or IPv6 brackets, and IP literals canonical (IPv4-mapped as IPv4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHost(String);
+
+impl RemoteHost {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RemoteHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for RemoteHost {
+    type Error = Error;
+
+    fn try_from(host: String) -> Result<Self, Error> {
+        let bare = host.strip_suffix('.').unwrap_or(&host);
+        let bare = bare
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(bare);
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return Ok(RemoteHost(ip.to_canonical().to_string()));
+        }
+        match HostPattern::try_from(bare) {
+            Ok(HostPattern::Exact(name)) => Ok(RemoteHost(name)),
+            _ => Err(Error::invalid_params(format!(
+                "a tunnel reaches a DNS name or an IP address, not {host:?}"
+            ))),
+        }
+    }
+}
+
+/// The loopback hosts a tunnel reaches without an egress policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopbackHost {
     /// `127.0.0.1`.
     V4,
@@ -1663,17 +1750,14 @@ impl LoopbackHost {
     }
 }
 
-impl TryFrom<String> for LoopbackHost {
-    type Error = Error;
-
-    fn try_from(host: String) -> Result<Self, Error> {
-        match host.as_str() {
-            "127.0.0.1" => Ok(LoopbackHost::V4),
-            "::1" => Ok(LoopbackHost::V6),
-            "localhost" => Ok(LoopbackHost::Localhost),
-            _ => Err(Error::invalid_params(format!(
-                "a tunnel reaches 127.0.0.1, ::1 or localhost, not {host:?}"
-            ))),
+impl LoopbackHost {
+    /// `127.0.0.1`, `::1` or `localhost`, exactly as written; `None` for any other host.
+    fn parse(host: &str) -> Option<LoopbackHost> {
+        match host {
+            "127.0.0.1" => Some(LoopbackHost::V4),
+            "::1" => Some(LoopbackHost::V6),
+            "localhost" => Some(LoopbackHost::Localhost),
+            _ => None,
         }
     }
 }
@@ -2249,6 +2333,8 @@ mod tests {
         "gpuPercent",
         "diskReadBytesPerSecond",
         "diskWriteBytesPerSecond",
+        // tcp.open egress
+        "rules",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -2777,24 +2863,106 @@ mod tests {
     fn tunnel_messages() {
         let open: TcpOpenParams =
             round_trip(json!({ "streamId": u(ID_A), "host": "localhost", "port": 3000 }));
-        assert_eq!(open.host.addresses().len(), 2);
-        assert_eq!(open.exec_id, None);
+        assert_eq!(
+            open.target,
+            TcpTarget::Loopback {
+                host: LoopbackHost::Localhost,
+                exec_id: None
+            }
+        );
         let routed: TcpOpenParams = round_trip(
             json!({ "streamId": u(ID_A), "host": "127.0.0.1", "port": 3000, "execId": "dev-server" }),
         );
         assert_eq!(
-            routed.exec_id,
-            Some(ExecId::try_from("dev-server").unwrap())
+            routed.target,
+            TcpTarget::Loopback {
+                host: LoopbackHost::V4,
+                exec_id: Some(ExecId::try_from("dev-server").unwrap())
+            }
         );
         assert_eq!(
-            parse::<TcpOpenParams>(json!({ "streamId": u(ID_A), "host": "::1", "port": 1 })).host,
-            LoopbackHost::V6
+            parse::<TcpOpenParams>(json!({ "streamId": u(ID_A), "host": "::1", "port": 1 })).target,
+            TcpTarget::Loopback {
+                host: LoopbackHost::V6,
+                exec_id: None
+            }
+        );
+        // A loopback host ignores `egress`.
+        assert_eq!(
+            parse::<TcpOpenParams>(json!({
+                "streamId": u(ID_A), "host": "127.0.0.1", "port": 1,
+                "egress": { "rules": { "default": "deny", "allow": [], "deny": [] }, "ports": null }
+            }))
+            .target,
+            TcpTarget::Loopback {
+                host: LoopbackHost::V4,
+                exec_id: None
+            }
+        );
+        let remote: TcpOpenParams = round_trip(json!({
+            "streamId": u(ID_A), "host": "www.google.com", "port": 443,
+            "egress": {
+                "rules": { "default": "allow", "allow": [], "deny": ["*.internal.example"] },
+                "ports": [80, 443]
+            }
+        }));
+        let TcpTarget::Remote { host, egress } = &remote.target else {
+            panic!("{remote:?} is not remote");
+        };
+        assert_eq!(host.as_str(), "www.google.com");
+        assert_eq!(egress.ports, Some(vec![80, 443]));
+        assert!(!egress.rules.allows_host("db.internal.example"));
+        let any_port: TcpOpenParams = round_trip(json!({
+            "streamId": u(ID_A), "host": "10.0.0.1", "port": 22,
+            "egress": { "rules": { "default": "deny", "allow": ["10.0.0.0/8"], "deny": [] }, "ports": null }
+        }));
+        assert!(matches!(
+            any_port.target,
+            TcpTarget::Remote {
+                egress: crate::policy::Egress { ports: None, .. },
+                ..
+            }
+        ));
+        let normalized = parse::<TcpOpenParams>(json!({
+            "streamId": u(ID_A), "host": "[::FFFF:8.8.8.8]", "port": 53,
+            "egress": { "rules": { "default": "allow", "allow": [], "deny": [] }, "ports": null }
+        }));
+        assert!(
+            matches!(&normalized.target, TcpTarget::Remote { host, .. } if host.as_str() == "8.8.8.8")
         );
         assert!(
             rejects::<TcpOpenParams>(
                 json!({ "streamId": u(ID_A), "host": "10.0.0.1", "port": 22 })
             )
-            .contains(r#"a tunnel reaches 127.0.0.1, ::1 or localhost, not "10.0.0.1""#)
+            .contains("a tunnel to 10.0.0.1, which is not loopback, needs egress")
+        );
+        assert!(
+            rejects::<TcpOpenParams>(json!({
+                "streamId": u(ID_A), "host": "example.com", "port": 80, "execId": "dev-server",
+                "egress": { "rules": { "default": "allow", "allow": [], "deny": [] }, "ports": null }
+            }))
+            .contains("execId reaches a process's loopback, not example.com")
+        );
+        assert!(
+            rejects::<TcpOpenParams>(json!({
+                "streamId": u(ID_A), "host": "*.example.com", "port": 80,
+                "egress": { "rules": { "default": "allow", "allow": [], "deny": [] }, "ports": null }
+            }))
+            .contains(r#"a tunnel reaches a DNS name or an IP address, not "*.example.com""#)
+        );
+        assert!(
+            rejects::<TcpOpenParams>(json!({
+                "streamId": u(ID_A), "host": "example.com", "port": 80,
+                "egress": { "rules": { "default": "allow", "allow": [], "deny": [] } }
+            }))
+            .contains("missing field `ports`")
+        );
+        assert!(
+            rejects::<TcpOpenParams>(json!({
+                "streamId": u(ID_A), "host": "example.com", "port": 80,
+                "egress": { "rules": { "default": "allow", "allow": [], "deny": [] }, "ports": [0] }
+            }))
+            .contains("policy ports cannot contain 0")
         );
         assert!(
             rejects::<TcpOpenParams>(

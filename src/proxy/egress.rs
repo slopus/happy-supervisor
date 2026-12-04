@@ -15,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-use super::{ProxyManager, address, http, socks5};
-use crate::policy::HostRules;
+use super::{ProxyManager, Resolver, address, http, socks5};
+use crate::policy::{Egress, HostRules};
 use crate::protocol::{
     DenyReason, ExecId, HostPattern, NetDenied, ProxyToken, TCP_CONNECT_TIMEOUT_MS, Via,
 };
@@ -58,20 +58,29 @@ pub enum ListenOn {
 /// tools, and it tells nothing of the policy beyond the host and port.
 pub(crate) fn explain(reason: DenyReason, host: &str, port: u16) -> String {
     let why = match reason {
-        DenyReason::Egress => "host not allowed",
-        DenyReason::Port => "port not allowed",
-        DenyReason::Address => "resolves only to internal addresses",
         DenyReason::Resolve => return format!("happy-supervisor: {host} does not resolve\n"),
         DenyReason::Credential => {
             return format!(
                 "happy-supervisor: {host}:{port} is reachable only through the HTTP proxy\n"
             );
         }
+        reason => why(reason),
     };
     format!(
         "happy-supervisor: the sandbox's network policy blocked {host}:{port} ({why}); to reach \
          it, run the command again with escalated permissions or full access\n"
     )
+}
+
+/// Why the egress policy refused a host, in a few words.
+pub(crate) fn why(reason: DenyReason) -> &'static str {
+    match reason {
+        DenyReason::Egress => "host not allowed",
+        DenyReason::Port => "port not allowed",
+        DenyReason::Address => "resolves only to internal addresses",
+        DenyReason::Resolve => "does not resolve",
+        DenyReason::Credential => "reachable only through the HTTP proxy",
+    }
 }
 
 /// What happens to one outbound request.
@@ -84,12 +93,6 @@ pub(crate) enum Route {
     Refused(DenyReason),
     /// Host mode only: the name did not resolve. Not a policy decision, so no event.
     Unresolved,
-}
-
-/// The isolated command's `network.egress` and `network.ports`.
-struct Egress {
-    rules: HostRules,
-    ports: Option<Vec<u16>>,
 }
 
 /// One command's proxies, shared by their connections.
@@ -120,62 +123,21 @@ impl Command {
             };
         }
         let Some(egress) = &self.egress else {
-            return match self.resolve(host).await {
+            return match resolve(&self.node.resolver, host).await {
                 Some(ips) => Route::Direct(ips.into_iter().map(|ip| (ip, port).into()).collect()),
                 None => Route::Unresolved,
             };
         };
-        if !egress.rules.allows_host(host) {
-            return self.refuse(host, port, via, DenyReason::Egress);
+        match decide(egress, &self.node.resolver, host, port).await {
+            Ok(addresses) => Route::Direct(addresses),
+            Err(reason) => self.refuse(host, port, via, reason),
         }
-        if egress
-            .ports
-            .as_ref()
-            .is_some_and(|ports| !ports.contains(&port))
-        {
-            return self.refuse(host, port, via, DenyReason::Port);
-        }
-        let Some(ips) = self.resolve(host).await else {
-            return self.refuse(host, port, via, DenyReason::Resolve);
-        };
-        let own = address::own_addresses();
-        let mut allowed = Vec::new();
-        let mut reason = DenyReason::Address;
-        for ip in ips {
-            match reachable(&egress.rules, ip, &own) {
-                Ok(()) => allowed.push((ip, port).into()),
-                Err(DenyReason::Egress) => reason = DenyReason::Egress,
-                Err(_) => {}
-            }
-        }
-        if allowed.is_empty() {
-            return self.refuse(host, port, via, reason);
-        }
-        Route::Direct(allowed)
     }
 
     pub(crate) fn credential_host(&self, host: &str) -> bool {
         self.credential
             .as_ref()
             .is_some_and(|(_, hosts)| hosts.iter().any(|pattern| pattern.matches(host)))
-    }
-
-    /// The host's addresses, canonical (IPv4-mapped as IPv4). `None` when there are none.
-    async fn resolve(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let ips = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![ip],
-            Err(_) => {
-                let resolver = self.node.resolver.clone();
-                let name = host.to_owned();
-                tokio::task::spawn_blocking(move || resolver.lookup(&name))
-                    .await
-                    .ok()?
-                    .ok()?
-            }
-        };
-        let mut ips: Vec<IpAddr> = ips.into_iter().map(|ip| ip.to_canonical()).collect();
-        ips.dedup();
-        (!ips.is_empty()).then_some(ips)
     }
 
     fn refuse(&self, host: &str, port: u16, via: Via, reason: DenyReason) -> Route {
@@ -192,6 +154,60 @@ impl Command {
         }
         Route::Refused(reason)
     }
+}
+
+/// What `egress` decides for `host:port`, `host` normalized: the host, then the port, then the
+/// addresses it resolves to (v2 proxy.md; tunnels.md, Opening). `Ok` holds the addresses that
+/// may be connected to, never empty.
+pub(crate) async fn decide(
+    egress: &Egress,
+    resolver: &Arc<dyn Resolver>,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, DenyReason> {
+    if !egress.rules.allows_host(host) {
+        return Err(DenyReason::Egress);
+    }
+    if egress
+        .ports
+        .as_ref()
+        .is_some_and(|ports| !ports.contains(&port))
+    {
+        return Err(DenyReason::Port);
+    }
+    let ips = resolve(resolver, host).await.ok_or(DenyReason::Resolve)?;
+    let own = address::own_addresses();
+    let mut allowed = Vec::new();
+    let mut reason = DenyReason::Address;
+    for ip in ips {
+        match reachable(&egress.rules, ip, &own) {
+            Ok(()) => allowed.push((ip, port).into()),
+            Err(DenyReason::Egress) => reason = DenyReason::Egress,
+            Err(_) => {}
+        }
+    }
+    if allowed.is_empty() {
+        return Err(reason);
+    }
+    Ok(allowed)
+}
+
+/// The host's addresses, canonical (IPv4-mapped as IPv4). `None` when there are none.
+async fn resolve(resolver: &Arc<dyn Resolver>, host: &str) -> Option<Vec<IpAddr>> {
+    let ips = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => {
+            let resolver = resolver.clone();
+            let name = host.to_owned();
+            tokio::task::spawn_blocking(move || resolver.lookup(&name))
+                .await
+                .ok()?
+                .ok()?
+        }
+    };
+    let mut ips: Vec<IpAddr> = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+    ips.dedup();
+    (!ips.is_empty()).then_some(ips)
 }
 
 /// Whether an isolated command may connect to `ip`, one address of a host `egress` allows. The
@@ -613,6 +629,49 @@ mod tests {
         assert_eq!(
             limiter.admit(start + Duration::from_secs(1)),
             Admit::Send { dropped: None }
+        );
+    }
+
+    struct Public;
+
+    impl Resolver for Public {
+        fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+            match host {
+                "www.google.com" => Ok(vec![
+                    "142.250.80.4".parse().unwrap(),
+                    "::ffff:142.250.80.4".parse().unwrap(),
+                    "2607:f8b0:4006:80a::2004".parse().unwrap(),
+                ]),
+                _ => Err(io::Error::new(io::ErrorKind::NotFound, "no such name")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn decide_lets_a_public_host_through_on_an_allowed_port() {
+        let resolver: Arc<dyn Resolver> = Arc::new(Public);
+        let egress = Egress {
+            rules: HostRules {
+                default: crate::policy::Default::Allow,
+                allow: vec![],
+                deny: vec![],
+            },
+            ports: Some(vec![443]),
+        };
+        assert_eq!(
+            decide(&egress, &resolver, "www.google.com", 443).await,
+            Ok(vec![
+                "142.250.80.4:443".parse().unwrap(),
+                "[2607:f8b0:4006:80a::2004]:443".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            decide(&egress, &resolver, "www.google.com", 80).await,
+            Err(DenyReason::Port)
+        );
+        assert_eq!(
+            decide(&egress, &resolver, "nowhere.test", 443).await,
+            Err(DenyReason::Resolve)
         );
     }
 

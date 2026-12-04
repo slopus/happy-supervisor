@@ -3,8 +3,10 @@
 The control plane can open raw TCP connections to ports listening on the node's **loopback
 interface** and carry them over the link. A command can start a dev server on
 `127.0.0.1:3000`, and the control plane can reach it with no inbound port, firewall rule or
-SSH. Many connections share the one WebSocket. Each is a **stream** with its own flow control, so
-one slow connection never stalls the others or the rest of the protocol.
+SSH. It can also reach **other hosts** from the node's own network, such as a public website for
+a browser that shows what the node sees, under the egress rules an isolated command gets
+(policy.md, Network). Many connections share the one WebSocket. Each is a **stream** with its
+own flow control, so one slow connection never stalls the others or the rest of the protocol.
 
 Tunnels use the same stream rules as the credential proxy (proxy.md): UUIDv7 stream IDs, 1 MiB
 windows per direction, `credit`, `reset`, and ordered, confirmed, never-dropped messages
@@ -19,21 +21,51 @@ limit counts both.
 { "streamId": "0193…", "host": "127.0.0.1", "port": 3000, "execId": "dev-server" }
 ```
 
+```json
+{
+  "streamId": "0193…",
+  "host": "www.google.com",
+  "port": 443,
+  "egress": {
+    "rules": { "default": "allow", "allow": [], "deny": ["*.internal.example"] },
+    "ports": [80, 443]
+  }
+}
+```
+
 * `streamId` is a UUIDv7 the control plane chooses. It names the stream from then on. An ID in use
   replies `already_exists`.
-* `host` is `127.0.0.1`, `::1` or `localhost`. Anything else is `invalid_params`. Only loopback is
-  reachable. A tunnel is not a general network exit from the node. `localhost` tries `::1`,
-  then `127.0.0.1`.
+* `host` is `127.0.0.1`, `::1` or `localhost`, exactly as written, for a **loopback** tunnel.
+  `localhost` tries `::1`, then `127.0.0.1`. Any other DNS name or IP address (IPv6 with or
+  without brackets) is a **remote** tunnel, below. Anything else, such as `*.example.com`, is
+  `invalid_params`.
 * `port` is 1 to 65535.
-* `execId` is optional. Without it the node connects to its own loopback. With it the node
-  connects to `127.0.0.1:<port>` **as that process sees it**. The process must be running
-  (`not_found` otherwise), and a sandboxed one's policy must have `localBind: true`
-  (`permission_denied` otherwise). A raw process qualifies.
+* `egress` is required for a remote tunnel (`invalid_params` without it, so a node is never a
+  general network exit by omission) and ignored for a loopback one. `rules` has the shape and
+  meaning of an isolated policy's `network.egress`, and `ports` of its `network.ports`: a list,
+  or `null` for any port, and never 0 (policy.md, Network). `rules` is newer than the key
+  registry, so it travels as text (api.md, Key registry).
+* `execId` is optional, and only for a loopback tunnel (`invalid_params` with a remote host).
+  Without it the node connects to its own loopback. With it the node connects to
+  `127.0.0.1:<port>` **as that process sees it**. The process must be running (`not_found`
+  otherwise), and a sandboxed one's policy must have `localBind: true` (`permission_denied`
+  otherwise). A raw process qualifies.
   * Linux, isolated network (policy.md): the process has its own network namespace. The sandbox
     helper (pid 1 of the sandbox) holds a control socket to the node. The node asks it to
     connect, and the helper passes the connected socket back with `SCM_RIGHTS`. The node never
     enters the namespace.
   * Everywhere else the process shares the node's loopback, so this is the same as no `execId`.
+
+A remote tunnel connects from the node's own network, never from a sandbox's, and only where
+`egress` allows. The node decides as the proxy of an isolated command does (proxy.md): the host
+against `rules`, then the port against `ports`, then each address the host resolves to, where
+the most specific prefix in `rules` decides, and with none an internal address is dropped
+(policy.md, Network: loopback, private, link-local, the node's own addresses and the like, also
+when carried in IPv6 by NAT64 or 6to4). It connects only to the addresses it checked, the first
+that accepts, within the one 10 s connect timeout below. A refusal replies `permission_denied`,
+with `host:port` and the reason in `message`: `host not allowed`, `port not allowed`, or
+`resolves only to internal addresses`. A host that does not resolve replies `not_found`. Neither
+sends `net.denied`, which is for processes.
 
 The node connects, and replies `{}` once the TCP connection is established, with a 10 s connect
 timeout. A refused connection replies `connection_refused`, and a timeout replies `timed_out`.
@@ -78,8 +110,9 @@ the local socket when its window is empty, so TCP backpressure reaches the local
 * A tunnel lives independently of processes. When the process that owns the listening port
   exits, the local server closes the connection, and the node sends `tcp.end` or `tcp.reset` as
   the socket reports.
-* Raw access only. Tunnels are part of the control plane's trusted surface, like raw commands,
-  and carry no policy.
+* Raw access only. Tunnels are part of the control plane's trusted surface, like raw commands.
+  A loopback tunnel carries no policy. A remote one carries only `egress`, which the control
+  plane chooses, as it chooses an isolated command's.
 
 ## What this is not
 

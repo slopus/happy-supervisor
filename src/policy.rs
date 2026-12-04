@@ -38,6 +38,23 @@ pub struct HostRules {
     pub deny: Vec<HostEntry>,
 }
 
+/// Where an isolated command, or a `tcp.open` to a host that is not loopback, may connect:
+/// `network.egress` and `network.ports` (policy.md, Network; tunnels.md, Opening).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    pub rules: HostRules,
+    /// `None` is any port. Required on the wire, as `null`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ports: Option<Vec<u16>>,
+}
+
+impl Egress {
+    pub fn validate(&self) -> Result<()> {
+        validate_egress(&self.rules, self.ports.as_deref())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "mode",
@@ -149,12 +166,7 @@ impl Policy {
             }
         }
         if let Network::Isolated { egress, ports, .. } = &self.network {
-            for (list, hosts) in [("allow", &egress.allow), ("deny", &egress.deny)] {
-                check_len(&format!("egress.{list}"), hosts.len())?;
-            }
-            if ports.as_ref().is_some_and(|ports| ports.contains(&0)) {
-                return Err(Error::invalid_params("policy ports cannot contain 0"));
-            }
+            validate_egress(egress, ports.as_deref())?;
         }
         let by_name = |path: &Path| path.to_path_buf();
         check_contradiction(
@@ -162,6 +174,16 @@ impl Policy {
             &Rules::new(&self.write, by_name),
         )
     }
+}
+
+fn validate_egress(egress: &HostRules, ports: Option<&[u16]>) -> Result<()> {
+    for (list, hosts) in [("allow", &egress.allow), ("deny", &egress.deny)] {
+        check_len(&format!("egress.{list}"), hosts.len())?;
+    }
+    if ports.is_some_and(|ports| ports.contains(&0)) {
+        return Err(Error::invalid_params("policy ports cannot contain 0"));
+    }
+    Ok(())
 }
 
 fn check_len(list: &str, len: usize) -> Result<()> {

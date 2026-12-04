@@ -353,6 +353,50 @@ async fn a_closed_port_is_connection_refused() {
 }
 
 #[tokio::test]
+async fn a_host_that_is_not_loopback_needs_egress_and_no_exec_id() {
+    let node = Node::start().await;
+    let any = json!({ "rules": { "default": "allow", "allow": [], "deny": [] }, "ports": null });
+    let err = node
+        .call(
+            "tcp.open",
+            json!({ "streamId": hex(StreamId::generate().0.as_bytes()), "host": "example.com", "port": 443 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidParams);
+    assert!(
+        err.message
+            .contains("a tunnel to example.com, which is not loopback, needs egress")
+    );
+    let err = node
+        .call(
+            "tcp.open",
+            json!({ "streamId": hex(StreamId::generate().0.as_bytes()), "host": "example.com", "port": 443, "execId": "srv", "egress": any }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidParams);
+    assert!(
+        err.message
+            .contains("execId reaches a process's loopback, not example.com")
+    );
+    let err = node
+        .call(
+            "tcp.open",
+            json!({ "streamId": hex(StreamId::generate().0.as_bytes()), "host": "10.0.0.1", "port": 80, "egress": any }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (
+            ErrorKind::PermissionDenied,
+            "the egress policy refused 10.0.0.1:80: resolves only to internal addresses"
+        )
+    );
+}
+
+#[tokio::test]
 async fn an_exec_id_routes_to_that_process_if_it_may_bind() {
     let mut node = Node::start().await;
     let port = node.server("srv", "echo").await;

@@ -13,8 +13,8 @@ knowingly rather than silently losing messages.
 
 This document is the wire contract. The policy carried by sandboxed commands is in
 [policy.md](policy.md). The node description is in [node-info.md](node-info.md). Proxying a command's HTTP traffic
-through the control plane is in [proxy.md](proxy.md). TCP tunnels to the node's loopback ports are in
-[tunnels.md](tunnels.md).
+through the control plane is in [proxy.md](proxy.md). TCP tunnels to the node's loopback ports,
+and to the hosts an egress policy allows, are in [tunnels.md](tunnels.md).
 
 ## Joining and credentials
 
@@ -543,9 +543,9 @@ A reply's `error.kind` is one of:
 |---|---|
 | `invalid_params` | The body does not parse, or violates a rule in this document or policy.md. |
 | `unknown_kind` | The receiver does not know this message kind. |
-| `not_found` | The path, process or watch does not exist. |
+| `not_found` | The path, process or watch does not exist, or a `tcp.open` host does not resolve (tunnels.md). |
 | `already_exists` | An ID is in use, or `fs.write` with `create` found a file. |
-| `permission_denied` | The policy, or the OS, refused the operation. |
+| `permission_denied` | The policy, or the OS, refused the operation. For `tcp.open`, also its `egress` (tunnels.md). |
 | `sandbox_unavailable` | Sandboxed access was requested but this node cannot enforce it. `message` says why. |
 | `too_large` | A size limit in this document was exceeded. |
 | `io` | Any other OS error. `message` carries it. |

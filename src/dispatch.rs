@@ -19,8 +19,8 @@ use crate::protocol::{
     Access, CommandKind, Empty, ExecId, ExecKillParams, ExecListResult, ExecLogParams,
     ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams, FsMkdirParams, FsPathParams,
     FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams, NodeInfo, NodeUpdate, NodeUpgrade,
-    ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample, TcpMessage, TcpOpenParams, Value,
-    WatchId, WatchStartParams, WatchStopParams, WithAccess,
+    ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample, TcpMessage, TcpOpenParams,
+    TcpTarget, Value, WatchId, WatchStartParams, WatchStopParams, WithAccess,
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
@@ -455,9 +455,12 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
         }
         CommandKind::TcpOpen => {
             let params: TcpOpenParams = parse(params)?;
-            let route = match &params.exec_id {
-                Some(exec_id) => node.exec.tunnel_route(exec_id)?,
-                None => TunnelRoute::Loopback,
+            let route = match &params.target {
+                TcpTarget::Loopback {
+                    exec_id: Some(exec_id),
+                    ..
+                } => node.exec.tunnel_route(exec_id)?,
+                _ => TunnelRoute::Loopback,
             };
             node.tunnels.open(params, route).await?;
             to_value(Empty {})

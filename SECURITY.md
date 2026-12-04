@@ -94,6 +94,9 @@ and how to install the node is in [docs/install.md](docs/install.md).
 25. Everything between the node and the control plane goes over the one authenticated WebSocket.
     Every message is acknowledged; a session that cannot resume is detected and reported, never
     silently continued.
-26. TCP tunnels connect only to the node's loopback, or to the loopback of a sandboxed command
-    whose policy allows binding ports. The bytes are not encrypted inside the link, so the link
-    itself must be TLS (`wss://`) outside of tests.
+26. TCP tunnels connect to the node's loopback, to the loopback of a sandboxed command whose
+    policy allows binding ports, or to another host only under the egress rules the `tcp.open`
+    carries, decided exactly as an isolated command's proxies decide (20, 21). A tunnel to
+    another host without egress rules is refused, and a refusal is the `tcp.open` reply. The
+    bytes are not encrypted inside the link, so the link itself must be TLS (`wss://`) outside
+    of tests.

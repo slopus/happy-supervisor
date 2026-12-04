@@ -86,6 +86,11 @@ impl ProxyManager {
         self.streams.session_lost();
     }
 
+    /// The resolver, which tunnels to hosts that are not loopback share.
+    pub(crate) fn resolver(&self) -> &Arc<dyn Resolver> {
+        &self.resolver
+    }
+
     /// The node's stream table, which tunnels share.
     pub(crate) fn streams(&self) -> &Arc<Streams> {
         &self.streams

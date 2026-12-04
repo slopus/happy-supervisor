@@ -157,8 +157,6 @@ exists. Commits between releases do not bump `VERSION`, since a bump on `main` i
 release; a binary built from them reports `VERSION` only if built as a release, which only the
 triggers and `release.yml` do.
 
-* **Unreleased.** On Linux and macOS, `install.sh` can re-link an existing installation after
-  confirmation, without uninstalling or losing the existing link if the new join fails.
 * **0.2.0-linux.1.** The first release from this repository. On Windows the sandbox's install
   record is now version 2 (accounts pooled per network profile): run `install.ps1` again, or
   `happy-supervisor install-sandbox` as an administrator, on every Windows node; it deletes the
@@ -242,3 +240,10 @@ triggers and `release.yml` do.
   sandbox allows stream and seqpacket socket pairs without `unixSockets`, so cargo, rustc's
   linker, Node's `spawnSync` and `fork`, and `asyncio.run` work; datagram pairs and
   `socket(AF_UNIX)` stay refused.
+* **0.2.15.** On Linux and macOS, `install.sh` can re-link an existing installation after
+  confirmation, without uninstalling or losing the existing link if the new join fails. Each
+  command is spawned on a thread of its own that waits for it, so on Linux a sandboxed command is
+  no longer killed some 10 s after it started, when the thread that spawned it was retired.
+  `tcp.open` reaches hosts beyond loopback under an `egress` policy (`rules` and `ports`, as an
+  isolated command's network), decided as the isolated command proxy decides; loopback tunnels
+  are unchanged. Earlier versions refuse a remote target as invalid params.

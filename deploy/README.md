@@ -247,3 +247,8 @@ triggers and `release.yml` do.
   `tcp.open` reaches hosts beyond loopback under an `egress` policy (`rules` and `ports`, as an
   isolated command's network), decided as the isolated command proxy decides; loopback tunnels
   are unchanged. Earlier versions refuse a remote target as invalid params.
+* **0.2.16.** With a workload user the state directory is `0755`, not `0711` (`private/` stays
+  `0700`), so bubblewrap 0.12 (Debian 13) can hide `private/` and sandboxed commands run there
+  again instead of failing with "Can't mkdir parents"; a node widens it at its next start. When
+  running processes' memory logs fill the 256 MiB budget, a new process's log is kept in an
+  unnamed temp file with the same head and tail instead of `exec.start` replying `too_large`.

@@ -777,6 +777,8 @@ mod tests {
         }
         assert_eq!(spilled.read(0, 100).unwrap().data, b"0123");
         assert_eq!(spilled.read(4, 100).unwrap().data, b"TUVWXYZ!");
+        // On Windows the file keeps its name until it is closed (FILE_FLAG_DELETE_ON_CLOSE).
+        drop(spilled);
         let ours = format!("happy-supervisor-log-{}-", std::process::id());
         let named = std::fs::read_dir(std::env::temp_dir())
             .unwrap()

@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use self::log::{FileLog, Log, MemoryLog};
+use self::log::{FileLog, Log, MemoryLog, SpilledLog};
 use crate::error::{Error, ErrorKind, Result};
 use crate::identity::Workload;
 use crate::link::Outbox;
@@ -130,6 +130,14 @@ impl Phase {
     }
 }
 
+/// Where a memory log is kept (api.md, Output logs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogHome {
+    Memory,
+    /// Running processes' memory logs already fill the node's budget: an unnamed temp file.
+    Disk,
+}
+
 /// One process's log and whether its output is still streamed.
 struct Output {
     log: Log,
@@ -209,7 +217,7 @@ impl ExecManager {
             LogSpec::Memory { .. } => params.log.limit_bytes(),
             LogSpec::File { .. } => 0,
         };
-        self.inner.reserve(&exec_id, memory_reserved)?;
+        let home = self.inner.reserve(&exec_id, memory_reserved)?;
         let inner = self.inner.clone();
         let runtime = tokio::runtime::Handle::current();
         // The process is spawned on the thread that then waits for it, which lives as long as
@@ -223,7 +231,14 @@ impl ExecManager {
             .spawn({
                 let inner = inner.clone();
                 let exec_id = exec_id.clone();
-                move || match inner.launch(params, &confinement, proxy, user.as_deref(), &runtime) {
+                move || match inner.launch(
+                    params,
+                    home,
+                    &confinement,
+                    proxy,
+                    user.as_deref(),
+                    &runtime,
+                ) {
                     Ok((pid, waiter, child)) => {
                         let _ = sent.send(Ok(ExecStartResult { exec_id, pid }));
                         waiter.run(child);
@@ -406,8 +421,10 @@ impl ExecManager {
 }
 
 impl Inner {
-    /// Takes `exec_id` for a start, and makes room for its memory log (api.md, Output logs).
-    fn reserve(&self, exec_id: &ExecId, memory_reserved: u64) -> Result<()> {
+    /// Takes `exec_id` for a start, and makes room for its memory log (api.md, Output logs): in
+    /// memory, discarding the oldest exited ones as needed, or on disk when running processes
+    /// alone would pass the budget.
+    fn reserve(&self, exec_id: &ExecId, memory_reserved: u64) -> Result<LogHome> {
         let mut table = lock(&self.table);
         if table.execs.contains_key(exec_id) {
             return Err(Error::new(
@@ -422,20 +439,14 @@ impl Inner {
             .map(|e| e.phase.memory_reserved())
             .sum();
         if running + memory_reserved > self.memory_budget {
-            let ended = table.next_seq();
             table.execs.insert(
                 exec_id.clone(),
                 Entry {
                     started,
-                    phase: Phase::Failed { ended },
+                    phase: Phase::Starting { memory_reserved: 0 },
                 },
             );
-            self.forget_oldest(&mut table);
-            return Err(Error::too_large(format!(
-                "running processes already reserve {running} bytes of memory log, and \
-                 {memory_reserved} more would pass the node's {} byte budget",
-                self.memory_budget
-            )));
+            return Ok(LogHome::Disk);
         }
         let mut exited: Vec<(u64, &Arc<Mutex<Output>>, u64)> = table
             .execs
@@ -467,7 +478,7 @@ impl Inner {
                 phase: Phase::Starting { memory_reserved },
             },
         );
-        Ok(())
+        Ok(LogHome::Memory)
     }
 
     fn fail(&self, exec_id: &ExecId) {
@@ -508,6 +519,7 @@ impl Inner {
     fn launch(
         self: &Arc<Self>,
         params: ExecStartParams,
+        home: LogHome,
         confinement: &Confinement,
         proxy: Option<CommandProxy>,
         workload: Option<&Workload>,
@@ -545,7 +557,7 @@ impl Inner {
             env.extend(proxy.env(&crate::helper::exe()?));
         }
         let program = resolve_program(argv.program(), &env)?;
-        let log = open_log(&log, confinement, workload)?;
+        let log = open_log(&log, home, confinement, workload)?;
         let cgroup = process::Cgroup::create(&limits)?;
         let bounds = Bounds {
             limits: &limits,
@@ -948,11 +960,19 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// Creates the process's log. A file log under a sandbox must be writable by its policy. With a
-/// workload user, that user creates it.
-fn open_log(spec: &LogSpec, confinement: &Confinement, workload: Option<&Workload>) -> Result<Log> {
+/// Creates the process's log. A memory log goes where [`Inner::reserve`] found room. A file log
+/// under a sandbox must be writable by its policy. With a workload user, that user creates it.
+fn open_log(
+    spec: &LogSpec,
+    home: LogHome,
+    confinement: &Confinement,
+    workload: Option<&Workload>,
+) -> Result<Log> {
     match spec {
-        LogSpec::Memory { .. } => Ok(Log::Memory(MemoryLog::new(spec.limit_bytes()))),
+        LogSpec::Memory { .. } => Ok(match home {
+            LogHome::Memory => Log::Memory(MemoryLog::new(spec.limit_bytes())),
+            LogHome::Disk => Log::Spilled(SpilledLog::create(spec.limit_bytes())?),
+        }),
         LogSpec::File { path, .. } => {
             if let Confinement::Sandboxed(policy) = confinement {
                 check_log_writable(policy, path.as_path())?;
@@ -1281,7 +1301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_logs_share_a_budget_and_the_oldest_exited_ones_go_first() {
+    async fn memory_logs_share_a_budget_and_spill_to_disk_past_it() {
         let manager = manager(45);
         let raw = || Confinement::Raw;
         manager
@@ -1299,11 +1319,16 @@ mod tests {
             .unwrap();
         exited(&manager, "e").await;
 
-        let err = manager
-            .start(sh("big", "true", 30), raw(), None, None)
+        manager
+            .start(sh("big", "printf 'kept on disk'", 30), raw(), None, None)
             .await
-            .unwrap_err();
-        assert_eq!(err.kind, ErrorKind::TooLarge);
+            .unwrap();
+        exited(&manager, "big").await;
+        assert_eq!(
+            log_of(&manager, "big").await,
+            (b"kept on disk".to_vec(), 12, 1)
+        );
+        assert_eq!(log_of(&manager, "d").await, (b"0123456789".to_vec(), 10, 1));
         manager
             .start(sh("f", "true", 16), raw(), None, None)
             .await

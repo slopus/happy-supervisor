@@ -794,8 +794,8 @@ Result:
 { "execId": "build-1", "pid": 4242 }
 ```
 
-A process that cannot start (binary missing, `cwd` refused, log file refused, memory budget
-full) still gets its ID. The start replies with the error, and no `exec.exit` follows. It is
+A process that cannot start (binary missing, `cwd` refused, log file refused, no temp file
+for a log past the memory budget) still gets its ID. The start replies with the error, and no `exec.exit` follows. It is
 not listed by `exec.list` or `node.ready`, its `exec.log` is empty, and it counts as an exited
 process for retention, so its ID frees up once 256 later processes have ended.
 
@@ -960,8 +960,10 @@ output is the least useful.
   A running process counts at its `limitBytes`, an exited one at the bytes its log still holds.
   When a start would exceed the budget, the logs of the oldest exited processes are discarded
   first (their `exec.log` then replies with empty `retained`, and `totalBytes` keeps counting).
-  An `exec.start` that would exceed the budget with running processes alone replies
-  `too_large`.
+  When running processes alone would exceed it, the new process's log is kept on disk instead,
+  in a temp file with no name that only the supervisor holds. It keeps the same head and tail,
+  reads the same through `exec.log`, does not count against the budget, and is gone once the
+  process is forgotten. Only failing to create that file fails the start.
 * `{ "kind": "file", "path": "/abs/path.log", "limitBytes": 67108864 }`. Written to `path` as plain
   text, so it can also be read with `fs.read` or by people on the machine. `limitBytes` defaults
   to 64 MiB and may be at most 1 GiB. The parent directory must exist. The node never creates

@@ -1,8 +1,9 @@
 //! Output logs (api.md, Output logs): a size-limited record of a process's combined output that
 //! keeps the head and the most recent tail and drops the middle.
 //!
-//! [`Window`] is the offset arithmetic alone. The sinks, [`MemoryLog`] and [`FileLog`], store
-//! the bytes it says to keep, and [`Log`] is either of them or a discarded memory log.
+//! [`Window`] is the offset arithmetic alone. The sinks, [`MemoryLog`], [`SpilledLog`] and
+//! [`FileLog`], store the bytes it says to keep, and [`Log`] is one of them or a discarded memory
+//! log.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -169,6 +170,99 @@ impl MemoryLog {
         }
         out
     }
+}
+
+/// A memory log that did not fit the node's memory log budget, kept in an unnamed temp file
+/// instead (api.md, Output logs). It holds what a [`MemoryLog`] would: the head at file offset 0,
+/// then the tail as a ring of `limit - limit / 4` bytes, so an append never rewrites the file.
+#[derive(Debug)]
+pub struct SpilledLog {
+    window: Window,
+    file: File,
+}
+
+impl SpilledLog {
+    pub fn create(limit: u64) -> Result<SpilledLog> {
+        Ok(SpilledLog {
+            window: Window::new(limit),
+            file: unnamed_temp_file()?,
+        })
+    }
+
+    pub fn append(&mut self, chunk: &[u8]) -> Result<()> {
+        let start = self.window.total();
+        let append = self.window.append(chunk.len() as u64);
+        let slice = |r: &Range<u64>| &chunk[(r.start - start) as usize..(r.end - start) as usize];
+        write_at(&self.file, append.head.start, slice(&append.head))?;
+        let mut at = append.tail.start;
+        for part in self.ring(append.tail.clone()) {
+            let len = part.end - part.start;
+            let bytes = &chunk[(at - start) as usize..][..len as usize];
+            write_at(&self.file, part.start, bytes)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// The file ranges that hold the tail bytes `range`: one, or two where it wraps.
+    fn ring(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let head_end = self.window.head_end();
+        let size = self.window.limit - head_end;
+        if range.is_empty() || size == 0 {
+            return Vec::new();
+        }
+        let from = range.start % size;
+        let first = (range.end - range.start).min(size - from);
+        let rest = range.end - range.start - first;
+        let mut parts = Vec::with_capacity(2);
+        parts.push(head_end + from..head_end + from + first);
+        if rest > 0 {
+            parts.push(head_end..head_end + rest);
+        }
+        parts
+    }
+
+    fn read(&self, range: Range<u64>) -> Result<Vec<u8>> {
+        let mut out = vec![0; (range.end - range.start) as usize];
+        let head_end = self.window.head_end();
+        let in_head = range.start..range.end.min(head_end).max(range.start);
+        let mut at = (in_head.end - in_head.start) as usize;
+        read_exact_at(&self.file, in_head.start, &mut out[..at])?;
+        for part in self.ring(in_head.end.max(range.start)..range.end) {
+            let len = (part.end - part.start) as usize;
+            read_exact_at(&self.file, part.start, &mut out[at..at + len])?;
+            at += len;
+        }
+        Ok(out)
+    }
+}
+
+/// A new temp file that has no name, so nothing else can open it and it is gone once closed.
+fn unnamed_temp_file() -> Result<File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "happy-supervisor-log-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_DELETE_ON_CLOSE
+        options.custom_flags(0x0400_0000);
+    }
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path)?;
+    Ok(file)
 }
 
 /// Where a file log lives: its directory and its name there. On Unix the directory is held
@@ -447,6 +541,8 @@ fn write_at(file: &File, mut at: u64, mut buf: &[u8]) -> std::io::Result<()> {
 #[derive(Debug)]
 pub enum Log {
     Memory(MemoryLog),
+    /// A memory log kept on disk because running processes' memory logs filled the budget.
+    Spilled(SpilledLog),
     File(FileLog),
     /// A memory log of an exited process, discarded to keep the node's memory budget.
     Discarded {
@@ -467,6 +563,7 @@ impl Log {
     pub fn append(&mut self, chunk: &[u8]) -> Result<()> {
         match self {
             Log::Memory(log) => log.append(chunk),
+            Log::Spilled(log) => log.append(chunk)?,
             Log::File(log) => log.append(chunk)?,
             Log::Discarded { total } => *total += chunk.len() as u64,
         }
@@ -476,6 +573,7 @@ impl Log {
     pub fn total(&self) -> u64 {
         match self {
             Log::Memory(log) => log.window.total(),
+            Log::Spilled(log) => log.window.total(),
             Log::File(log) => log.window.total(),
             Log::Discarded { total } => *total,
         }
@@ -486,6 +584,10 @@ impl Log {
             Log::Memory(log) => {
                 let range = log.window.read(offset, length);
                 (&log.window, log.copy(range))
+            }
+            Log::Spilled(log) => {
+                let range = log.window.read(offset, length);
+                (&log.window, log.read(range)?)
             }
             Log::File(log) => {
                 let range = log.window.read(offset, length);
@@ -647,6 +749,41 @@ mod tests {
         log.append(b"012").unwrap();
         log.append(b"3456").unwrap();
         assert_eq!(log.read(1, 5).unwrap().data, b"12345");
+    }
+
+    #[test]
+    fn a_spilled_log_keeps_what_a_memory_log_keeps_and_leaves_no_file() {
+        let chunks: [&[u8]; 6] = [
+            b"0123456789",
+            b"abcdefgh",
+            b"ijklmnopqrstuv",
+            b"w",
+            b"",
+            b"xyzABCDEFGHIJKLMNOPQRSTUVWXYZ!",
+        ];
+        let mut memory = Log::Memory(MemoryLog::new(16));
+        let mut spilled = Log::Spilled(SpilledLog::create(16).unwrap());
+        for chunk in chunks {
+            memory.append(chunk).unwrap();
+            spilled.append(chunk).unwrap();
+            for offset in 0..=memory.total() {
+                for length in [1, 3, 100] {
+                    assert_eq!(
+                        spilled.read(offset, length).unwrap(),
+                        memory.read(offset, length).unwrap()
+                    );
+                }
+            }
+        }
+        assert_eq!(spilled.read(0, 100).unwrap().data, b"0123");
+        assert_eq!(spilled.read(4, 100).unwrap().data, b"TUVWXYZ!");
+        let ours = format!("happy-supervisor-log-{}-", std::process::id());
+        let named = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&ours))
+            .count();
+        assert_eq!(named, 0);
     }
 
     fn file_text(path: &Path) -> String {

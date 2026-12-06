@@ -217,7 +217,7 @@ NodeInfo reports, and `exec` refuses any limit it lacks before starting anything
 Default: Linux `$XDG_STATE_HOME/happy-supervisor` (else `~/.local/state/happy-supervisor`;
 `/var/lib/happy-supervisor` when running as root). macOS
 `~/Library/Application Support/happy-supervisor`. Windows `%LOCALAPPDATA%\happy-supervisor`.
-`--state-dir` overrides it. Created `0700`, or `0711` with a workload user, who reads
+`--state-dir` overrides it. Created `0700`, or `0755` with a workload user, who reads
 `public/`. Two parts:
 
 * `private/` (`0700`): `installation-id`, `credentials.json` (`0600`), `workload-user` if an

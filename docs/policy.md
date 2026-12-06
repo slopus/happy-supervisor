@@ -286,8 +286,9 @@ it may read, write and run as that user, beneath any policy. NodeInfo `identity`
   can read, and new directories are listed as that user. The supervisor applies a sandboxed
   watch's policy to what the helper reports, as without a workload user.
 * The supervisor itself stays root. Its private state directory stays `0700`, and the state
-  directory becomes `0711` so the user can reach `public/ca-bundle.pem`. On Linux, bubblewrap
-  runs as the user, so unprivileged user namespaces must be allowed for it. An isolated
+  directory becomes `0755` so the user can reach `public/ca-bundle.pem` (not `0711`: bubblewrap
+  0.12 must read every directory above a mount, `private/`'s too). On Linux, bubblewrap runs as
+  the user, so unprivileged user namespaces must be allowed for it. An isolated
   command's sandbox reaches its proxy sockets through descriptors the node passes it, not by
   path, so no other process of the user can reach them.
 * A `log.kind: "file"` log is created or truncated by a helper running as that user, which

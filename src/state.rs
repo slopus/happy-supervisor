@@ -45,7 +45,7 @@ impl StateDir {
     }
 
     /// The existing state directory at `root`, changing nothing: for the administrator's
-    /// commands, which must not narrow a running node's `0711` root or create a directory the
+    /// commands, which must not narrow a running node's `0755` root or create a directory the
     /// service does not use.
     pub fn existing(root: PathBuf) -> Result<StateDir> {
         let state = StateDir {
@@ -103,10 +103,11 @@ impl StateDir {
         }
     }
 
-    /// Lets other users pass through the state directory (`0711`) to `public/`, which a
-    /// workload user's commands read. `private/` stays `0700`.
+    /// Lets other users into the state directory (`0755`) to reach `public/`, which a workload
+    /// user's commands read. `private/` stays `0700`. Not `0711`: bubblewrap 0.12 opens every
+    /// directory above a mount for reading, so it could not hide `private/` below a `0711` one.
     pub fn open_to_workload(&self) -> Result<()> {
-        create_dir(&self.root, 0o711)
+        create_dir(&self.root, 0o755)
     }
 
     /// Takes the directory for one running node (`run` or `serve`) until the [`StateLock`] is
@@ -573,7 +574,7 @@ mod tests {
         state.open_to_workload().unwrap();
         StateDir::existing(tmp.path().to_path_buf()).unwrap();
         let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o711);
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     fn credentials(token: &str) -> Credentials {

@@ -19,15 +19,15 @@ pub async fn join(
     name: Option<String>,
     state: &StateDir,
 ) -> Result<Credentials> {
-    join_with(url, token, name, None, state).await
+    join_with(url, token, name, false, state).await
 }
 
-/// [`join`], with NodeInfo `personal` for a personal link (personal.md).
+/// [`join`], with NodeInfo `personal` when `personal`, for a personal link (personal.md).
 pub async fn join_with(
     url: &str,
     token: &str,
     name: Option<String>,
-    personal: Option<PersonalInfo>,
+    personal: bool,
     state: &StateDir,
 ) -> Result<Credentials> {
     let url = check_url(url, "https", "http")?;
@@ -39,7 +39,7 @@ pub async fn join_with(
             let identity = crate::identity::Identity::open(&state)?;
             let mut info =
                 crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
-            info.personal = personal;
+            info.personal = personal.then_some(PersonalInfo {});
             Ok::<_, Error>(info)
         })
         .await

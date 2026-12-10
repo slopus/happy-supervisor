@@ -126,11 +126,9 @@ mod on_this_machine {
             info.default_env.get("PATH"),
             std::env::var("PATH").ok().as_ref()
         );
-        assert!(
-            info.default_env
-                .keys()
-                .all(|key| ["PATH", "HOME", "USER", "LANG", "TMPDIR"].contains(&key.as_str()))
-        );
+        assert!(info.default_env.keys().all(|key| {
+            ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"].contains(&key.as_str())
+        }));
     }
 
     #[cfg(target_os = "linux")]

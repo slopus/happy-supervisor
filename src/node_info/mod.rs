@@ -103,9 +103,11 @@ fn default_env(identity: &Identity) -> BTreeMap<String, String> {
             "SystemRoot",
         ]
     } else {
-        &["PATH", "HOME", "USER", "LANG", "TMPDIR"]
+        &["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"]
     };
     keys.iter()
+        // A workload user's shell is not the supervisor's.
+        .filter(|key| !(**key == "SHELL" && identity.workload().is_some()))
         .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
         .chain(identity.workload_env())
         .collect()

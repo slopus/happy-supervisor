@@ -13,8 +13,6 @@ pub mod connect;
 #[cfg(feature = "node")]
 pub mod controller;
 #[cfg(feature = "node")]
-pub mod discover;
-#[cfg(feature = "node")]
 pub mod dispatch;
 #[cfg(feature = "node")]
 pub mod enroll;

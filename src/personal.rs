@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,6 @@ use tokio::task::JoinHandle;
 
 use crate::client::{self, RunExit};
 use crate::error::{Error, ErrorKind, Result};
-use crate::protocol::PersonalInfo;
 use crate::state::{LinkSettings, StateDir};
 
 /// The longest link ID the app may choose.
@@ -54,7 +52,6 @@ pub struct LinkInfo {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    pub credential_discovery: bool,
     #[serde(flatten)]
     pub state: LinkState,
 }
@@ -71,12 +68,6 @@ enum Op {
         join_token: String,
         #[serde(default)]
         name: Option<String>,
-        credential_discovery: bool,
-    },
-    #[serde(rename = "link.update")]
-    Update {
-        link: String,
-        credential_discovery: bool,
     },
     #[serde(rename = "link.remove")]
     Remove { link: String },
@@ -174,7 +165,6 @@ struct Hub {
 /// One running link.
 struct Running {
     state: StateDir,
-    credential_discovery: Arc<AtomicBool>,
     status: watch::Receiver<LinkState>,
     /// Dropping it stops the link.
     stop: oneshot::Sender<()>,
@@ -189,17 +179,16 @@ impl Hub {
 
     /// Starts serving a stored link, and reports each change of its state as a `link` event.
     fn start(self: &Arc<Self>, state: StateDir, settings: LinkSettings) {
-        let credential_discovery = Arc::new(AtomicBool::new(settings.credential_discovery));
         let (status_tx, status) = watch::channel(LinkState::Connecting { last_error: None });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = {
-            let (state, allowed) = (state.clone(), credential_discovery.clone());
+            let state = state.clone();
             let link = settings.link.clone();
             tokio::spawn(async move {
                 let stopped = async {
                     let _ = stopped.await;
                 };
-                match client::run_link(state, allowed, status_tx, stopped).await {
+                match client::run_link(state, status_tx, stopped).await {
                     Ok(RunExit::Revoked) => tracing::warn!("link {link:?} was revoked"),
                     Ok(RunExit::Interrupted) => {}
                     Err(err) => tracing::error!("link {link:?} stopped: {err}"),
@@ -220,7 +209,6 @@ impl Hub {
         };
         let running = Running {
             state,
-            credential_discovery,
             status,
             stop,
             task,
@@ -269,18 +257,8 @@ impl Hub {
                 join_url,
                 join_token,
                 name,
-                credential_discovery,
             } => {
-                let info = self
-                    .add(link, &join_url, &join_token, name, credential_discovery)
-                    .await?;
-                Ok(json!({ "link": info }))
-            }
-            Op::Update {
-                link,
-                credential_discovery,
-            } => {
-                let info = self.update(&link, credential_discovery).await?;
+                let info = self.add(link, &join_url, &join_token, name).await?;
                 Ok(json!({ "link": info }))
             }
             Op::Remove { link } => {
@@ -298,7 +276,6 @@ impl Hub {
         join_url: &str,
         join_token: &str,
         name: Option<String>,
-        credential_discovery: bool,
     ) -> Result<LinkInfo> {
         if link.is_empty() || link.len() > MAX_LINK_ID_BYTES {
             return Err(Error::invalid_params(format!(
@@ -314,9 +291,7 @@ impl Hub {
         if lock(&self.links).contains_key(&link) || !lock(&self.adding).insert(link.clone()) {
             return Err(in_use());
         }
-        let added = self
-            .join(&link, join_url, join_token, name, credential_discovery)
-            .await;
+        let added = self.join(&link, join_url, join_token, name).await;
         lock(&self.adding).remove(&link);
         let (state, settings) = added?;
         self.start(state, settings);
@@ -333,18 +308,12 @@ impl Hub {
         join_url: &str,
         join_token: &str,
         name: Option<String>,
-        credential_discovery: bool,
     ) -> Result<(StateDir, LinkSettings)> {
         let root = self.root.clone();
         let staged = blocking(move || root.stage_link()).await?;
-        let personal = PersonalInfo {
-            credential_discovery,
-        };
-        let joined =
-            crate::enroll::join_with(join_url, join_token, name, Some(personal), &staged).await;
+        let joined = crate::enroll::join_with(join_url, join_token, name, true, &staged).await;
         let settings = LinkSettings {
             link: link.to_owned(),
-            credential_discovery,
         };
         let root = self.root.clone();
         let stored = settings.clone();
@@ -357,26 +326,6 @@ impl Hub {
         })
         .await?;
         Ok((committed, settings))
-    }
-
-    /// `link.update`: stores the link's consent and applies it from the next command on.
-    async fn update(&self, link: &str, credential_discovery: bool) -> Result<LinkInfo> {
-        let (state, allowed) = {
-            let links = lock(&self.links);
-            let running = links.get(link).ok_or_else(|| unknown(link))?;
-            (running.state.clone(), running.credential_discovery.clone())
-        };
-        let settings = LinkSettings {
-            link: link.to_owned(),
-            credential_discovery,
-        };
-        blocking(move || state.store_link_settings(&settings)).await?;
-        let changed = allowed.swap(credential_discovery, Ordering::SeqCst) != credential_discovery;
-        let info = self.info(link).await.ok_or_else(|| unknown(link))?;
-        if changed {
-            self.send(json!({ "event": "link", "link": info }));
-        }
-        Ok(info)
     }
 
     /// `link.remove`: stops the link, which says `bye` and kills its commands, then deletes its
@@ -404,14 +353,10 @@ impl Hub {
 
     /// The link object of a running link, its credentials read again, or `None` once removed.
     async fn info(&self, link: &str) -> Option<LinkInfo> {
-        let (state, allowed, status) = {
+        let (state, status) = {
             let links = lock(&self.links);
             let running = links.get(link)?;
-            (
-                running.state.clone(),
-                running.credential_discovery.load(Ordering::SeqCst),
-                running.status.borrow().clone(),
-            )
+            (running.state.clone(), running.status.borrow().clone())
         };
         let credentials = blocking(move || state.credentials()).await.ok().flatten();
         Some(LinkInfo {
@@ -419,7 +364,6 @@ impl Hub {
             name: credentials.as_ref().map(|c| c.name.clone()),
             node_id: credentials.as_ref().map(|c| c.node_id.clone()),
             endpoint: credentials.map(|c| c.endpoint),
-            credential_discovery: allowed,
             state: status,
         })
     }

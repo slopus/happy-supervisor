@@ -39,7 +39,6 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `Outbox`: the cloneable handle exec, watch and the driver use to send events, commands and replies into the session | `link` | scaffold |
 | `enroll::join`, `client::run` (WebSocket, reconnect loop, driving the `Session`), `client::serve_until` (the same driver over accepted sockets, each taking over from the last), `testing::ControlPlane` | `enroll`, `client`, `testing` | transport track |
 | `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`), `client::run_link` (`run` for one link, reporting its state) | `personal`, `client` | scaffold |
-| `discover::discover` (`credentials.discover`: environment, login shell, Happy Agent, Codex, Grok, Claude Code, AWS; api.md) | `discover` | scaffold |
 | `serve::serve_until` (`serve --listen`: the TCP or Unix listener, token check, upgrade; serve.md), `ControlPlaneLink` (a control-plane `Session` over the node's latest accepted or dialed socket: pings, dead connections, commands, events; api.md, Control-plane library), `Controller` (that link over a WebSocket it dials, redialing) | `serve`, `server`, `controller` | scaffold |
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |

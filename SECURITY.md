@@ -14,7 +14,8 @@ and how to install the node is in [docs/install.md](docs/install.md).
    holds several links, and each link is such a node: its own credential, session, processes,
    watches, streams and tunnels, which no other link's control plane can see or reach, and no
    link's sandboxed work can read another link's credentials. The app drives it only over the
-   child process's own stdin and stdout; join tokens never appear in argv.
+   child process's own stdin and stdout; join tokens never appear in argv. A personal node
+   refuses system access.
 2. The node only dials out. It opens no inbound port, except `serve --listen`, which is for
    tests and local programs and requires a token.
 3. Joining uses a temporary, single-use join token. The node posts it to the full join URL and
@@ -105,12 +106,3 @@ and how to install the node is in [docs/install.md](docs/install.md).
     another host without egress rules is refused, and a refusal is the `tcp.open` reply. The
     bytes are not encrypted inside the link, so the link itself must be TLS (`wss://`) outside
     of tests.
-
-## Credential discovery
-
-27. `credentials.discover` reads the user's AI credentials and returns them, secrets included,
-    to the control plane over the link. Only a personal node answers it, and only on a link the
-    app allowed with the person's consent (`credentialDiscovery`, which the app can withdraw). The
-    node never logs a credential, puts one in an error, an event or the control channel, or
-    writes one anywhere; it only reads the documented places (api.md, `credentials.discover`).
-    A personal node refuses system access.

@@ -63,7 +63,6 @@ node = [
     "dep:sysinfo",
     "dep:time",
     "dep:tokio-rustls",
-    "dep:toml",
     "dep:tracing-subscriber",
     "dep:url",
     "dep:windows-sys",
@@ -100,7 +99,6 @@ sha1 = { version = "0.10", optional = true }
 time = { version = "0.3", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 axum = { version = "0.8", optional = true }
-toml = { version = "1", default-features = false, features = ["std", "parse", "serde"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4", optional = true }

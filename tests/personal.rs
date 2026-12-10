@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use happy_supervisor::protocol::Event;
+use happy_supervisor::protocol::{Event, ExitStatus};
 use happy_supervisor::testing::ControlPlane;
 use happy_supervisor::testkit::{cbor, json};
 use happy_supervisor::{Error, ErrorKind};
@@ -35,7 +35,6 @@ impl App {
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", home)
-            .env("OPENAI_API_KEY", " sk-test-openai ")
             .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -127,10 +126,10 @@ impl App {
     }
 }
 
-fn add(cp: &ControlPlane, link: &str, discovery: bool) -> Json {
+fn add(cp: &ControlPlane, link: &str) -> Json {
     json!({
         "op": "link.add", "link": link, "joinUrl": cp.join_url(), "joinToken": cp.issue_join_token(),
-        "name": format!("laptop for {link}"), "credentialDiscovery": discovery
+        "name": format!("laptop for {link}")
     })
 }
 
@@ -193,26 +192,20 @@ async fn one_process_serves_two_control_planes_apart() {
     );
 
     // Each link joins as a node of its own, with the process's one installation ID.
-    let added = app
-        .request(add(&a, "https://a.example", true))
-        .await
-        .unwrap();
+    let added = app.request(add(&a, "https://a.example")).await.unwrap();
     let a_id = a.joins()[0].node_id.clone();
     assert_eq!(
         added,
         json!({ "link": { "link": "https://a.example", "name": "laptop for https://a.example",
-            "nodeId": a_id, "endpoint": a.endpoint(), "credentialDiscovery": true, "state": "connecting" } })
+            "nodeId": a_id, "endpoint": a.endpoint(), "state": "connecting" } })
     );
-    app.request(add(&b, "b", false)).await.unwrap();
+    app.request(add(&b, "b")).await.unwrap();
     let b_id = b.joins()[0].node_id.clone();
     assert_ne!(a_id, b_id);
-    for (cp, discovery) in [(&a, true), (&b, false)] {
+    for cp in [&a, &b] {
         let join = &cp.joins()[0];
         assert_eq!(join.installation_id, installation_id);
-        assert_eq!(
-            serde_json::to_value(join.info.personal).unwrap(),
-            json!({ "credentialDiscovery": discovery })
-        );
+        assert_eq!(serde_json::to_value(join.info.personal).unwrap(), json!({}));
     }
     app.state("https://a.example", "connected").await;
     let first = tokio::time::timeout(WAIT, a.next_event()).await.unwrap();
@@ -221,7 +214,7 @@ async fn one_process_serves_two_control_planes_apart() {
     };
     assert_eq!(
         serde_json::to_value(ready.info.personal).unwrap(),
-        json!({ "credentialDiscovery": true })
+        json!({})
     );
 
     // A link's processes are its own.
@@ -292,52 +285,57 @@ async fn one_process_serves_two_control_planes_apart() {
         false => assert_eq!(read.unwrap_err().kind, ErrorKind::SandboxUnavailable),
     }
 
-    // Discovery answers only where the app allowed it.
-    let found = call(&a, "credentials.discover", json!({ "loginShell": false }))
-        .await
-        .unwrap();
+    // What the control plane discovers it reads and runs itself, raw, as the user: a file under
+    // home, and a program's output (api.md, `fs.read` and `exec.start`).
+    let auth = call(
+        &a,
+        "fs.read",
+        json!({ "path": home.join(".codex/auth.json"), "access": { "mode": "raw" } }),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        found,
-        json!({ "credentials": [
-            { "vendor": "openai", "kind": "api_key", "label": "OPENAI_API_KEY",
-              "source": { "type": "env", "name": "OPENAI_API_KEY" }, "secret": "sk-test-openai" },
-            { "vendor": "openai", "kind": "api_key", "label": "Codex API key",
-              "source": { "type": "file", "path": home.join(".codex/auth.json") }, "secret": "sk-codex" }
-        ] })
+        auth["data"],
+        json!("h'7b224f50454e41495f4150495f4b4559223a22736b2d636f646578227d'")
     );
-    let refused = call(&b, "credentials.discover", json!({})).await;
-    assert_eq!(
-        refused.unwrap_err(),
-        Error::new(
-            ErrorKind::PermissionDenied,
-            "credential discovery is turned off for this link in the app"
-        )
-    );
-    let updated = app
-        .request(json!({ "op": "link.update", "link": "b", "credentialDiscovery": true }))
+    let shell = json!({ "execId": "env", "argv": ["/bin/sh", "-c", "printf '\\0HAPPY_ENV\\0'; env -0"],
+        "cwd": "/", "env": { "PATH": "/usr/bin:/bin", "OPENAI_API_KEY": "sk-shell" },
+        "access": { "mode": "raw" } });
+    call(&a, "exec.start", shell).await.unwrap();
+    let exited = loop {
+        match tokio::time::timeout(WAIT, a.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Event::ExecExit(exit) if exit.exec_id.as_str() == "env" => break exit,
+            _ => continue,
+        }
+    };
+    assert_eq!(exited.exit, ExitStatus::Exited { code: 0 });
+    let log = call(&a, "exec.log", json!({ "execId": "env" }))
         .await
         .unwrap();
-    assert_eq!(updated["link"]["credentialDiscovery"], json!(true));
-    call(&b, "credentials.discover", json!({ "loginShell": false }))
-        .await
-        .unwrap();
+    let hex = log["data"].as_str().unwrap();
+    let marker_and_key = "0048415050595f454e56004f50454e41495f4150495f4b45593d736b2d7368656c6c00";
+    assert!(hex.contains(marker_and_key), "{hex}");
     let info = call(&b, "node.info", json!({})).await.unwrap();
-    assert_eq!(info["personal"], json!({ "credentialDiscovery": true }));
+    assert_eq!(info["personal"], json!({}));
 
     // Revoking one link stops only that one.
     app.state("b", "connected").await;
     b.revoke(&b_id);
     let revoked = app.state("b", "revoked").await;
     assert_eq!(revoked["nodeId"], json!(b_id));
-    assert_eq!(exec_ids(&a).await, ["long"]);
+    assert_eq!(exec_ids(&a).await, ["long", "env"]);
 
     // A link ID in use, and a refused token, change nothing.
-    let in_use = app.request(add(&a, "b", true)).await.unwrap_err();
+    let in_use = app.request(add(&a, "b")).await.unwrap_err();
     assert_eq!(
         in_use,
         json!({ "kind": "already_exists", "message": "the link \"b\" exists; remove it first" })
     );
-    let mut refused = add(&a, "c", true);
+    let mut refused = add(&a, "c");
     refused["joinToken"] = json!("jt_spent");
     let refused = app.request(refused).await.unwrap_err();
     assert_eq!(refused["kind"], json!("permission_denied"));
@@ -375,7 +373,6 @@ async fn one_process_serves_two_control_planes_apart() {
     let mut app = App::start(&state, &home);
     let ready = app.line().await;
     assert_eq!(ready["links"][0]["link"], json!("b"));
-    assert_eq!(ready["links"][0]["credentialDiscovery"], json!(true));
     app.state("b", "revoked").await;
     assert_eq!(app.close().await, Some(0));
 }

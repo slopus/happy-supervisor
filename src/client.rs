@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -86,17 +85,15 @@ pub async fn run_until(
 }
 
 /// One link of a personal supervisor (personal.md): [`run_until`] with the link's state in
-/// `status` and NodeInfo `personal` from `credential_discovery`. The caller holds the state
+/// `status` and NodeInfo `personal`. The caller holds the state
 /// directory's lock. A link that can never run ends with its state `error`, and returns the
 /// error too.
 pub async fn run_link(
     state: StateDir,
-    credential_discovery: Arc<AtomicBool>,
     status: watch::Sender<LinkState>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
     let link = Link {
-        credential_discovery,
         status: status.clone(),
     };
     let opened = async {
@@ -131,7 +128,6 @@ pub async fn run_link(
 
 /// What a personal link adds to a node (personal.md).
 struct Link {
-    credential_discovery: Arc<AtomicBool>,
     status: watch::Sender<LinkState>,
 }
 
@@ -177,15 +173,12 @@ async fn drive(
         tracing::warn!("{SINGLE_LANE_ENV} is set: sending through a single lane");
         session.set_single_lane(true);
     }
-    let personal = link.as_ref().map(|link| link.credential_discovery.clone());
+    let personal = link.is_some();
     let node = {
         let (state, outbox) = (state.clone(), outbox.clone());
         blocking(move || Node::open(state, outbox)).await?
     };
-    let node = Arc::new(match personal {
-        Some(allowed) => node.with_personal(allowed),
-        None => node,
-    });
+    let node = Arc::new(if personal { node.personal() } else { node });
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let stopper = tokio::spawn(async move {

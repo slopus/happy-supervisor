@@ -28,8 +28,10 @@ happy-supervisor personal --state-dir <app data>/supervisor
   disabled, the link joins and runs raw work, NodeInfo `sandbox` says `available: false` with the
   `reason` in one sentence (`bwrap is not on PATH`), and sandboxed work replies
   `sandbox_unavailable`. The app can show that reason.
-* NodeInfo `personal` (node-info.md) tells each control plane it is a personal node, and whether
-  it may discover credentials.
+* NodeInfo `personal` (node-info.md) tells each control plane it is a personal node. Its raw
+  work runs as the signed-in user, so a control plane reads the user's files with `fs.read` and
+  runs the user's programs with `exec.start` like on any node (api.md). The node adds no
+  command of its own for this mode.
 
 ## Links
 
@@ -65,13 +67,13 @@ stdout (replies and events). Nothing else is written to stdout.
 A request carries an `id` (a string or a number, which the reply echoes) and an `op`:
 
 ```json
-{ "id": 1, "op": "link.add", "link": "https://cloud.happy.engineering", "joinUrl": "https://cloud.happy.engineering/api/nodes/join", "joinToken": "jt_…", "name": "Steve's MacBook", "credentialDiscovery": true }
+{ "id": 1, "op": "link.add", "link": "https://cloud.happy.engineering", "joinUrl": "https://cloud.happy.engineering/api/nodes/join", "joinToken": "jt_…", "name": "Steve's MacBook" }
 ```
 
 The reply is `ok` with the result, or `error` with an api.md error `kind` and `message`:
 
 ```json
-{ "id": 1, "ok": { "link": { "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "credentialDiscovery": true, "state": "connecting" } } }
+{ "id": 1, "ok": { "link": { "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "state": "connecting" } } }
 { "id": 1, "error": { "kind": "permission_denied", "message": "the join token is invalid, expired or spent (401 Unauthorized)" } }
 ```
 
@@ -80,21 +82,12 @@ answered with `invalid_params` and the `id` it had, or `null`.
 
 #### `link.add`
 
-`link`, `joinUrl`, `joinToken`, `credentialDiscovery` required, `name` optional (defaults to the
+`link`, `joinUrl` and `joinToken` required, `name` optional (defaults to the
 hostname). Joins `joinUrl` with `joinToken` exactly as `happy-supervisor join` does (api.md,
 Joining and credentials), stores the credentials under the link, starts connecting, and replies
 with the link (below) once the credentials are stored. A failed join stores nothing: `invalid_params`
 for a bad URL, `permission_denied` for a refused token, `io` for anything else. A link ID in use
-is `already_exists`: remove the link first.
-
-`credentialDiscovery` says whether this link's control plane may run `credentials.discover`
-(api.md). The app sets it from the person's consent.
-
-#### `link.update`
-
-`{ "link": "https://cloud.happy.engineering", "credentialDiscovery": false }`. Changes whether the link's control plane may
-discover credentials, from its next `credentials.discover` on, and stores it. Replies with the
-link. `not_found` for an unknown link.
+is `already_exists`: remove the link first. Any other field is `invalid_params`.
 
 #### `link.remove`
 
@@ -111,9 +104,9 @@ forget the node: the app does that through the control plane's own API.
 ### The link object
 
 ```json
-{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "credentialDiscovery": true, "state": "connecting", "lastError": "connecting to wss://cloud.happy.engineering/nodes/connect failed: …" }
-{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "credentialDiscovery": true, "state": "connected" }
-{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "credentialDiscovery": true, "state": "error", "message": "…" }
+{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "state": "connecting", "lastError": "connecting to wss://cloud.happy.engineering/nodes/connect failed: …" }
+{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "state": "connected" }
+{ "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "state": "error", "message": "…" }
 ```
 
 It never carries the node token.
@@ -130,9 +123,8 @@ An event has `event` instead of `id`:
 
 * `ready` comes first, once, after the stored links are loaded and before any reply. Requests
   sent earlier wait for it. Each stored link starts `connecting`.
-* `link` comes when a link is added, and each time its state, `lastError` or
-  `credentialDiscovery` changes. A `node.update` that moves the endpoint shows in the next
-  `link` event or `link.list`.
+* `link` comes when a link is added, and each time its state or `lastError` changes. A
+  `node.update` that moves the endpoint shows in the next `link` event or `link.list`.
 * `linkRemoved` comes when `link.remove` removed it.
 
 ## State directory
@@ -143,7 +135,7 @@ An event has `event` instead of `id`:
   private/                      0700, every job's hidden path
     installation-id
     links/<dir>/                one per link, <dir> a cuid2 the supervisor picks
-      link.json                 { "link": "https://cloud.happy.engineering", "credentialDiscovery": true }
+      link.json                 { "link": "https://cloud.happy.engineering" }
       credentials.json          0600, as api.md, Joining and credentials
       proxy-ca.key, proxy-ca.crt
       net/                      isolated networking's proxy sockets (Linux)

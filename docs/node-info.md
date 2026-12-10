@@ -196,21 +196,16 @@ Which `exec.start` `limits` (api.md) this node enforces. A limit marked `false` 
 The environment a command would usually get on this machine, for the control plane to copy into
 `exec.start`. It holds `PATH`, `HOME` (`USERPROFILE` on Windows), `USER` (`USERNAME` on
 Windows), `LANG` and `TMPDIR` (`TEMP` and `TMP` on Windows) when set in the supervisor's
-environment, and also `SystemRoot` on Windows. With a workload user, `HOME` and `USER` are that
-user's home directory and name. Nothing else of the supervisor's environment is reported.
+environment, `SHELL` (the user's login shell) on Unix without a workload user, and also
+`SystemRoot` on Windows. With a workload user, `HOME` and `USER` are that user's home directory
+and name. Nothing else of the supervisor's environment is reported.
 
 ### `personal`
 
-Present only on a node in personal mode (personal.md), that is, a supervisor an app runs as the
-signed-in user, linked to several control planes:
-
-```json
-{ "credentialDiscovery": true }
-```
-
-`credentialDiscovery` is whether this link's control plane may run `credentials.discover`
-(api.md), as the person last decided in the app. Newer than the key registry, so it travels as
-text.
+`{}`, present only on a node in personal mode (personal.md): a supervisor an app runs as the
+signed-in user, linked to several control planes. It is absent on any other node. Its work runs
+as that user, so raw `fs.read` and `exec.start` reach the user's own files and programs. Newer
+than the key registry, so it travels as text.
 
 ### `collectedAtMs`
 

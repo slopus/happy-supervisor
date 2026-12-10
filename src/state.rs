@@ -425,8 +425,6 @@ impl StateDir {
 pub struct LinkSettings {
     /// The app's name for the link.
     pub link: String,
-    /// Whether the link's control plane may run `credentials.discover`.
-    pub credential_discovery: bool,
 }
 
 /// `private/system`: who `{"mode": "system"}` work runs as (policy.md, System access).
@@ -719,7 +717,6 @@ mod tests {
         let left = state.stage_link().unwrap();
         let settings = LinkSettings {
             link: "https://a.example".to_string(),
-            credential_discovery: true,
         };
         let link = state.commit_link(&staged, &settings).unwrap();
         assert!(!staged.private_dir().exists());
@@ -743,7 +740,7 @@ mod tests {
         assert!(!left.private_dir().exists());
         assert_eq!(
             std::fs::read_to_string(link.private_dir().join("link.json")).unwrap(),
-            "{\n  \"link\": \"https://a.example\",\n  \"credentialDiscovery\": true\n}"
+            "{\n  \"link\": \"https://a.example\"\n}"
         );
 
         link.remove_link().unwrap();

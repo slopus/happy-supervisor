@@ -10,8 +10,9 @@ and how to install the node is in [docs/install.md](docs/install.md).
 
 1. The node trusts exactly one control plane. The control plane decides what runs on the
    machine; the node enforces what the control plane asks for and adds nothing of its own.
-   In personal mode ([docs/personal.md](docs/personal.md)) one process an app runs as its user
-   holds several links, and each link is such a node: its own credential, session, processes,
+   In personal mode ([docs/personal.md](docs/personal.md)) an app runs the supervisor as its
+   user, by default one process and state folder per control plane. With `--multi-link` one
+   process holds several links, and each link is such a node: its own credential, session, processes,
    watches, streams and tunnels, which no other link's control plane can see or reach, and no
    link's sandboxed work can read another link's credentials. The app drives it only over the
    child process's own stdin and stdout; join tokens never appear in argv. A personal node

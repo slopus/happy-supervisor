@@ -77,14 +77,28 @@ enum Op {
 
 /// Runs personal mode on this process's stdin and stdout until stdin ends or `stop` resolves.
 /// Takes the state directory's lock first.
-pub async fn run(state: StateDir, stop: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+pub async fn run(
+    state: StateDir,
+    links: Links,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    serve(state, stdin, tokio::io::stdout(), stop).await
+    serve(state, links, stdin, tokio::io::stdout(), stop).await
+}
+
+/// How many links one process holds (personal.md, Links).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Links {
+    /// The default: one, so an app runs a process per control plane.
+    One,
+    /// `--multi-link`: any number.
+    Many,
 }
 
 /// [`run`] over any reader and writer, for tests.
 pub async fn serve(
     state: StateDir,
+    limit: Links,
     input: impl AsyncBufRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     stop: impl Future<Output = ()> + Send + 'static,
@@ -110,6 +124,7 @@ pub async fn serve(
     });
     let hub = Arc::new(Hub {
         root: state,
+        limit,
         links: Mutex::new(BTreeMap::new()),
         adding: Mutex::new(HashSet::new()),
         lines,
@@ -156,6 +171,7 @@ pub async fn serve(
 /// Every link of the process, and the control channel's output.
 struct Hub {
     root: StateDir,
+    limit: Links,
     links: Mutex<BTreeMap<String, Running>>,
     /// Link IDs a `link.add` is joining.
     adding: Mutex<HashSet<String>>,
@@ -219,38 +235,38 @@ impl Hub {
 
     /// Handles one request line and writes its reply.
     async fn request(self: &Arc<Self>, line: &str) {
-        let (id, result) = match serde_json::from_str::<Json>(line) {
+        let (id, result): (Json, Result<Json, Refusal>) = match serde_json::from_str::<Json>(line) {
             Ok(Json::Object(mut request)) => {
                 let id = request.remove("id").unwrap_or(Json::Null);
                 let result = match id {
                     Json::String(_) | Json::Number(_) => {
                         match serde_json::from_value::<Op>(Json::Object(request)) {
                             Ok(op) => self.perform(op).await,
-                            Err(err) => Err(Error::invalid_params(err.to_string())),
+                            Err(err) => Err(Error::invalid_params(err.to_string()).into()),
                         }
                     }
-                    _ => Err(Error::invalid_params(
-                        "a request needs an id, a string or a number",
-                    )),
+                    _ => Err(
+                        Error::invalid_params("a request needs an id, a string or a number").into(),
+                    ),
                 };
                 (id, result)
             }
             Ok(_) => (
                 Json::Null,
-                Err(Error::invalid_params("a request is a JSON object")),
+                Err(Error::invalid_params("a request is a JSON object").into()),
             ),
             Err(_) => (
                 Json::Null,
-                Err(Error::invalid_params("a request is one line of JSON")),
+                Err(Error::invalid_params("a request is one line of JSON").into()),
             ),
         };
         self.send(match result {
             Ok(ok) => json!({ "id": id, "ok": ok }),
-            Err(error) => json!({ "id": id, "error": error }),
+            Err(error) => json!({ "id": id, "error": error.to_json() }),
         });
     }
 
-    async fn perform(self: &Arc<Self>, op: Op) -> Result<Json> {
+    async fn perform(self: &Arc<Self>, op: Op) -> Result<Json, Refusal> {
         match op {
             Op::Add {
                 link,
@@ -276,11 +292,12 @@ impl Hub {
         join_url: &str,
         join_token: &str,
         name: Option<String>,
-    ) -> Result<LinkInfo> {
+    ) -> Result<LinkInfo, Refusal> {
         if link.is_empty() || link.len() > MAX_LINK_ID_BYTES {
             return Err(Error::invalid_params(format!(
                 "a link ID is 1 to {MAX_LINK_ID_BYTES} bytes"
-            )));
+            ))
+            .into());
         }
         let in_use = || {
             Error::new(
@@ -288,8 +305,16 @@ impl Hub {
                 format!("the link {link:?} exists; remove it first"),
             )
         };
-        if lock(&self.links).contains_key(&link) || !lock(&self.adding).insert(link.clone()) {
-            return Err(in_use());
+        {
+            let links = lock(&self.links);
+            let mut adding = lock(&self.adding);
+            if links.contains_key(&link) || adding.contains(&link) {
+                return Err(in_use().into());
+            }
+            if self.limit == Links::One && !(links.is_empty() && adding.is_empty()) {
+                return Err(Refusal::LinkLimit);
+            }
+            adding.insert(link.clone());
         }
         let added = self.join(&link, join_url, join_token, name).await;
         lock(&self.adding).remove(&link);
@@ -382,6 +407,32 @@ impl Running {
         let _ = self.task.await;
         self.reporter.abort();
         self.state
+    }
+}
+
+/// A control-channel error: an api.md error, or `link_limit`, which only this channel has.
+enum Refusal {
+    Error(Error),
+    /// A second link in a process without `--multi-link`.
+    LinkLimit,
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Refusal {
+        Refusal::Error(error)
+    }
+}
+
+impl Refusal {
+    fn to_json(&self) -> Json {
+        match self {
+            Refusal::Error(error) => json!(error),
+            Refusal::LinkLimit => json!({
+                "kind": "link_limit",
+                "message": "this supervisor holds one link; run one per control plane, or start \
+                            it with --multi-link",
+            }),
+        }
     }
 }
 

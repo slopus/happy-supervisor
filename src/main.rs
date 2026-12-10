@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use happy_supervisor::client::{self, RunExit};
 use happy_supervisor::identity::{self, Identity};
 use happy_supervisor::state::{StateDir, SystemAccess};
-use happy_supervisor::{Error, ErrorKind, enroll, helper, node_info, sandbox, serve};
+use happy_supervisor::{Error, ErrorKind, enroll, helper, node_info, personal, sandbox, serve};
 
 /// The argument that makes this binary an isolated command's SSH `ProxyCommand` (proxy.md).
 const CONNECT_ARG: &str = "__connect";
@@ -65,12 +65,16 @@ enum Command {
         #[arg(long)]
         workload_user: Option<String>,
     },
-    /// Run inside an app, as its user, with one link per control plane (docs/personal.md). The
-    /// app drives it with JSON lines on stdin and stdout; it exits when stdin ends.
+    /// Run inside an app, as its user, linked to one control plane (docs/personal.md). The app
+    /// drives it with JSON lines on stdin and stdout; it exits when stdin ends.
     Personal {
-        /// The supervisor's own folder in the app's data folder.
+        /// The supervisor's own folder in the app's data folder, one per process.
         #[arg(long)]
         state_dir: PathBuf,
+        /// Hold any number of links in this process. Without it, one: an app runs one
+        /// supervisor per control plane, each with its own state folder.
+        #[arg(long)]
+        multi_link: bool,
     },
     /// Create the Windows sandbox's accounts and firewall filters. Run once, as an
     /// administrator, as the account that runs the supervisor.
@@ -261,9 +265,16 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
             serve::serve_until(state, listen, token, listening, client::shutdown_signal()).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Personal { state_dir } => {
+        Command::Personal {
+            state_dir,
+            multi_link,
+        } => {
             let state = open_state(Some(state_dir), None)?;
-            happy_supervisor::personal::run(state, client::shutdown_signal()).await?;
+            let links = match multi_link {
+                true => personal::Links::Many,
+                false => personal::Links::One,
+            };
+            personal::run(state, links, client::shutdown_signal()).await?;
             Ok(ExitCode::SUCCESS)
         }
         #[cfg(windows)]

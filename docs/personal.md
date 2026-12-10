@@ -2,15 +2,21 @@
 
 Personal mode is the supervisor embedded in an app, such as Happy Desktop. The app starts it as a
 child process, as the signed-in user, for as long as the app runs. It needs no root, no service
-manager, no workload user and no installer. One process holds several **links**, one per control
-plane the person signed in to, each with its own credentials and session.
+manager, no workload user and no installer. By default one process holds one **link**, to one
+control plane, so the app runs one supervisor per server the person signed in to, each in a state
+folder of its own, with its own installation ID, credentials and lock:
 
 ```
-happy-supervisor personal --state-dir <app data>/supervisor
+happy-supervisor personal --state-dir <app data>/supervisor/<server>
+happy-supervisor personal --state-dir <app data>/supervisor --multi-link
 ```
 
 * `--state-dir` is required: the app gives the supervisor a folder of its own under the app's
   data folder. The process locks it (`lock`), so one personal supervisor runs per folder.
+* `--multi-link` lets one process hold any number of links, one per control plane, sharing the
+  process's installation ID. Without it a second `link.add` is refused with `link_limit` while a
+  link exists or is being added; the link's own ID is still `already_exists`. A folder that
+  already holds several links (from a `--multi-link` run) keeps serving them all.
 * The supervisor's stdin and stdout are the **control channel** (below), so the app must start it
   with both as pipes. stderr is its log, for the app to keep or drop.
 * **It dies with the app.** When stdin reaches end of file, the supervisor ends every link (each
@@ -70,7 +76,8 @@ A request carries an `id` (a string or a number, which the reply echoes) and an 
 { "id": 1, "op": "link.add", "link": "https://cloud.happy.engineering", "joinUrl": "https://cloud.happy.engineering/api/nodes/join", "joinToken": "jt_…", "name": "Steve's MacBook" }
 ```
 
-The reply is `ok` with the result, or `error` with an api.md error `kind` and `message`:
+The reply is `ok` with the result, or `error` with a `kind` and `message`. The kinds are
+api.md's, and `link_limit`, which only this channel has:
 
 ```json
 { "id": 1, "ok": { "link": { "link": "https://cloud.happy.engineering", "name": "Steve's MacBook", "nodeId": "n_…", "endpoint": "wss://cloud.happy.engineering/nodes/connect", "state": "connecting" } } }
@@ -87,7 +94,14 @@ hostname). Joins `joinUrl` with `joinToken` exactly as `happy-supervisor join` d
 Joining and credentials), stores the credentials under the link, starts connecting, and replies
 with the link (below) once the credentials are stored. A failed join stores nothing: `invalid_params`
 for a bad URL, `permission_denied` for a refused token, `io` for anything else. A link ID in use
-is `already_exists`: remove the link first. Any other field is `invalid_params`.
+is `already_exists`: remove the link first. Without `--multi-link`, a second link is
+`link_limit`, before anything is joined, so its join token is not spent:
+
+```json
+{ "id": 2, "error": { "kind": "link_limit", "message": "this supervisor holds one link; run one per control plane, or start it with --multi-link" } }
+```
+
+Any other field is `invalid_params`.
 
 #### `link.remove`
 

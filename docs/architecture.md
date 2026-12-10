@@ -38,7 +38,7 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `link::Session`: the sans-IO session state machine (lanes with deficit round robin, parts and their reassembly, droppable/retained budgets and drop accounting, UUIDv7 frame IDs assigned as frames are written, kept frames and resend on resume, cursor acks, dedup by frame ID, lost-session detection). `link::lane_of` derives a message's lane. Used unchanged by the node and `testing::ControlPlane`; `Role` is the only difference | `link` | scaffold |
 | `Outbox`: the cloneable handle exec, watch and the driver use to send events, commands and replies into the session | `link` | scaffold |
 | `enroll::join`, `client::run` (WebSocket, reconnect loop, driving the `Session`), `client::serve_until` (the same driver over accepted sockets, each taking over from the last), `testing::ControlPlane` | `enroll`, `client`, `testing` | transport track |
-| `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`), `client::run_link` (`run` for one link, reporting its state) | `personal`, `client` | scaffold |
+| `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, `Links::One` by default or `Links::Many` with `--multi-link`, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`), `client::run_link` (`run` for one link, reporting its state) | `personal`, `client` | scaffold |
 | `serve::serve_until` (`serve --listen`: the TCP or Unix listener, token check, upgrade; serve.md), `ControlPlaneLink` (a control-plane `Session` over the node's latest accepted or dialed socket: pings, dead connections, commands, events; api.md, Control-plane library), `Controller` (that link over a WebSocket it dials, redialing) | `serve`, `server`, `controller` | scaffold |
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |
@@ -228,7 +228,9 @@ Default: Linux `$XDG_STATE_HOME/happy-supervisor` (else `~/.local/state/happy-su
 * `public/`: `ca-bundle.pem`, rewritten at each start (proxy.md). Sandboxed commands with a
   `proxy` get read access to that one file.
 
-In personal mode (personal.md) the state directory is the app's, and each link has its own
+In personal mode (personal.md) the state directory is the app's: by default one per process and
+so one per control plane, since a process holds one link unless started with `--multi-link`.
+Each link has its own
 `private/links/<dir>/` (credentials, `link.json`, the proxy CA, `net/`) and
 `public/links/<dir>/ca-bundle.pem`. The installation ID stays at `private/installation-id`, and
 the hidden path of every job is all of `private/`, so no link's sandboxed work reads another

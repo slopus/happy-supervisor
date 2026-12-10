@@ -29,9 +29,15 @@ struct App {
 
 impl App {
     fn start(state: &Path, home: &Path) -> App {
+        App::start_with(state, home, &[])
+    }
+
+    /// [`App::start`] with more arguments, such as `--multi-link`.
+    fn start_with(state: &Path, home: &Path, args: &[&str]) -> App {
         let mut child = Command::new(BIN)
             .args(["personal", "--state-dir"])
             .arg(state)
+            .args(args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", home)
@@ -182,7 +188,7 @@ async fn one_process_serves_two_control_planes_apart() {
         ControlPlane::start().await.unwrap(),
         ControlPlane::start().await.unwrap(),
     );
-    let mut app = App::start(&state, &home);
+    let mut app = App::start_with(&state, &home, &["--multi-link"]);
 
     let ready = app.line().await;
     let installation_id = std::fs::read_to_string(private(&state).join("installation-id")).unwrap();
@@ -370,10 +376,41 @@ async fn one_process_serves_two_control_planes_apart() {
 
     // The links outlive the process; stdin ending ends it.
     assert_eq!(app.close().await, Some(0));
-    let mut app = App::start(&state, &home);
+    let mut app = App::start_with(&state, &home, &["--multi-link"]);
     let ready = app.line().await;
     assert_eq!(ready["links"][0]["link"], json!("b"));
     app.state("b", "revoked").await;
+    assert_eq!(app.close().await, Some(0));
+}
+
+#[tokio::test]
+async fn by_default_a_process_holds_one_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (a, b) = (
+        ControlPlane::start().await.unwrap(),
+        ControlPlane::start().await.unwrap(),
+    );
+    let mut app = App::start(&state, dir.path());
+    app.line().await;
+    app.request(add(&a, "a")).await.unwrap();
+    app.state("a", "connected").await;
+    let refused = app.request(add(&b, "b")).await.unwrap_err();
+    assert_eq!(
+        refused,
+        json!({ "kind": "link_limit", "message": "this supervisor holds one link; run one per \
+            control plane, or start it with --multi-link" })
+    );
+    assert!(b.joins().is_empty(), "the join token was not spent");
+    assert_eq!(link_dirs(&state).len(), 1);
+    // The same ID is still `already_exists`, and a removed link frees the place.
+    let again = app.request(add(&a, "a")).await.unwrap_err();
+    assert_eq!(again["kind"], json!("already_exists"));
+    app.request(json!({ "op": "link.remove", "link": "a" }))
+        .await
+        .unwrap();
+    app.request(add(&b, "b")).await.unwrap();
+    app.state("b", "connected").await;
     assert_eq!(app.close().await, Some(0));
 }
 

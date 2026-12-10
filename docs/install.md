@@ -14,8 +14,8 @@ page is the same by hand.
 
 An app such as Happy Desktop does not install the supervisor. It downloads the release binary,
 checks it like the installers do, and runs `happy-supervisor personal --state-dir <its folder>`
-as the signed-in user for as long as it runs, with one link per control plane
-([personal.md](personal.md)). Nothing here applies to it: no root, service, workload user or
+as the signed-in user for as long as it runs, one process per control plane, handing it connect
+tokens over stdin instead of joining ([personal.md](personal.md)). Nothing here applies to it: no root, service, workload user or
 `install.sh`. On Linux, sandboxed work needs bubblewrap installed and unprivileged user
 namespaces allowed (step 3 below); without them the links still run, and NodeInfo `sandbox`
 says why sandboxing is unavailable.

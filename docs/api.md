@@ -81,9 +81,13 @@ Processes and watches **outlive connections and sessions**. They keep running wh
 redials.
 
 In personal mode ([personal.md](personal.md)) an app runs the supervisor as the signed-in user,
-by default one process per control plane, each with its own state folder, joined and connected
-as above. With `--multi-link` one process holds a link per control plane, each a node of its
-own.
+by default one process per control plane, each with its own state folder. A personal node does
+not join and stores no node token. The app gives it the endpoint and its node ID, and before each
+connection a short-lived connect token, which goes in `Authorization: Bearer` like a node token
+and is used once. A `401` or `403` makes it ask the app for one more token, and a second refusal
+in a row stops the link as revoked. Sessions resume across tokens. A personal node replies
+`permission_denied` to `node.update`. With `--multi-link` one process holds a link per control
+plane, each a node of its own.
 
 ## Link protocol
 

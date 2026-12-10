@@ -41,34 +41,35 @@ pub enum LinkState {
     },
 }
 
-/// The link object of the control channel. Never the node token.
+/// The link object of the control channel. Never a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInfo {
     pub link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
+    pub node_id: String,
+    pub endpoint: String,
     #[serde(flatten)]
     pub state: LinkState,
 }
 
-/// A request on the control channel, without its `id`. Not `Debug`: `link.add` holds a join
-/// token.
+/// A request on the control channel, without its `id`. Not `Debug`: `link.add` and
+/// `link.token` hold a connect token.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Op {
     #[serde(rename = "link.add")]
     Add {
         link: String,
-        join_url: String,
-        join_token: String,
+        endpoint: String,
+        node_id: String,
+        token: String,
         #[serde(default)]
         name: Option<String>,
     },
+    #[serde(rename = "link.token")]
+    Token { link: String, token: String },
     #[serde(rename = "link.remove")]
     Remove { link: String },
     #[serde(rename = "link.list")]
@@ -130,7 +131,7 @@ pub async fn serve(
         lines,
     });
     for (state, settings) in stored {
-        hub.start(state, settings);
+        hub.start(state, settings, None);
     }
     let links = hub.list().await;
     hub.send(json!({
@@ -181,6 +182,9 @@ struct Hub {
 /// One running link.
 struct Running {
     state: StateDir,
+    settings: LinkSettings,
+    /// Connect tokens for the link, each used once (personal.md, Connect tokens).
+    tokens: mpsc::UnboundedSender<String>,
     status: watch::Receiver<LinkState>,
     /// Dropping it stops the link.
     stop: oneshot::Sender<()>,
@@ -193,9 +197,26 @@ impl Hub {
         let _ = self.lines.send(line);
     }
 
-    /// Starts serving a stored link, and reports each change of its state as a `link` event.
-    fn start(self: &Arc<Self>, state: StateDir, settings: LinkSettings) {
+    /// Starts serving a stored link, with `token` for its first connection when the app gave
+    /// one.
+    fn start(self: &Arc<Self>, state: StateDir, settings: LinkSettings, token: Option<String>) {
         let (status_tx, status) = watch::channel(LinkState::Connecting { last_error: None });
+        let (tokens, next) = mpsc::unbounded_channel();
+        if let Some(token) = token {
+            let _ = tokens.send(token);
+        }
+        let ask = {
+            let (lines, link) = (self.lines.clone(), settings.link.clone());
+            Box::new(move || {
+                let _ = lines.send(json!({ "event": "tokenNeeded", "link": link }));
+            })
+        };
+        let app = client::AppAuth {
+            endpoint: settings.endpoint.clone(),
+            node_id: settings.node_id.clone(),
+            tokens: next,
+            ask,
+        };
         let (stop, stopped) = oneshot::channel::<()>();
         let task = {
             let state = state.clone();
@@ -204,7 +225,7 @@ impl Hub {
                 let stopped = async {
                     let _ = stopped.await;
                 };
-                match client::run_link(state, status_tx, stopped).await {
+                match client::run_link(state, app, status_tx, stopped).await {
                     Ok(RunExit::Revoked) => tracing::warn!("link {link:?} was revoked"),
                     Ok(RunExit::Interrupted) => {}
                     Err(err) => tracing::error!("link {link:?} stopped: {err}"),
@@ -225,6 +246,8 @@ impl Hub {
         };
         let running = Running {
             state,
+            settings: settings.clone(),
+            tokens,
             status,
             stop,
             task,
@@ -270,12 +293,25 @@ impl Hub {
         match op {
             Op::Add {
                 link,
-                join_url,
-                join_token,
+                endpoint,
+                node_id,
+                token,
                 name,
             } => {
-                let info = self.add(link, &join_url, &join_token, name).await?;
+                let settings = LinkSettings {
+                    link,
+                    endpoint,
+                    node_id,
+                    name,
+                };
+                let info = self.add(settings, token).await?;
                 Ok(json!({ "link": info }))
+            }
+            Op::Token { link, token } => {
+                let links = lock(&self.links);
+                let running = links.get(&link).ok_or_else(|| unknown(&link))?;
+                let _ = running.tokens.send(token);
+                Ok(json!({}))
             }
             Op::Remove { link } => {
                 self.remove(&link).await?;
@@ -285,17 +321,27 @@ impl Hub {
         }
     }
 
-    /// `link.add`: joins into a staged directory, puts it in place, and starts the link.
+    /// `link.add`: stores the link's settings, nothing secret, and starts it with `token`.
     async fn add(
         self: &Arc<Self>,
-        link: String,
-        join_url: &str,
-        join_token: &str,
-        name: Option<String>,
+        settings: LinkSettings,
+        token: String,
     ) -> Result<LinkInfo, Refusal> {
+        let link = settings.link.clone();
         if link.is_empty() || link.len() > MAX_LINK_ID_BYTES {
             return Err(Error::invalid_params(format!(
                 "a link ID is 1 to {MAX_LINK_ID_BYTES} bytes"
+            ))
+            .into());
+        }
+        crate::enroll::check_url(&settings.endpoint, "wss", "ws")?;
+        let node_id = &settings.node_id;
+        if node_id.is_empty()
+            || node_id.len() > MAX_LINK_ID_BYTES
+            || node_id.chars().any(char::is_control)
+        {
+            return Err(Error::invalid_params(format!(
+                "a node ID is 1 to {MAX_LINK_ID_BYTES} bytes without control characters"
             ))
             .into());
         }
@@ -316,41 +362,24 @@ impl Hub {
             }
             adding.insert(link.clone());
         }
-        let added = self.join(&link, join_url, join_token, name).await;
-        lock(&self.adding).remove(&link);
-        let (state, settings) = added?;
-        self.start(state, settings);
-        let info = self.info(&link).await.ok_or_else(|| {
-            Error::not_found(format!("the link {link:?} was removed while it was added"))
-        })?;
-        self.send(json!({ "event": "link", "link": info }));
-        Ok(info)
-    }
-
-    async fn join(
-        &self,
-        link: &str,
-        join_url: &str,
-        join_token: &str,
-        name: Option<String>,
-    ) -> Result<(StateDir, LinkSettings)> {
-        let root = self.root.clone();
-        let staged = blocking(move || root.stage_link()).await?;
-        let joined = crate::enroll::join_with(join_url, join_token, name, true, &staged).await;
-        let settings = LinkSettings {
-            link: link.to_owned(),
-        };
         let root = self.root.clone();
         let stored = settings.clone();
-        let committed = blocking(move || {
-            let committed = joined.and_then(|_| root.commit_link(&staged, &stored));
+        let added = blocking(move || {
+            let staged = root.stage_link()?;
+            let committed = root.commit_link(&staged, &stored);
             if committed.is_err() {
                 let _ = staged.remove_link();
             }
             committed
         })
-        .await?;
-        Ok((committed, settings))
+        .await;
+        lock(&self.adding).remove(&link);
+        self.start(added?, settings, Some(token));
+        let info = self.info(&link).await.ok_or_else(|| {
+            Error::not_found(format!("the link {link:?} was removed while it was added"))
+        })?;
+        self.send(json!({ "event": "link", "link": info }));
+        Ok(info)
     }
 
     /// `link.remove`: stops the link, which says `bye` and kills its commands, then deletes its
@@ -376,20 +405,17 @@ impl Hub {
         infos
     }
 
-    /// The link object of a running link, its credentials read again, or `None` once removed.
+    /// The link object of a running link, or `None` once removed.
     async fn info(&self, link: &str) -> Option<LinkInfo> {
-        let (state, status) = {
-            let links = lock(&self.links);
-            let running = links.get(link)?;
-            (running.state.clone(), running.status.borrow().clone())
-        };
-        let credentials = blocking(move || state.credentials()).await.ok().flatten();
+        let links = lock(&self.links);
+        let running = links.get(link)?;
+        let settings = &running.settings;
         Some(LinkInfo {
             link: link.to_owned(),
-            name: credentials.as_ref().map(|c| c.name.clone()),
-            node_id: credentials.as_ref().map(|c| c.node_id.clone()),
-            endpoint: credentials.map(|c| c.endpoint),
-            state: status,
+            name: settings.name.clone(),
+            node_id: settings.node_id.clone(),
+            endpoint: settings.endpoint.clone(),
+            state: running.status.borrow().clone(),
         })
     }
 

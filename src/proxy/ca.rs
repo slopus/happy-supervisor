@@ -59,6 +59,17 @@ impl NodeCa {
             Some(loaded) => loaded,
             None => create(private_dir)?,
         };
+        NodeCa::with(key, cert, public_dir)
+    }
+
+    /// A new CA held only in memory, for a process that keeps no secret on disk (personal.md).
+    /// Rewrites `public_dir/ca-bundle.pem` like [`NodeCa::load_or_create`]. Blocking.
+    pub fn ephemeral(public_dir: &Path) -> Result<NodeCa> {
+        let (key, cert) = generate()?;
+        NodeCa::with(key, cert.der().clone(), public_dir)
+    }
+
+    fn with(key: KeyPair, cert: CertificateDer<'static>, public_dir: &Path) -> Result<NodeCa> {
         let bundle = public_dir.join(BUNDLE_FILE);
         write_bundle(&bundle, &cert)?;
         Ok(NodeCa {
@@ -166,13 +177,7 @@ fn load(private_dir: &Path) -> Result<Option<(KeyPair, CertificateDer<'static>)>
 }
 
 fn create(private_dir: &Path) -> Result<(KeyPair, CertificateDer<'static>)> {
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rcgen_error)?;
-    let mut params = ca_params();
-    let now = OffsetDateTime::now_utc();
-    params.serial_number = Some(random_serial()?);
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(3653);
-    let cert = params.self_signed(&key).map_err(rcgen_error)?;
+    let (key, cert) = generate()?;
     write_atomically(
         &private_dir.join(KEY_FILE),
         key.serialize_pem().as_bytes(),
@@ -180,6 +185,18 @@ fn create(private_dir: &Path) -> Result<(KeyPair, CertificateDer<'static>)> {
     )?;
     write_atomically(&private_dir.join(CERT_FILE), cert.pem().as_bytes(), false)?;
     Ok((key, cert.der().clone()))
+}
+
+/// A new CA key and its self-signed certificate.
+fn generate() -> Result<(KeyPair, rcgen::Certificate)> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(rcgen_error)?;
+    let mut params = ca_params();
+    let now = OffsetDateTime::now_utc();
+    params.serial_number = Some(random_serial()?);
+    params.not_before = now - Duration::days(1);
+    params.not_after = now + Duration::days(3653);
+    let cert = params.self_signed(&key).map_err(rcgen_error)?;
+    Ok((key, cert))
 }
 
 fn write_bundle(path: &Path, ca: &CertificateDer<'_>) -> Result<()> {

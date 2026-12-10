@@ -410,6 +410,12 @@ impl StateDir {
         Ok(())
     }
 
+    /// One link of a personal supervisor, whose connect tokens come from the app and whose CA
+    /// lives in memory: nothing secret is stored for it.
+    pub fn is_link(&self) -> bool {
+        self.link.is_some()
+    }
+
     fn link_named(&self, name: String) -> StateDir {
         StateDir {
             root: self.root.clone(),
@@ -419,12 +425,19 @@ impl StateDir {
     }
 }
 
-/// A personal link's own settings, `link.json` beside its credentials (personal.md).
+/// A personal link's settings, `link.json`: where it connects and as whom, nothing secret
+/// (personal.md).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkSettings {
     /// The app's name for the link.
     pub link: String,
+    /// The WebSocket URL the link connects to.
+    pub endpoint: String,
+    pub node_id: String,
+    /// NodeInfo `name`. `None` is the hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// `private/system`: who `{"mode": "system"}` work runs as (policy.md, System access).
@@ -712,16 +725,18 @@ mod tests {
         assert!(state.links().unwrap().is_empty());
 
         let staged = state.stage_link().unwrap();
-        staged.store_credentials(&credentials("nt_1")).unwrap();
         // An interrupted add leaves a staged link, which the next listing removes.
         let left = state.stage_link().unwrap();
         let settings = LinkSettings {
             link: "https://a.example".to_string(),
+            endpoint: "wss://a.example/nodes/connect".to_string(),
+            node_id: "n_1".to_string(),
+            name: None,
         };
         let link = state.commit_link(&staged, &settings).unwrap();
         assert!(!staged.private_dir().exists());
         assert_eq!(link.installation_id().unwrap(), id);
-        assert_eq!(link.credentials().unwrap(), Some(credentials("nt_1")));
+        assert!(link.is_link() && !state.is_link());
         assert_eq!(link.hidden_dir(), tmp.path().join("private"));
         assert!(
             link.private_dir()
@@ -740,7 +755,7 @@ mod tests {
         assert!(!left.private_dir().exists());
         assert_eq!(
             std::fs::read_to_string(link.private_dir().join("link.json")).unwrap(),
-            "{\n  \"link\": \"https://a.example\"\n}"
+            "{\n  \"link\": \"https://a.example\",\n  \"endpoint\": \"wss://a.example/nodes/connect\",\n  \"nodeId\": \"n_1\"\n}"
         );
 
         link.remove_link().unwrap();

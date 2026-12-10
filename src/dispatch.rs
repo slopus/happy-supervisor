@@ -59,8 +59,15 @@ impl Node {
             state.open_to_workload()?;
         }
         let installation_id = state.installation_id()?;
-        let name = state.credentials()?.map(|c| c.name);
-        let ca = NodeCa::load_or_create(&state.private_dir(), &state.public_dir())?;
+        // A personal link stores no secret: its name is in `link.json`, its CA in memory.
+        let (name, ca) = if state.is_link() {
+            let name = state.link_settings()?.name;
+            (name, NodeCa::ephemeral(&state.public_dir())?)
+        } else {
+            let name = state.credentials()?.map(|c| c.name);
+            let ca = NodeCa::load_or_create(&state.private_dir(), &state.public_dir())?;
+            (name, ca)
+        };
         let denied = outbox.clone();
         let proxy = ProxyManager::new(outbox.clone(), ca, move |event| denied.net_denied(event));
         let records = crate::sandbox::placeholder_records(&state.private_dir());
@@ -275,6 +282,13 @@ impl Node {
     }
 
     async fn update(&self, update: NodeUpdate) -> Result<()> {
+        if self.personal {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "a personal node stores no credential: its endpoint and connect tokens come from \
+                 the app",
+            ));
+        }
         if let Some(endpoint) = &update.endpoint {
             crate::enroll::check_url(endpoint, "wss", "ws")?;
         }

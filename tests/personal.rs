@@ -1,5 +1,5 @@
 //! Personal mode (docs/personal.md): the real binary as an app runs it, driven over its control
-//! channel, linked to two control planes at once.
+//! channel, connecting with tokens the app hands over and storing none.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ struct App {
     /// Events read while waiting for something else, oldest first.
     events: Vec<Json>,
     next_id: u64,
+    /// Every token handed to the supervisor, to look for on disk.
+    tokens: Vec<String>,
 }
 
 impl App {
@@ -56,6 +58,7 @@ impl App {
             stdout,
             events: Vec::new(),
             next_id: 1,
+            tokens: Vec::new(),
         }
     }
 
@@ -78,6 +81,9 @@ impl App {
     /// Sends a request and returns its reply, `ok` or `error`, keeping the events that came
     /// meanwhile.
     async fn request(&mut self, mut request: Json) -> Result<Json, Json> {
+        if let Some(token) = request["token"].as_str() {
+            self.tokens.push(token.to_owned());
+        }
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
@@ -96,19 +102,18 @@ impl App {
         }
     }
 
-    /// The first event, kept or new, that `wanted` accepts. Earlier ones are dropped.
+    /// The first event, kept or new, that `wanted` accepts. The others stay kept.
     async fn event(&mut self, wanted: impl Fn(&Json) -> bool) -> Json {
         if let Some(at) = self.events.iter().position(&wanted) {
-            self.events.drain(..at);
-            return self.events.remove(0);
+            return self.events.remove(at);
         }
-        self.events.clear();
         loop {
             let line = self.line().await;
             assert!(line.get("event").is_some(), "an unasked reply: {line}");
             if wanted(&line) {
                 return line;
             }
+            self.events.push(line);
         }
     }
 
@@ -119,6 +124,14 @@ impl App {
         })
         .await["link"]
             .clone()
+    }
+
+    /// Waits for `tokenNeeded` for `link` and answers it with `token`.
+    async fn answer(&mut self, link: &str, token: String) {
+        self.event(|e| *e == json!({ "event": "tokenNeeded", "link": link }))
+            .await;
+        let given = json!({ "op": "link.token", "link": link, "token": token });
+        assert_eq!(self.request(given).await, Ok(json!({})));
     }
 
     /// Closes stdin, as an app that exits does, and waits for the exit code.
@@ -132,10 +145,11 @@ impl App {
     }
 }
 
-fn add(cp: &ControlPlane, link: &str) -> Json {
+/// `link.add` for `cp`, with a fresh connect token.
+fn add(cp: &ControlPlane, link: &str, node_id: &str) -> Json {
     json!({
-        "op": "link.add", "link": link, "joinUrl": cp.join_url(), "joinToken": cp.issue_join_token(),
-        "name": format!("laptop for {link}")
+        "op": "link.add", "link": link, "endpoint": cp.endpoint(), "nodeId": node_id,
+        "token": cp.issue_connect_token(), "name": format!("laptop for {link}")
     })
 }
 
@@ -154,6 +168,47 @@ fn link_dirs(state: &Path) -> Vec<String> {
         .unwrap_or_default();
     dirs.sort();
     dirs
+}
+
+/// Every file under `dir`, with its contents.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.push((path.clone(), std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+    found
+}
+
+/// Fails if anything under `state` holds a token, a node credential or a private key.
+fn nothing_secret_in(state: &Path, tokens: &[String]) {
+    let files = files(state);
+    assert!(!files.is_empty());
+    for (path, contents) in files {
+        let text = String::from_utf8_lossy(&contents);
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            !["credentials.json", "proxy-ca.key"].contains(&name.as_ref()),
+            "{} is on disk",
+            path.display()
+        );
+        assert!(
+            !text.contains("PRIVATE KEY"),
+            "{} holds a key",
+            path.display()
+        );
+        for token in tokens {
+            assert!(
+                !text.contains(token.as_str()),
+                "{} holds a token",
+                path.display()
+            );
+        }
+    }
 }
 
 /// A command and its reply, in time.
@@ -197,27 +252,26 @@ async fn one_process_serves_two_control_planes_apart() {
         json!({ "event": "ready", "version": happy_supervisor::VERSION, "installationId": installation_id, "links": [] })
     );
 
-    // Each link joins as a node of its own, with the process's one installation ID.
-    let added = app.request(add(&a, "https://a.example")).await.unwrap();
-    let a_id = a.joins()[0].node_id.clone();
+    // Each link is a node of its own, with the process's one installation ID, and joins nothing.
+    let added = app
+        .request(add(&a, "https://a.example", "n_a"))
+        .await
+        .unwrap();
     assert_eq!(
         added,
         json!({ "link": { "link": "https://a.example", "name": "laptop for https://a.example",
-            "nodeId": a_id, "endpoint": a.endpoint(), "state": "connecting" } })
+            "nodeId": "n_a", "endpoint": a.endpoint(), "state": "connecting" } })
     );
-    app.request(add(&b, "b")).await.unwrap();
-    let b_id = b.joins()[0].node_id.clone();
-    assert_ne!(a_id, b_id);
-    for cp in [&a, &b] {
-        let join = &cp.joins()[0];
-        assert_eq!(join.installation_id, installation_id);
-        assert_eq!(serde_json::to_value(join.info.personal).unwrap(), json!({}));
-    }
+    app.request(add(&b, "b", "n_b")).await.unwrap();
+    assert!(a.joins().is_empty() && b.joins().is_empty());
     app.state("https://a.example", "connected").await;
+    app.state("b", "connected").await;
     let first = tokio::time::timeout(WAIT, a.next_event()).await.unwrap();
     let Event::NodeReady(ready) = first.unwrap() else {
         panic!("node.ready first");
     };
+    assert_eq!(ready.info.installation_id, installation_id);
+    assert_eq!(ready.info.name, "laptop for https://a.example");
     assert_eq!(
         serde_json::to_value(ready.info.personal).unwrap(),
         json!({})
@@ -254,18 +308,25 @@ async fn one_process_serves_two_control_planes_apart() {
             "system access is not available on a personal node"
         )
     );
+    // Nothing is stored that `node.update` could change.
+    let err = call(&a, "node.update", json!({ "nodeToken": "nt_x" }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Error::new(
+            ErrorKind::PermissionDenied,
+            "a personal node stores no credential: its endpoint and connect tokens come from the \
+             app"
+        )
+    );
 
-    // No link's sandboxed work reads any link's credentials, whatever its policy says.
-    let b_credentials = link_dirs(&state)
+    // No link's sandboxed work reads the state directory, whatever its policy says.
+    let b_settings = link_dirs(&state)
         .into_iter()
-        .map(|dir| private(&state).join("links").join(dir))
-        .find(|dir| {
-            std::fs::read_to_string(dir.join("link.json"))
-                .unwrap()
-                .contains("\"b\"")
-        })
-        .unwrap()
-        .join("credentials.json");
+        .map(|dir| private(&state).join("links").join(dir).join("link.json"))
+        .find(|file| std::fs::read_to_string(file).unwrap().contains("\"b\""))
+        .unwrap();
     let everything = json!({ "mode": "sandboxed", "policy": {
         "filesystem": {
             "read": { "default": "allow", "allow": [], "deny": [] },
@@ -275,7 +336,7 @@ async fn one_process_serves_two_control_planes_apart() {
     let read = call(
         &a,
         "fs.read",
-        json!({ "path": b_credentials, "access": everything }),
+        json!({ "path": b_settings, "access": everything }),
     )
     .await;
     let sandboxed =
@@ -285,14 +346,14 @@ async fn one_process_serves_two_control_planes_apart() {
             read.unwrap_err(),
             Error::new(
                 ErrorKind::PermissionDenied,
-                format!("{}: not readable by the policy", b_credentials.display())
+                format!("{}: not readable by the policy", b_settings.display())
             )
         ),
         false => assert_eq!(read.unwrap_err().kind, ErrorKind::SandboxUnavailable),
     }
 
-    // What the control plane discovers it reads and runs itself, raw, as the user: a file under
-    // home, and a program's output (api.md, `fs.read` and `exec.start`).
+    // What the control plane needs of the user's machine it reads and runs itself, raw, as the
+    // user: a file under home, and a program's output (api.md, `fs.read` and `exec.start`).
     let auth = call(
         &a,
         "fs.read",
@@ -325,31 +386,54 @@ async fn one_process_serves_two_control_planes_apart() {
     let hex = log["data"].as_str().unwrap();
     let marker_and_key = "0048415050595f454e56004f50454e41495f4150495f4b45593d736b2d7368656c6c00";
     assert!(hex.contains(marker_and_key), "{hex}");
-    let info = call(&b, "node.info", json!({})).await.unwrap();
-    assert_eq!(info["personal"], json!({}));
 
-    // Revoking one link stops only that one.
-    app.state("b", "connected").await;
-    b.revoke(&b_id);
-    let revoked = app.state("b", "revoked").await;
-    assert_eq!(revoked["nodeId"], json!(b_id));
+    // A reconnect asks the app for a fresh token, and resumes the session.
+    let session = a.session().unwrap();
+    a.drop_connection();
+    app.answer("https://a.example", a.issue_connect_token())
+        .await;
+    app.state("https://a.example", "connected").await;
+    assert_eq!(a.session(), Some(session));
     assert_eq!(exec_ids(&a).await, ["long", "env"]);
 
-    // A link ID in use, and a refused token, change nothing.
-    let in_use = app.request(add(&a, "b")).await.unwrap_err();
+    // A refused token is asked for again at once; a second refusal in a row revokes only that
+    // link.
+    b.drop_connection();
+    app.answer("b", "ct_spent".to_owned()).await;
+    app.answer("b", b.issue_connect_token()).await;
+    app.state("b", "connected").await;
+    b.drop_connection();
+    app.answer("b", "ct_spent".to_owned()).await;
+    app.answer("b", "ct_spent_too".to_owned()).await;
+    app.state("b", "revoked").await;
+    assert_eq!(exec_ids(&a).await, ["long", "env"]);
+
+    // A link ID in use, a bad endpoint, and the old join fields change nothing.
+    let in_use = app.request(add(&a, "b", "n_c")).await.unwrap_err();
     assert_eq!(
         in_use,
         json!({ "kind": "already_exists", "message": "the link \"b\" exists; remove it first" })
     );
-    let mut refused = add(&a, "c");
-    refused["joinToken"] = json!("jt_spent");
-    let refused = app.request(refused).await.unwrap_err();
-    assert_eq!(refused["kind"], json!("permission_denied"));
+    let mut plain = add(&a, "c", "n_c");
+    plain["endpoint"] = json!("ws://example.com/nodes/connect");
+    assert_eq!(
+        app.request(plain).await.unwrap_err()["kind"],
+        json!("invalid_params")
+    );
+    let old =
+        json!({ "op": "link.add", "link": "c", "joinUrl": a.join_url(), "joinToken": "jt_1" });
+    assert_eq!(
+        app.request(old).await.unwrap_err()["kind"],
+        json!("invalid_params")
+    );
+    let stray = json!({ "op": "link.token", "link": "nope", "token": "ct_1" });
+    assert_eq!(
+        app.request(stray).await.unwrap_err()["kind"],
+        json!("not_found")
+    );
     assert_eq!(link_dirs(&state).len(), 2);
-    let garbage = app.request(json!({ "op": "link.nope" })).await.unwrap_err();
-    assert_eq!(garbage["kind"], json!("invalid_params"));
 
-    // Removing a link ends its session and its processes, and deletes its credentials.
+    // Removing a link ends its session and its processes, and deletes its settings.
     assert_eq!(
         app.request(json!({ "op": "link.remove", "link": "https://a.example" }))
             .await
@@ -363,24 +447,31 @@ async fn one_process_serves_two_control_planes_apart() {
         .trim()
         .parse()
         .unwrap();
-    let gone = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
-    assert_eq!(
-        gone,
-        Err(nix::errno::Errno::ESRCH),
-        "the link's command still runs"
-    );
+    // Killed by then; reaped a moment later.
+    let gone = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !gone() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(gone(), "the link's command still runs");
     assert_eq!(link_dirs(&state).len(), 1);
     let listed = app.request(json!({ "op": "link.list" })).await.unwrap();
     assert_eq!(listed["links"].as_array().unwrap().len(), 1);
     assert_eq!(listed["links"][0]["state"], json!("revoked"));
 
-    // The links outlive the process; stdin ending ends it.
+    // The links outlive the process, and ask for a token again; no token or key is on disk.
+    let mut tokens = std::mem::take(&mut app.tokens);
     assert_eq!(app.close().await, Some(0));
     let mut app = App::start_with(&state, &home, &["--multi-link"]);
     let ready = app.line().await;
     assert_eq!(ready["links"][0]["link"], json!("b"));
-    app.state("b", "revoked").await;
+    assert_eq!(ready["links"][0]["state"], json!("connecting"));
+    app.answer("b", b.issue_connect_token()).await;
+    app.state("b", "connected").await;
+    tokens.append(&mut app.tokens);
+    nothing_secret_in(&state, &tokens);
     assert_eq!(app.close().await, Some(0));
+    nothing_secret_in(&state, &tokens);
 }
 
 #[tokio::test]
@@ -393,25 +484,26 @@ async fn by_default_a_process_holds_one_link() {
     );
     let mut app = App::start(&state, dir.path());
     app.line().await;
-    app.request(add(&a, "a")).await.unwrap();
+    app.request(add(&a, "a", "n_a")).await.unwrap();
     app.state("a", "connected").await;
-    let refused = app.request(add(&b, "b")).await.unwrap_err();
+    let refused = app.request(add(&b, "b", "n_b")).await.unwrap_err();
     assert_eq!(
         refused,
         json!({ "kind": "link_limit", "message": "this supervisor holds one link; run one per \
             control plane, or start it with --multi-link" })
     );
-    assert!(b.joins().is_empty(), "the join token was not spent");
     assert_eq!(link_dirs(&state).len(), 1);
     // The same ID is still `already_exists`, and a removed link frees the place.
-    let again = app.request(add(&a, "a")).await.unwrap_err();
+    let again = app.request(add(&a, "a", "n_a")).await.unwrap_err();
     assert_eq!(again["kind"], json!("already_exists"));
     app.request(json!({ "op": "link.remove", "link": "a" }))
         .await
         .unwrap();
-    app.request(add(&b, "b")).await.unwrap();
+    app.request(add(&b, "b", "n_b")).await.unwrap();
     app.state("b", "connected").await;
+    let tokens = app.tokens.clone();
     assert_eq!(app.close().await, Some(0));
+    nothing_secret_in(&state, &tokens);
 }
 
 #[tokio::test]

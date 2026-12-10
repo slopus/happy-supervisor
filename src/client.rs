@@ -34,6 +34,8 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a failed `node.ready` collection waits before it is tried again.
 const READY_RETRY: Duration = Duration::from_secs(1);
+/// How long a personal link waits for the app's connect token before backing off.
+pub const TOKEN_WAIT: Duration = Duration::from_secs(60);
 
 /// With the `testing` feature, setting this variable makes the node send every message through
 /// one lane, as a link without lanes would, to measure what lanes are worth.
@@ -84,32 +86,35 @@ pub async fn run_until(
     drive(state, identity, Source::Dial, None, stop).await
 }
 
-/// One link of a personal supervisor (personal.md): [`run_until`] with the link's state in
-/// `status` and NodeInfo `personal`. The caller holds the state
-/// directory's lock. A link that can never run ends with its state `error`, and returns the
-/// error too.
+/// One link of a personal supervisor (personal.md): [`run_until`] against `app.endpoint` as
+/// `app.node_id`, each connection with a connect token from the app, its state in `status`, and
+/// NodeInfo `personal`. Nothing is joined or stored. The caller holds the state directory's lock.
+/// A link that can never run ends with its state `error`, and returns the error too.
 pub async fn run_link(
     state: StateDir,
+    app: AppAuth,
     status: watch::Sender<LinkState>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
-    let link = Link {
-        status: status.clone(),
-    };
     let opened = async {
-        let (credentials, installation_id) = {
+        let installation_id = {
             let state = state.clone();
-            blocking(move || Ok((state.credentials()?, state.installation_id()?))).await?
+            blocking(move || state.installation_id()).await?
         };
-        let credentials = credentials
-            .ok_or_else(|| Error::new(ErrorKind::Io, "the link's credentials are gone"))?;
+        crate::enroll::check_url(&app.endpoint, "wss", "ws")?;
         Ok(NodeIdentity {
-            node_id: credentials.node_id,
+            node_id: app.node_id.clone(),
             installation_id,
         })
     };
     let exit = match opened.await {
-        Ok(identity) => drive(state, identity, Source::Dial, Some(link), stop).await,
+        Ok(identity) => {
+            let link = Link {
+                status: status.clone(),
+                app,
+            };
+            drive(state, identity, Source::Dial, Some(link), stop).await
+        }
         Err(err) => Err(err),
     };
     match &exit {
@@ -126,9 +131,37 @@ pub async fn run_link(
     exit
 }
 
+/// How a personal link connects (personal.md, Connect tokens): to `endpoint` as `node_id`,
+/// each time with a token the app hands over. No token is ever stored.
+pub struct AppAuth {
+    pub endpoint: String,
+    pub node_id: String,
+    /// Tokens from the app, newest last. Each is used for one connection.
+    pub tokens: mpsc::UnboundedReceiver<String>,
+    /// Asks the app for a token (`tokenNeeded`).
+    pub ask: Box<dyn Fn() + Send + Sync>,
+}
+
 /// What a personal link adds to a node (personal.md).
 struct Link {
     status: watch::Sender<LinkState>,
+    app: AppAuth,
+}
+
+/// Where the credential of each connection comes from.
+enum Auth {
+    /// `private/credentials.json`, read again before each dial.
+    Stored,
+    /// A token from the app for each connection. `refused` is set after one was refused, so a
+    /// second refusal in a row revokes.
+    App { app: AppAuth, refused: bool },
+}
+
+/// What waiting for a connect token ended with.
+enum Token {
+    Got(String),
+    Missing,
+    Stopped,
 }
 
 /// Serves the control planes that connect to a listener (serve.md): each socket from `sockets`
@@ -208,8 +241,16 @@ async fn drive(
         handlers: to_handlers,
         stop: stop_rx,
         ready: None,
-        status: link.map(|link| link.status),
+        auth: Auth::Stored,
+        status: None,
     };
+    if let Some(Link { status, app }) = link {
+        driver.status = Some(status);
+        driver.auth = Auth::App {
+            app,
+            refused: false,
+        };
+    }
     let exit = driver.run().await;
     if let Some(boot) = boot {
         boot.abort();
@@ -319,6 +360,7 @@ struct Driver {
     ready: Option<(SessionId, tokio::task::JoinHandle<Result<Ready>>)>,
     /// A personal link's state, for the app (personal.md).
     status: Option<watch::Sender<LinkState>>,
+    auth: Auth,
 }
 
 type Ready = (
@@ -331,6 +373,8 @@ type Ready = (
 enum Ended {
     Revoked,
     Stopped,
+    /// The control plane refused a connect token: dial again with a fresh one, without waiting.
+    Reauth,
     /// Redial. `up` is how long the connection was open.
     Retry {
         up: Duration,
@@ -345,13 +389,15 @@ impl Driver {
                 Source::Dial => self.connection().await?,
                 Source::Listen(..) => match self.accepted().await {
                     // A client that says `revoked` revokes nothing here: wait for the next.
-                    Ended::Revoked | Ended::Retry { .. } => continue,
+                    Ended::Revoked | Ended::Reauth | Ended::Retry { .. } => continue,
                     Ended::Stopped => return Ok(RunExit::Interrupted),
                 },
             };
             match ended {
                 Ended::Revoked => return Ok(RunExit::Revoked),
                 Ended::Stopped => return Ok(RunExit::Interrupted),
+                // A refused connect token: ask for another at once.
+                Ended::Reauth => continue,
                 Ended::Retry { up } => {
                     if up >= STABLE_AFTER {
                         backoff = BACKOFF_MIN;
@@ -379,6 +425,39 @@ impl Driver {
         }
     }
 
+    /// The app's next connect token: the newest it already sent, or one it sends within
+    /// [`TOKEN_WAIT`] of being asked. Each token is used once.
+    async fn app_token(&mut self) -> Token {
+        let Auth::App { app, .. } = &mut self.auth else {
+            return Token::Missing;
+        };
+        let mut newest = None;
+        while let Ok(token) = app.tokens.try_recv() {
+            newest = Some(token);
+        }
+        if let Some(token) = newest {
+            return Token::Got(token);
+        }
+        (app.ask)();
+        let waited = tokio::select! {
+            token = tokio::time::timeout(TOKEN_WAIT, app.tokens.recv()) => token,
+            _ = self.stop.wait_for(|stopped| *stopped) => return Token::Stopped,
+        };
+        match waited {
+            Ok(Some(token)) => Token::Got(token),
+            Ok(None) => {
+                // The app side is gone; only stopping is left.
+                let _ = self.stop.wait_for(|stopped| *stopped).await;
+                Token::Stopped
+            }
+            Err(_) => {
+                tracing::warn!("no connect token from the app");
+                self.retrying("waiting for a connect token from the app".to_owned());
+                Token::Missing
+            }
+        }
+    }
+
     /// A personal link is connecting again, after `error`.
     fn retrying(&self, error: String) {
         self.report(LinkState::Connecting {
@@ -389,15 +468,25 @@ impl Driver {
     /// Dials once and serves the connection until it ends. `Err` is a stored credential that
     /// can never work, such as an endpoint that is not `wss://`.
     async fn connection(&mut self) -> Result<Ended> {
-        let state = self.state.clone();
-        let credentials = blocking(move || state.credentials())
-            .await?
-            .ok_or_else(|| Error::new(ErrorKind::Io, "the stored credentials are gone"))?;
-        let endpoint = crate::enroll::check_url(&credentials.endpoint, "wss", "ws")?;
-        let dial = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            crate::ws::dial(&endpoint, &credentials.node_token),
-        );
+        let (endpoint, token) = match &self.auth {
+            Auth::Stored => {
+                let state = self.state.clone();
+                let credentials = blocking(move || state.credentials())
+                    .await?
+                    .ok_or_else(|| Error::new(ErrorKind::Io, "the stored credentials are gone"))?;
+                (credentials.endpoint, credentials.node_token)
+            }
+            Auth::App { app, .. } => {
+                let endpoint = app.endpoint.clone();
+                match self.app_token().await {
+                    Token::Got(token) => (endpoint, token),
+                    Token::Missing => return Ok(Ended::Retry { up: Duration::ZERO }),
+                    Token::Stopped => return Ok(Ended::Stopped),
+                }
+            }
+        };
+        let endpoint = crate::enroll::check_url(&endpoint, "wss", "ws")?;
+        let dial = tokio::time::timeout(DIAL_TIMEOUT, crate::ws::dial(&endpoint, &token));
         let dialed = tokio::select! {
             dialed = dial => dialed,
             _ = self.stop.wait_for(|stopped| *stopped) => return Ok(Ended::Stopped),
@@ -410,6 +499,16 @@ impl Driver {
                 return retry;
             }
             Ok(Ok(Dialed::Refused(status))) => {
+                if let Auth::App { refused, .. } = &mut self.auth
+                    && !*refused
+                {
+                    *refused = true;
+                    tracing::warn!(
+                        "{endpoint} refused the connect token ({status}); asking for another"
+                    );
+                    self.retrying(format!("{endpoint} refused the connect token ({status})"));
+                    return Ok(Ended::Reauth);
+                }
                 tracing::error!("{endpoint} refused this node's credential ({status})");
                 return Ok(Ended::Revoked);
             }
@@ -590,6 +689,9 @@ impl Driver {
             } => {
                 tracing::info!(%session, resumed, "session open");
                 self.report(LinkState::Connected);
+                if let Auth::App { refused, .. } = &mut self.auth {
+                    *refused = false;
+                }
                 // What makes a version boot started healthy (boot.md, Running).
                 crate::boot::connected();
                 false

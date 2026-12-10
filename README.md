@@ -43,7 +43,7 @@ The contract:
 * [docs/node-info.md](docs/node-info.md) covers the machine description the node reports.
 * [docs/serve.md](docs/serve.md) covers the local listener and the Rust `Controller`.
 * [docs/personal.md](docs/personal.md) covers personal mode: the supervisor an app runs as its
-  user, linked to several control planes, and its control channel.
+  user, one per control plane, connecting with tokens the app hands over, and its control channel.
 * [SECURITY.md](SECURITY.md) lists the security requirements every change must keep.
 * [docs/architecture.md](docs/architecture.md) covers the modules, the sandbox helper and the link session.
 

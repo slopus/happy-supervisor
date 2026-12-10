@@ -12,11 +12,10 @@ and how to install the node is in [docs/install.md](docs/install.md).
    machine; the node enforces what the control plane asks for and adds nothing of its own.
    In personal mode ([docs/personal.md](docs/personal.md)) an app runs the supervisor as its
    user, by default one process and state folder per control plane. With `--multi-link` one
-   process holds several links, and each link is such a node: its own credential, session, processes,
+   process holds several links, and each link is such a node: its own session, processes,
    watches, streams and tunnels, which no other link's control plane can see or reach, and no
-   link's sandboxed work can read another link's credentials. The app drives it only over the
-   child process's own stdin and stdout; join tokens never appear in argv. A personal node
-   refuses system access.
+   link's sandboxed work can read the state directory. The app drives it only over the child
+   process's own stdin and stdout. A personal node refuses system access and `node.update`.
 2. The node only dials out. It opens no inbound port, except `serve --listen`, which is for
    tests and local programs and requires a token.
 3. Joining uses a temporary, single-use join token. The node posts it to the full join URL and
@@ -25,6 +24,11 @@ and how to install the node is in [docs/install.md](docs/install.md).
 4. The node credential and the node's private keys live in the private part of the state
    directory, readable only by the supervisor's user. They never appear in logs, events, command
    environments, or anything a sandboxed operation can read.
+   A personal node stores no secret. It does not join and holds no node token: before each
+   connection the app hands it a short-lived connect token over stdin, never in argv or the
+   environment, which it uses for that one upgrade and drops. Its proxy CA key lives in memory,
+   a new one per process. Its state directory holds only the installation ID and each link's
+   endpoint, node ID and name.
 5. The control plane can rotate the credential or move the node to another endpoint. A revoked
    credential stops the node (exit code 3).
 

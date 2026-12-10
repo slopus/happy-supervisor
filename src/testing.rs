@@ -98,6 +98,8 @@ struct Shared {
     join_tokens: Mutex<HashSet<String>>,
     joins: Mutex<Vec<JoinRecord>>,
     revoked: Mutex<HashSet<String>>,
+    /// Single-use connect tokens for nodes that do not join (personal.md, Connect tokens).
+    connect_tokens: Mutex<HashSet<String>>,
     /// Frames and their bytes, by direction. Wire bytes come from `meters`.
     received: Mutex<(u64, u64)>,
     sent: Mutex<(u64, u64)>,
@@ -143,6 +145,7 @@ impl ControlPlane {
             join_tokens: Mutex::default(),
             joins: Mutex::default(),
             revoked: Mutex::default(),
+            connect_tokens: Mutex::default(),
             received: Mutex::default(),
             sent: Mutex::default(),
             meters: Mutex::default(),
@@ -208,6 +211,19 @@ impl ControlPlane {
         let token = format!("jt_{}", cuid2::create_id());
         lock(&self.shared.join_tokens).insert(token.clone());
         token
+    }
+
+    /// A fresh single-use connect token, which one WebSocket upgrade accepts instead of a
+    /// joined node's token, as a personal node connects (personal.md, Connect tokens).
+    pub fn issue_connect_token(&self) -> String {
+        let token = format!("ct_{}", cuid2::create_id());
+        lock(&self.shared.connect_tokens).insert(token.clone());
+        token
+    }
+
+    /// Makes every connect token issued so far unusable.
+    pub fn forget_connect_tokens(&self) {
+        lock(&self.shared.connect_tokens).clear();
     }
 
     pub fn joins(&self) -> Vec<JoinRecord> {
@@ -397,8 +413,9 @@ async fn connect(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     let known = token.is_some_and(|token| {
-        lock(&shared.joins).iter().any(|j| j.node_token == token)
-            && !lock(&shared.revoked).contains(token)
+        let joined = lock(&shared.joins).iter().any(|j| j.node_token == token)
+            && !lock(&shared.revoked).contains(token);
+        joined || lock(&shared.connect_tokens).remove(token)
     });
     if !known {
         return StatusCode::UNAUTHORIZED.into_response();

@@ -38,13 +38,13 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `link::Session`: the sans-IO session state machine (lanes with deficit round robin, parts and their reassembly, droppable/retained budgets and drop accounting, UUIDv7 frame IDs assigned as frames are written, kept frames and resend on resume, cursor acks, dedup by frame ID, lost-session detection). `link::lane_of` derives a message's lane. Used unchanged by the node and `testing::ControlPlane`; `Role` is the only difference | `link` | scaffold |
 | `Outbox`: the cloneable handle exec, watch and the driver use to send events, commands and replies into the session | `link` | scaffold |
 | `enroll::join`, `client::run` (WebSocket, reconnect loop, driving the `Session`), `client::serve_until` (the same driver over accepted sockets, each taking over from the last), `testing::ControlPlane` | `enroll`, `client`, `testing` | transport track |
-| `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, `Links::One` by default or `Links::Many` with `--multi-link`, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`), `client::run_link` (`run` for one link, reporting its state) | `personal`, `client` | scaffold |
+| `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, `Links::One` by default or `Links::Many` with `--multi-link`, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`, and the connect tokens of `link.token`), `client::run_link` (`run` for one link without stored credentials: `AppAuth` is its endpoint, node ID and a channel of connect tokens, each used for one dial, with `tokenNeeded` sent through `ask`; reports its state) | `personal`, `client` | scaffold |
 | `serve::serve_until` (`serve --listen`: the TCP or Unix listener, token check, upgrade; serve.md), `ControlPlaneLink` (a control-plane `Session` over the node's latest accepted or dialed socket: pings, dead connections, commands, events; api.md, Control-plane library), `Controller` (that link over a WebSocket it dials, redialing) | `serve`, `server`, `controller` | scaffold |
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |
 | `WatchManager` | `watch` | files track |
 | `Streams`: the node's one stream table for proxy streams and tunnels. A stream is a `Kind` (`Http` with its command, or `Tcp`), an `Outbound` side (window, uncredited bytes, ended) and an `Inbound` side (awaiting a proxy response head, open, ended); one lock, one 1024-stream limit, one 32 MiB budget of uncredited bytes. `Upstream` (implemented by `Outbox`) is where its `proxy.*` and `tcp.*` messages go | `streams` | proxy track |
-| `NodeCa` (the CA and `public/ca-bundle.pem`), `ProxyManager` (what every command proxy shares: streams, CA, resolver, the `net.denied` sink; `on_event`, `session_lost`), `egress::start` → `CommandProxy` (one command's HTTP and SOCKS5 proxies in `http`, `socks5`, its decisions and environment; proxy.md), `address` (the internal-address filter) | `proxy/*` | proxy track |
+| `NodeCa` (the CA and `public/ca-bundle.pem`; `ephemeral` keeps a personal link's in memory), `ProxyManager` (what every command proxy shares: streams, CA, resolver, the `net.denied` sink; `on_event`, `session_lost`), `egress::start` → `CommandProxy` (one command's HTTP and SOCKS5 proxies in `http`, `socks5`, its decisions and environment; proxy.md), `address` (the internal-address filter) | `proxy/*` | proxy track |
 | `TunnelManager` (`open` for `tcp.open`, `on_event`, `session_lost`): one task per tunnel moving bytes between its socket (loopback, or a host its `egress` allows, decided by `proxy::egress::decide` like an isolated command's proxy) and its stream | `tunnel` | proxy track |
 | `connect::main` (`happy-supervisor __connect <host> <port>`, the SSH `ProxyCommand` of an isolated command: one connection through the SOCKS5 proxy in `ALL_PROXY`, over stdio) | `connect` | Linux track |
 | `Identity` (the supervisor's user, whether it is root, the `Workload` user every raw and sandboxed command and file operation runs as, and `System`, the account of system access read from `private/system`; `Workload::apply` makes a child that user), NodeInfo `identity` | `identity` | scaffold |
@@ -231,10 +231,11 @@ Default: Linux `$XDG_STATE_HOME/happy-supervisor` (else `~/.local/state/happy-su
 In personal mode (personal.md) the state directory is the app's: by default one per process and
 so one per control plane, since a process holds one link unless started with `--multi-link`.
 Each link has its own
-`private/links/<dir>/` (credentials, `link.json`, the proxy CA, `net/`) and
-`public/links/<dir>/ca-bundle.pem`. The installation ID stays at `private/installation-id`, and
-the hidden path of every job is all of `private/`, so no link's sandboxed work reads another
-link's credentials. Each link is a `Node` of its own, with its own `Session`, `ExecManager`,
+`private/links/<dir>/` (`link.json` with its endpoint, node ID and name; `net/`) and
+`public/links/<dir>/ca-bundle.pem`. Nothing there is secret: a personal link stores no
+credentials (its connect tokens come from the app for each dial) and its proxy CA lives in
+memory. The installation ID stays at `private/installation-id`, and the hidden path of every job
+is all of `private/`. Each link is a `Node` of its own, with its own `Session`, `ExecManager`,
 `WatchManager`, `ProxyManager` and `TunnelManager`, so one control plane never sees another's
 processes, watches, streams or tunnels.
 

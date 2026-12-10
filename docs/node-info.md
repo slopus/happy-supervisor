@@ -199,6 +199,19 @@ Windows), `LANG` and `TMPDIR` (`TEMP` and `TMP` on Windows) when set in the supe
 environment, and also `SystemRoot` on Windows. With a workload user, `HOME` and `USER` are that
 user's home directory and name. Nothing else of the supervisor's environment is reported.
 
+### `personal`
+
+Present only on a node in personal mode (personal.md), that is, a supervisor an app runs as the
+signed-in user, linked to several control planes:
+
+```json
+{ "credentialDiscovery": true }
+```
+
+`credentialDiscovery` is whether this link's control plane may run `credentials.discover`
+(api.md), as the person last decided in the app. Newer than the key registry, so it travels as
+text.
+
 ### `collectedAtMs`
 
 Unix epoch milliseconds when the collection finished.

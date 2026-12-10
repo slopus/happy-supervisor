@@ -65,6 +65,13 @@ enum Command {
         #[arg(long)]
         workload_user: Option<String>,
     },
+    /// Run inside an app, as its user, with one link per control plane (docs/personal.md). The
+    /// app drives it with JSON lines on stdin and stdout; it exits when stdin ends.
+    Personal {
+        /// The supervisor's own folder in the app's data folder.
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Create the Windows sandbox's accounts and firewall filters. Run once, as an
     /// administrator, as the account that runs the supervisor.
     #[cfg(windows)]
@@ -131,7 +138,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // Before the runtime starts any thread: forking is safe only while there is one.
     #[cfg(unix)]
-    if matches!(cli.command, Command::Run { .. } | Command::Serve { .. }) {
+    if matches!(
+        cli.command,
+        Command::Run { .. } | Command::Serve { .. } | Command::Personal { .. }
+    ) {
         happy_supervisor::init::reap_as_pid1();
     }
     #[cfg(windows)]
@@ -249,6 +259,11 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
                 let _ = std::io::stdout().flush();
             };
             serve::serve_until(state, listen, token, listening, client::shutdown_signal()).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Personal { state_dir } => {
+            let state = open_state(Some(state_dir), None)?;
+            happy_supervisor::personal::run(state, client::shutdown_signal()).await?;
             Ok(ExitCode::SUCCESS)
         }
         #[cfg(windows)]

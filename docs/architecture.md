@@ -34,10 +34,12 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `Policy` (`RuleSet` read and write, `Network::{Host, Isolated}`; validated when built or parsed), `ResolvedPolicy` (entries resolved, state dir denied, `can_read`/`can_write`, `layers()` by depth, `allow_read_file` for the CA bundle), `host_allowed`, `resolve_path`, `Confinement::{Raw, Sandboxed(ResolvedPolicy)}` | `policy` | scaffold |
 | `Job { policy: ResolvedPolicy, op: JobOp }`, `JobOp::{Exec, Fs}`, the length-prefixed job framing on the helper's stdin, the exec status pipe, `helper::main` | `helper` | scaffold |
 | `sandbox::prepare(&Plan, &Job) -> Result<Prepared>` (`Plan { policy, net, exe }`; `Prepared { command, placeholders, netns, binds }`), `sandbox::probe() -> SandboxInfo`, `sandbox::baseline_read()`, `Placeholders`, `NetnsControl`, `BindReports` | `sandbox/{mod,placeholders,linux,macos,windows}` | `mod` scaffold; backends Linux / macOS / Windows tracks |
-| `StateDir` (paths, `private_dir`/`public_dir`, installation ID, credentials load/store, `lock` for one running node) | `state` | transport track |
+| `StateDir` (paths, `private_dir`/`public_dir`, `hidden_dir`, installation ID, credentials load/store, `lock` for one running node; in personal mode one per link under `private/links/<dir>`: `links`, `stage_link`, `commit_link`, `LinkSettings`, `remove_link`) | `state` | transport track |
 | `link::Session`: the sans-IO session state machine (lanes with deficit round robin, parts and their reassembly, droppable/retained budgets and drop accounting, UUIDv7 frame IDs assigned as frames are written, kept frames and resend on resume, cursor acks, dedup by frame ID, lost-session detection). `link::lane_of` derives a message's lane. Used unchanged by the node and `testing::ControlPlane`; `Role` is the only difference | `link` | scaffold |
 | `Outbox`: the cloneable handle exec, watch and the driver use to send events, commands and replies into the session | `link` | scaffold |
 | `enroll::join`, `client::run` (WebSocket, reconnect loop, driving the `Session`), `client::serve_until` (the same driver over accepted sockets, each taking over from the last), `testing::ControlPlane` | `enroll`, `client`, `testing` | transport track |
+| `personal::run`/`serve` (personal.md: the control channel on stdin and stdout, one `client::run_link` per link, each with its own `Node`, `LinkState` and `LinkInfo`), `client::run_link` (`run` for one link, reporting its state) | `personal`, `client` | scaffold |
+| `discover::discover` (`credentials.discover`: environment, login shell, Happy Agent, Codex, Grok, Claude Code, AWS; api.md) | `discover` | scaffold |
 | `serve::serve_until` (`serve --listen`: the TCP or Unix listener, token check, upgrade; serve.md), `ControlPlaneLink` (a control-plane `Session` over the node's latest accepted or dialed socket: pings, dead connections, commands, events; api.md, Control-plane library), `Controller` (that link over a WebSocket it dials, redialing) | `serve`, `server`, `controller` | scaffold |
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |
@@ -226,6 +228,14 @@ Default: Linux `$XDG_STATE_HOME/happy-supervisor` (else `~/.local/state/happy-su
   or write it, whatever its policy grants.
 * `public/`: `ca-bundle.pem`, rewritten at each start (proxy.md). Sandboxed commands with a
   `proxy` get read access to that one file.
+
+In personal mode (personal.md) the state directory is the app's, and each link has its own
+`private/links/<dir>/` (credentials, `link.json`, the proxy CA, `net/`) and
+`public/links/<dir>/ca-bundle.pem`. The installation ID stays at `private/installation-id`, and
+the hidden path of every job is all of `private/`, so no link's sandboxed work reads another
+link's credentials. Each link is a `Node` of its own, with its own `Session`, `ExecManager`,
+`WatchManager`, `ProxyManager` and `TunnelManager`, so one control plane never sees another's
+processes, watches, streams or tunnels.
 
 ## Testing
 

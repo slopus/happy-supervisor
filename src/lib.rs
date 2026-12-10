@@ -13,6 +13,8 @@ pub mod connect;
 #[cfg(feature = "node")]
 pub mod controller;
 #[cfg(feature = "node")]
+pub mod discover;
+#[cfg(feature = "node")]
 pub mod dispatch;
 #[cfg(feature = "node")]
 pub mod enroll;
@@ -30,6 +32,8 @@ pub mod init;
 pub mod link;
 #[cfg(feature = "node")]
 pub mod node_info;
+#[cfg(feature = "node")]
+pub mod personal;
 pub mod policy;
 #[cfg(feature = "node")]
 mod process;

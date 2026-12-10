@@ -10,6 +10,16 @@ $env:HAPPY_JOIN_URL='<join url>'; $env:HAPPY_JOIN_TOKEN='<token>'; irm https://g
 [deploy/README.md](../deploy/README.md) says what they do, without sudo too. The rest of this
 page is the same by hand.
 
+## Inside an app
+
+An app such as Happy Desktop does not install the supervisor. It downloads the release binary,
+checks it like the installers do, and runs `happy-supervisor personal --state-dir <its folder>`
+as the signed-in user for as long as it runs, with one link per control plane
+([personal.md](personal.md)). Nothing here applies to it: no root, service, workload user or
+`install.sh`. On Linux, sandboxed work needs bubblewrap installed and unprivileged user
+namespaces allowed (step 3 below); without them the links still run, and NodeInfo `sandbox`
+says why sandboxing is unavailable.
+
 ## Re-linking on Linux and macOS
 
 Run `install.sh` with a fresh `HAPPY_JOIN_URL` and `HAPPY_JOIN_TOKEN` in the same install scope

@@ -63,6 +63,7 @@ pub fn collect(
         hostname,
         supervisor_version: crate::VERSION.to_string(),
         boot: crate::boot::status(),
+        personal: None,
         os,
         cpu: CpuInfo {
             model: system

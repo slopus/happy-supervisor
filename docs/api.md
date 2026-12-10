@@ -80,6 +80,9 @@ happy-supervisor run [--state-dir <dir>]
 Processes and watches **outlive connections and sessions**. They keep running while the node
 redials.
 
+In personal mode ([personal.md](personal.md)) one process an app runs holds several links, one
+per control plane, each joined and connected as above, as a node of its own.
+
 ## Link protocol
 
 ### Frame layout

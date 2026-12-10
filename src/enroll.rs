@@ -6,7 +6,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::protocol::{JoinError, JoinRequest, JoinResponse};
+use crate::protocol::{JoinError, JoinRequest, JoinResponse, PersonalInfo};
 use crate::state::{Credentials, StateDir};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -19,6 +19,17 @@ pub async fn join(
     name: Option<String>,
     state: &StateDir,
 ) -> Result<Credentials> {
+    join_with(url, token, name, None, state).await
+}
+
+/// [`join`], with NodeInfo `personal` for a personal link (personal.md).
+pub async fn join_with(
+    url: &str,
+    token: &str,
+    name: Option<String>,
+    personal: Option<PersonalInfo>,
+    state: &StateDir,
+) -> Result<Credentials> {
     let url = check_url(url, "https", "http")?;
     let info = {
         let state = state.clone();
@@ -26,12 +37,10 @@ pub async fn join(
             let installation_id = state.installation_id()?;
             let sandbox = crate::sandbox::probe();
             let identity = crate::identity::Identity::open(&state)?;
-            Ok::<_, Error>(crate::node_info::collect(
-                &installation_id,
-                name.as_deref(),
-                &sandbox,
-                &identity,
-            ))
+            let mut info =
+                crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
+            info.personal = personal;
+            Ok::<_, Error>(info)
         })
         .await
         .map_err(|err| Error::new(ErrorKind::Io, format!("node info collection failed: {err}")))??

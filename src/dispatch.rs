@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -16,11 +16,12 @@ use crate::identity::{Identity, System, Workload};
 use crate::link::Outbox;
 use crate::policy::{Confinement, Network, ResolvedPolicy};
 use crate::protocol::{
-    Access, CommandKind, Empty, ExecId, ExecKillParams, ExecListResult, ExecLogParams,
-    ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams, FsMkdirParams, FsPathParams,
-    FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams, NodeInfo, NodeUpdate, NodeUpgrade,
-    ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample, TcpMessage, TcpOpenParams,
-    TcpTarget, Value, WatchId, WatchStartParams, WatchStopParams, WithAccess,
+    Access, CommandKind, DiscoverParams, DiscoverResult, Empty, ExecId, ExecKillParams,
+    ExecListResult, ExecLogParams, ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams,
+    FsMkdirParams, FsPathParams, FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams,
+    NodeInfo, NodeUpdate, NodeUpgrade, PersonalInfo, ProxyMessage, ProxySpec, SandboxInfo,
+    SystemMonitorSample, TcpMessage, TcpOpenParams, TcpTarget, Value, WatchId, WatchStartParams,
+    WatchStopParams, WithAccess,
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
@@ -46,6 +47,9 @@ pub struct Node {
     monitor: Arc<crate::node_info::Monitor>,
     /// Names the next directory under `private/net` for an isolated exec's proxy sockets.
     net_dirs: AtomicU64,
+    /// In personal mode (personal.md), whether this link's control plane may discover
+    /// credentials, as the app last set it. `None` on any other node.
+    personal: Option<Arc<AtomicBool>>,
 }
 
 impl Node {
@@ -99,7 +103,15 @@ impl Node {
             proxy,
             monitor: Arc::new(crate::node_info::Monitor::new()),
             net_dirs: AtomicU64::new(0),
+            personal: None,
         }
+    }
+
+    /// Makes this a personal link's node, which may discover credentials while
+    /// `credential_discovery` is true.
+    pub fn with_personal(mut self, credential_discovery: Arc<AtomicBool>) -> Node {
+        self.personal = Some(credential_discovery);
+        self
     }
 
     pub fn sandbox(&self) -> &SandboxInfo {
@@ -112,11 +124,39 @@ impl Node {
         let name = self.name.clone();
         let sandbox = self.sandbox.clone();
         let identity = self.identity.clone();
+        let personal = self.personal_info();
         tokio::task::spawn_blocking(move || {
-            crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity)
+            let mut info =
+                crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
+            info.personal = personal;
+            info
         })
         .await
         .map_err(|err| Error::new(ErrorKind::Io, format!("node info collection failed: {err}")))
+    }
+
+    /// NodeInfo `personal`.
+    fn personal_info(&self) -> Option<PersonalInfo> {
+        self.personal.as_ref().map(|allowed| PersonalInfo {
+            credential_discovery: allowed.load(Ordering::SeqCst),
+        })
+    }
+
+    /// `credentials.discover`: only in personal mode, on a link the app allowed it on.
+    async fn discover(&self, params: DiscoverParams) -> Result<DiscoverResult> {
+        match self.personal_info() {
+            Some(PersonalInfo {
+                credential_discovery: true,
+            }) => crate::discover::discover(params).await,
+            Some(_) => Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "credential discovery is turned off for this link in the app",
+            )),
+            None => Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "credential discovery runs only on a personal node, which an app runs as its user",
+            )),
+        }
     }
 
     /// A live sample of the machine (api.md, `node.monitor`).
@@ -154,6 +194,10 @@ impl Node {
         };
         match access {
             Access::Raw {} => Ok(workload(Confinement::Raw)),
+            Access::System {} if self.personal.is_some() => Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "system access is not available on a personal node",
+            )),
             Access::System {} => {
                 let identity = self.identity.clone();
                 let system = tokio::task::spawn_blocking(move || identity.system())
@@ -170,7 +214,7 @@ impl Node {
             }
             Access::Sandboxed { policy } => {
                 self.sandbox.require_available()?;
-                let hidden = self.state.private_dir();
+                let hidden = self.state.hidden_dir();
                 let temp = policy
                     .write_temp
                     .then(|| self.identity.temp_dir().map(PathBuf::from))
@@ -470,6 +514,7 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             node.watch.stop(&watch_id)?;
             to_value(Empty {})
         }
+        CommandKind::CredentialsDiscover => to_value(node.discover(parse(params)?).await?),
     }
 }
 

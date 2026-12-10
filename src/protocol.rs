@@ -326,11 +326,12 @@ pub enum CommandKind {
     FsRename,
     WatchStart,
     WatchStop,
+    CredentialsDiscover,
     TcpOpen,
 }
 
 impl CommandKind {
-    pub const ALL: [CommandKind; 20] = [
+    pub const ALL: [CommandKind; 21] = [
         CommandKind::NodeInfo,
         CommandKind::NodeMonitor,
         CommandKind::NodeUpdate,
@@ -350,6 +351,7 @@ impl CommandKind {
         CommandKind::FsRename,
         CommandKind::WatchStart,
         CommandKind::WatchStop,
+        CommandKind::CredentialsDiscover,
         CommandKind::TcpOpen,
     ];
 
@@ -374,6 +376,7 @@ impl CommandKind {
             CommandKind::FsRename => "fs.rename",
             CommandKind::WatchStart => "watch.start",
             CommandKind::WatchStop => "watch.stop",
+            CommandKind::CredentialsDiscover => "credentials.discover",
             CommandKind::TcpOpen => "tcp.open",
         }
     }
@@ -2017,6 +2020,148 @@ pub enum ChangeKind {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Credentials (api.md, `credentials.discover`)
+
+/// `credentials.discover`'s params.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiscoverParams {
+    /// Also read the login shell's environment.
+    #[serde(default = "yes")]
+    pub login_shell: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `credentials.discover`'s result.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverResult {
+    pub credentials: Vec<FoundCredential>,
+}
+
+impl std::fmt::Debug for DiscoverResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.credentials).finish()
+    }
+}
+
+/// One credential found on the machine, with its secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundCredential {
+    pub vendor: Vendor,
+    /// `kind` and `secret`.
+    #[serde(flatten)]
+    pub secret: Secret,
+    /// Names it for a person.
+    pub label: String,
+    /// A sign-in's email and plan, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub source: CredentialSource,
+}
+
+/// Leaves the secret out.
+impl std::fmt::Debug for FoundCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoundCredential")
+            .field("vendor", &self.vendor)
+            .field("kind", &self.secret.kind())
+            .field("label", &self.label)
+            .field("account", &self.account)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whose inference a credential is for, as Happy Cloud's credential import names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Vendor {
+    Openai,
+    Anthropic,
+    /// xAI.
+    Grok,
+    /// Amazon Bedrock.
+    Bedrock,
+    /// A ChatGPT sign-in, as Codex keeps it.
+    Codex,
+    /// A Claude sign-in, as Claude Code keeps it.
+    ClaudeCode,
+    Openrouter,
+    Deepseek,
+    Mistral,
+    Groq,
+    Together,
+    Fireworks,
+    Moonshot,
+}
+
+/// A credential's `kind` and its `secret`.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "secret", rename_all = "snake_case")]
+pub enum Secret {
+    ApiKey(String),
+    /// A long-lived Claude token (`claude setup-token`).
+    OauthToken(String),
+    /// The sign-in file, verbatim.
+    Oauth(String),
+    AwsKeys(AwsKeys),
+}
+
+/// Only the kind: a secret never reaches a log.
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret({} <redacted>)", self.kind())
+    }
+}
+
+impl Secret {
+    /// The `kind` on the wire.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Secret::ApiKey(_) => "api_key",
+            Secret::OauthToken(_) => "oauth_token",
+            Secret::Oauth(_) => "oauth",
+            Secret::AwsKeys(_) => "aws_keys",
+        }
+    }
+}
+
+/// An AWS access key pair.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwsKeys {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// Where a credential was found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CredentialSource {
+    /// The supervisor's own environment.
+    Env { name: String },
+    /// The login shell's environment.
+    LoginShell { name: String },
+    /// A file, and the entry in it when it holds several (an AWS profile, a Happy Agent
+    /// provider).
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<String>,
+    },
+    /// The macOS login keychain.
+    Keychain { service: String },
+}
+
+// ---------------------------------------------------------------------------------------------
 // NodeInfo (docs/node-info.md)
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2040,6 +2185,17 @@ pub struct NodeInfo {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootStatus>,
+    /// Present only on a node in personal mode (personal.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<PersonalInfo>,
+}
+
+/// NodeInfo's `personal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalInfo {
+    /// Whether this link's control plane may run `credentials.discover`.
+    pub credential_discovery: bool,
 }
 
 /// NodeInfo's `limits`: which `exec.start` limits this node enforces.
@@ -2335,6 +2491,23 @@ mod tests {
         "diskWriteBytesPerSecond",
         // tcp.open egress
         "rules",
+        // credentials.discover and NodeInfo `personal`
+        "personal",
+        "credentialDiscovery",
+        "type",
+        "loginShell",
+        "credentials",
+        "vendor",
+        "label",
+        "account",
+        "source",
+        "secret",
+        "entry",
+        "service",
+        "accessKeyId",
+        "secretAccessKey",
+        "sessionToken",
+        "region",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -2647,6 +2820,93 @@ mod tests {
             }]
         );
         assert_eq!(ready.watches, [WatchId::try_from("w-1").unwrap()]);
+    }
+
+    #[test]
+    fn personal_node_info() {
+        let mut json = node_info_json();
+        json["personal"] = json!({ "credentialDiscovery": true });
+        let info: NodeInfo = round_trip(json);
+        assert_eq!(
+            info.personal,
+            Some(PersonalInfo {
+                credential_discovery: true
+            })
+        );
+        assert_eq!(round_trip::<NodeInfo>(node_info_json()).personal, None);
+    }
+
+    #[test]
+    fn credentials_discover() {
+        let params: DiscoverParams = round_trip(json!({ "loginShell": true }));
+        assert_eq!(params, DiscoverParams { login_shell: true });
+        let params: DiscoverParams = from_value(cbor(json!({}))).unwrap();
+        assert_eq!(params, DiscoverParams { login_shell: true });
+        let params: DiscoverParams = from_value(cbor(json!({ "loginShell": false }))).unwrap();
+        assert_eq!(params, DiscoverParams { login_shell: false });
+        assert!(from_value::<DiscoverParams>(cbor(json!({ "shell": true }))).is_err());
+
+        // api.md, `credentials.discover`.
+        let result: DiscoverResult = round_trip(json!({
+          "credentials": [
+            { "vendor": "claude-code", "kind": "oauth", "label": "Claude subscription", "account": "me@example.com · Max",
+              "source": { "type": "file", "path": "/Users/me/.claude/.credentials.json" },
+              "secret": "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat01-…\",\"refreshToken\":\"sk-ant-ort01-…\",\"expiresAt\":1795918035483,\"scopes\":[\"user:inference\"],\"subscriptionType\":\"max\"}}" },
+            { "vendor": "openai", "kind": "api_key", "label": "OPENAI_API_KEY",
+              "source": { "type": "loginShell", "name": "OPENAI_API_KEY" }, "secret": "sk-proj-…" },
+            { "vendor": "bedrock", "kind": "aws_keys", "label": "AWS default",
+              "source": { "type": "file", "path": "/Users/me/.aws/credentials", "entry": "default" },
+              "secret": { "accessKeyId": "AKIA…", "secretAccessKey": "…", "region": "us-east-1" } }
+          ]
+        }));
+        assert_eq!(
+            result.credentials[1],
+            FoundCredential {
+                vendor: Vendor::Openai,
+                secret: Secret::ApiKey("sk-proj-…".to_string()),
+                label: "OPENAI_API_KEY".to_string(),
+                account: None,
+                source: CredentialSource::LoginShell {
+                    name: "OPENAI_API_KEY".to_string()
+                },
+            }
+        );
+        assert_eq!(
+            result.credentials[2].secret,
+            Secret::AwsKeys(AwsKeys {
+                access_key_id: "AKIA…".to_string(),
+                secret_access_key: "…".to_string(),
+                session_token: None,
+                region: Some("us-east-1".to_string()),
+            })
+        );
+        assert_eq!(result.credentials[0].vendor, Vendor::ClaudeCode);
+        round_trip::<FoundCredential>(json!({
+            "vendor": "claude-code", "kind": "oauth_token", "label": "Happy Agent claude",
+            "source": { "type": "file", "path": "/home/me/happy/config/happy.toml", "entry": "claude" },
+            "secret": "sk-ant-oat01-…"
+        }));
+        round_trip::<FoundCredential>(json!({
+            "vendor": "claude-code", "kind": "oauth", "label": "Claude subscription",
+            "source": { "type": "keychain", "service": "Claude Code-credentials" }, "secret": "{}"
+        }));
+        round_trip::<FoundCredential>(json!({
+            "vendor": "grok", "kind": "api_key", "label": "XAI_API_KEY",
+            "source": { "type": "env", "name": "XAI_API_KEY" }, "secret": "xai-…"
+        }));
+        // A secret is never in the debug form, which logs use.
+        assert_eq!(
+            format!("{:?}", result.credentials[1]),
+            r#"FoundCredential { vendor: Openai, kind: "api_key", label: "OPENAI_API_KEY", account: None, source: LoginShell { name: "OPENAI_API_KEY" }, .. }"#
+        );
+        // An unknown vendor or kind is refused, not guessed at.
+        assert!(
+            from_value::<FoundCredential>(cbor(json!({
+                "vendor": "acme", "kind": "api_key", "label": "x",
+                "source": { "type": "env", "name": "X" }, "secret": "k"
+            })))
+            .is_err()
+        );
     }
 
     #[test]

@@ -100,7 +100,8 @@ link. `not_found` for an unknown link.
 
 `{ "link": "https://cloud.happy.engineering" }`. Ends the link's session (`bye` with `shutdown` on a live connection),
 kills its commands, stops its watches and tunnels, and deletes its credentials and the rest of
-its state. Replies `{}`. `not_found` for an unknown link. It does not tell the control plane to
+its state. The commands die after the session ends, so their `exec.exit` never reaches the
+control plane. Replies `{}`. `not_found` for an unknown link. It does not tell the control plane to
 forget the node: the app does that through the control plane's own API.
 
 #### `link.list`
@@ -128,9 +129,10 @@ An event has `event` instead of `id`:
 ```
 
 * `ready` comes first, once, after the stored links are loaded and before any reply. Requests
-  sent earlier wait for it.
-* `link` comes each time a link's state, `lastError`, `credentialDiscovery` or credentials
-  (`node.update`) change, and when a link is added.
+  sent earlier wait for it. Each stored link starts `connecting`.
+* `link` comes when a link is added, and each time its state, `lastError` or
+  `credentialDiscovery` changes. A `node.update` that moves the endpoint shows in the next
+  `link` event or `link.list`.
 * `linkRemoved` comes when `link.remove` removed it.
 
 ## State directory

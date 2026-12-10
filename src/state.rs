@@ -12,6 +12,11 @@ const INSTALLATION_ID: &str = "installation-id";
 const CREDENTIALS: &str = "credentials.json";
 const WORKLOAD_USER: &str = "workload-user";
 const SYSTEM: &str = "system";
+/// Personal mode's links, under `private/` and `public/` (personal.md, State directory).
+const LINKS: &str = "links";
+const LINK_SETTINGS: &str = "link.json";
+/// A link's directory while `link.add` joins, renamed into place once it has joined.
+const STAGING: &str = ".staging-";
 
 /// A running node's hold on its state directory. Released on drop, or when the process ends.
 #[derive(Debug)]
@@ -24,6 +29,9 @@ pub struct StateDir {
     root: PathBuf,
     /// `--workload-user`, which overrides `private/workload-user`.
     workload_user: Option<String>,
+    /// In personal mode, the directory name of one link: its credentials, CA and sockets are
+    /// under `private/links/<link>`, its CA bundle under `public/links/<link>`.
+    link: Option<String>,
 }
 
 impl StateDir {
@@ -37,6 +45,7 @@ impl StateDir {
         let state = StateDir {
             root,
             workload_user: None,
+            link: None,
         };
         create_dir(&state.root, 0o700)?;
         create_dir(&state.private_dir(), 0o700)?;
@@ -51,6 +60,7 @@ impl StateDir {
         let state = StateDir {
             root,
             workload_user: None,
+            link: None,
         };
         if !state.private_dir().is_dir() {
             return Err(Error::not_found(format!(
@@ -67,6 +77,7 @@ impl StateDir {
         StateDir {
             root,
             workload_user: None,
+            link: None,
         }
     }
 
@@ -129,30 +140,47 @@ impl StateDir {
         }
     }
 
-    /// `private/`: identity, credentials and the proxy CA key. Every job's `hidden` path.
+    /// `private/`: identity, credentials and the proxy CA key. For a personal link,
+    /// `private/links/<link>`: its credentials, CA key and sockets.
     pub fn private_dir(&self) -> PathBuf {
+        match &self.link {
+            Some(link) => self.hidden_dir().join(LINKS).join(link),
+            None => self.hidden_dir(),
+        }
+    }
+
+    /// `public/`: the CA bundle, which sandboxed commands with a proxy may read. For a personal
+    /// link, `public/links/<link>`.
+    pub fn public_dir(&self) -> PathBuf {
+        let public = self.root.join("public");
+        match &self.link {
+            Some(link) => public.join(LINKS).join(link),
+            None => public,
+        }
+    }
+
+    /// `private/` of the whole state directory, every link's included: every job's `hidden`
+    /// path, so no sandboxed operation of any link reads any link's credentials.
+    pub fn hidden_dir(&self) -> PathBuf {
         self.root.join("private")
     }
 
-    /// `public/`: the CA bundle, which sandboxed commands with a proxy may read.
-    pub fn public_dir(&self) -> PathBuf {
-        self.root.join("public")
-    }
-
     /// The cuid2 in `private/installation-id`, created on first use and never changed after.
+    /// Every link of a personal supervisor shares it.
     pub fn installation_id(&self) -> Result<String> {
-        let path = self.private_dir().join(INSTALLATION_ID);
+        let dir = self.hidden_dir();
+        let path = dir.join(INSTALLATION_ID);
         if let Some(id) = read_installation_id(&path)? {
             return Ok(id);
         }
         let id = cuid2::create_id();
-        let temp = write_temp(&self.private_dir(), id.as_bytes(), 0o600)?;
+        let temp = write_temp(&dir, id.as_bytes(), 0o600)?;
         // A link fails if the file exists, so two first starts agree on one ID.
         let linked = std::fs::hard_link(&temp, &path);
         let _ = std::fs::remove_file(&temp);
         match linked {
             Ok(()) => {
-                sync_dir(&self.private_dir())?;
+                sync_dir(&dir)?;
                 Ok(id)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -198,6 +226,10 @@ impl StateDir {
     /// sticky, as `/tmp`). Then no other user can replace any of it between this check and the
     /// read. Otherwise system access is refused.
     pub fn system(&self) -> Result<Option<SystemAccess>> {
+        // Personal mode never runs system access (personal.md).
+        if self.link.is_some() {
+            return Ok(None);
+        }
         let path = self.private_dir().join(SYSTEM);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {}
@@ -298,6 +330,103 @@ impl StateDir {
         }
         sync_dir(&dir)
     }
+}
+
+impl StateDir {
+    /// The links of a personal supervisor, each as its own state directory, with its settings,
+    /// in no particular order. Removes what an interrupted `link.add` left behind.
+    pub fn links(&self) -> Result<Vec<(StateDir, LinkSettings)>> {
+        let dir = self.hidden_dir().join(LINKS);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_error(&dir, err)),
+        };
+        let mut links = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| io_error(&dir, err))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let link = self.link_named(name.clone());
+            if name.starts_with(STAGING) {
+                link.remove_link()?;
+                continue;
+            }
+            let settings = link.link_settings()?;
+            links.push((link, settings));
+        }
+        Ok(links)
+    }
+
+    /// A new, empty link directory to join into, which [`StateDir::commit_link`] puts in place.
+    pub fn stage_link(&self) -> Result<StateDir> {
+        let link = self.link_named(format!("{STAGING}{}", cuid2::create_id()));
+        create_dir(&link.private_dir(), 0o700)?;
+        Ok(link)
+    }
+
+    /// Stores `settings` in the staged link `staged` and renames it into place, so a link is
+    /// either whole or absent. Returns the link's state directory.
+    pub fn commit_link(&self, staged: &StateDir, settings: &LinkSettings) -> Result<StateDir> {
+        staged.store_link_settings(settings)?;
+        let link = self.link_named(cuid2::create_id());
+        let (from, to) = (staged.private_dir(), link.private_dir());
+        std::fs::rename(&from, &to).map_err(|err| io_error(&to, err))?;
+        sync_dir(&self.hidden_dir().join(LINKS))?;
+        create_dir(&link.public_dir(), 0o755)?;
+        Ok(link)
+    }
+
+    /// `link.json` of this link.
+    pub fn link_settings(&self) -> Result<LinkSettings> {
+        let path = self.private_dir().join(LINK_SETTINGS);
+        let text = std::fs::read(&path).map_err(|err| io_error(&path, err))?;
+        serde_json::from_slice(&text).map_err(|err| io_error(&path, err))
+    }
+
+    /// Replaces `link.json` of this link atomically and durably.
+    pub fn store_link_settings(&self, settings: &LinkSettings) -> Result<()> {
+        let dir = self.private_dir();
+        let path = dir.join(LINK_SETTINGS);
+        let json = serde_json::to_vec_pretty(settings).expect("link settings serialize");
+        let temp = write_temp(&dir, &json, 0o600)?;
+        if let Err(err) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(io_error(&path, err));
+        }
+        sync_dir(&dir)
+    }
+
+    /// Deletes this link's directories: its credentials, CA and the rest.
+    pub fn remove_link(&self) -> Result<()> {
+        for dir in [self.private_dir(), self.public_dir()] {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_error(&dir, err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn link_named(&self, name: String) -> StateDir {
+        StateDir {
+            root: self.root.clone(),
+            workload_user: None,
+            link: Some(name),
+        }
+    }
+}
+
+/// A personal link's own settings, `link.json` beside its credentials (personal.md).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkSettings {
+    /// The app's name for the link.
+    pub link: String,
+    /// Whether the link's control plane may run `credentials.discover`.
+    pub credential_discovery: bool,
 }
 
 /// `private/system`: who `{"mode": "system"}` work runs as (policy.md, System access).
@@ -575,6 +704,51 @@ mod tests {
         StateDir::existing(tmp.path().to_path_buf()).unwrap();
         let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn personal_links_are_whole_or_absent_and_share_the_installation_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDir::open(Some(tmp.path().to_path_buf())).unwrap();
+        let id = state.installation_id().unwrap();
+        assert!(state.links().unwrap().is_empty());
+
+        let staged = state.stage_link().unwrap();
+        staged.store_credentials(&credentials("nt_1")).unwrap();
+        // An interrupted add leaves a staged link, which the next listing removes.
+        let left = state.stage_link().unwrap();
+        let settings = LinkSettings {
+            link: "https://a.example".to_string(),
+            credential_discovery: true,
+        };
+        let link = state.commit_link(&staged, &settings).unwrap();
+        assert!(!staged.private_dir().exists());
+        assert_eq!(link.installation_id().unwrap(), id);
+        assert_eq!(link.credentials().unwrap(), Some(credentials("nt_1")));
+        assert_eq!(link.hidden_dir(), tmp.path().join("private"));
+        assert!(
+            link.private_dir()
+                .starts_with(tmp.path().join("private/links"))
+        );
+        assert!(
+            link.public_dir()
+                .starts_with(tmp.path().join("public/links"))
+        );
+        assert!(link.public_dir().is_dir());
+        assert_eq!(link.system().unwrap(), None);
+        let listed = state.links().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.private_dir(), link.private_dir());
+        assert_eq!(listed[0].1, settings);
+        assert!(!left.private_dir().exists());
+        assert_eq!(
+            std::fs::read_to_string(link.private_dir().join("link.json")).unwrap(),
+            "{\n  \"link\": \"https://a.example\",\n  \"credentialDiscovery\": true\n}"
+        );
+
+        link.remove_link().unwrap();
+        assert!(!link.private_dir().exists() && !link.public_dir().exists());
+        assert!(state.links().unwrap().is_empty());
     }
 
     fn credentials(token: &str) -> Credentials {

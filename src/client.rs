@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -22,6 +23,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::link::{
     Clock, Incoming, Lane, LostReason, NodeIdentity, Outbox, Role, Session, SystemClock, lane_of,
 };
+use crate::personal::LinkState;
 use crate::protocol::{ByeReason, MsgId, SessionId, Value};
 use crate::state::StateDir;
 use crate::ws::{DEAD_AFTER, Dialed, Event, PING_EVERY, Socket};
@@ -80,7 +82,57 @@ pub async fn run_until(
         let state = state.clone();
         blocking(move || state.lock()).await?
     };
-    drive(state, identity, Source::Dial, stop).await
+    drive(state, identity, Source::Dial, None, stop).await
+}
+
+/// One link of a personal supervisor (personal.md): [`run_until`] with the link's state in
+/// `status` and NodeInfo `personal` from `credential_discovery`. The caller holds the state
+/// directory's lock. A link that can never run ends with its state `error`, and returns the
+/// error too.
+pub async fn run_link(
+    state: StateDir,
+    credential_discovery: Arc<AtomicBool>,
+    status: watch::Sender<LinkState>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<RunExit> {
+    let link = Link {
+        credential_discovery,
+        status: status.clone(),
+    };
+    let opened = async {
+        let (credentials, installation_id) = {
+            let state = state.clone();
+            blocking(move || Ok((state.credentials()?, state.installation_id()?))).await?
+        };
+        let credentials = credentials
+            .ok_or_else(|| Error::new(ErrorKind::Io, "the link's credentials are gone"))?;
+        Ok(NodeIdentity {
+            node_id: credentials.node_id,
+            installation_id,
+        })
+    };
+    let exit = match opened.await {
+        Ok(identity) => drive(state, identity, Source::Dial, Some(link), stop).await,
+        Err(err) => Err(err),
+    };
+    match &exit {
+        Ok(RunExit::Revoked) => {
+            status.send_replace(LinkState::Revoked);
+        }
+        Ok(RunExit::Interrupted) => {}
+        Err(err) => {
+            status.send_replace(LinkState::Error {
+                message: err.message.clone(),
+            });
+        }
+    }
+    exit
+}
+
+/// What a personal link adds to a node (personal.md).
+struct Link {
+    credential_discovery: Arc<AtomicBool>,
+    status: watch::Sender<LinkState>,
 }
 
 /// Serves the control planes that connect to a listener (serve.md): each socket from `sockets`
@@ -99,7 +151,7 @@ pub async fn serve_until(
         node_id: installation_id.clone(),
         installation_id,
     };
-    drive(state, identity, Source::Listen(sockets, None), stop).await
+    drive(state, identity, Source::Listen(sockets, None), None, stop).await
 }
 
 /// Where connections come from.
@@ -114,6 +166,7 @@ async fn drive(
     state: StateDir,
     identity: NodeIdentity,
     source: Source,
+    link: Option<Link>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -124,10 +177,15 @@ async fn drive(
         tracing::warn!("{SINGLE_LANE_ENV} is set: sending through a single lane");
         session.set_single_lane(true);
     }
+    let personal = link.as_ref().map(|link| link.credential_discovery.clone());
     let node = {
         let (state, outbox) = (state.clone(), outbox.clone());
-        Arc::new(blocking(move || Node::open(state, outbox)).await?)
+        blocking(move || Node::open(state, outbox)).await?
     };
+    let node = Arc::new(match personal {
+        Some(allowed) => node.with_personal(allowed),
+        None => node,
+    });
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let stopper = tokio::spawn(async move {
@@ -157,6 +215,7 @@ async fn drive(
         handlers: to_handlers,
         stop: stop_rx,
         ready: None,
+        status: link.map(|link| link.status),
     };
     let exit = driver.run().await;
     if let Some(boot) = boot {
@@ -265,6 +324,8 @@ struct Driver {
     stop: watch::Receiver<bool>,
     /// The `node.ready` collection in progress, and the session it is for.
     ready: Option<(SessionId, tokio::task::JoinHandle<Result<Ready>>)>,
+    /// A personal link's state, for the app (personal.md).
+    status: Option<watch::Sender<LinkState>>,
 }
 
 type Ready = (
@@ -314,6 +375,24 @@ impl Driver {
         }
     }
 
+    /// Reports a personal link's state to the app.
+    fn report(&self, state: LinkState) {
+        if let Some(status) = &self.status {
+            status.send_if_modified(|current| {
+                let changed = *current != state;
+                *current = state;
+                changed
+            });
+        }
+    }
+
+    /// A personal link is connecting again, after `error`.
+    fn retrying(&self, error: String) {
+        self.report(LinkState::Connecting {
+            last_error: Some(error),
+        });
+    }
+
     /// Dials once and serves the connection until it ends. `Err` is a stored credential that
     /// can never work, such as an endpoint that is not `wss://`.
     async fn connection(&mut self) -> Result<Ended> {
@@ -334,6 +413,7 @@ impl Driver {
         let socket = match dialed {
             Err(_) => {
                 tracing::warn!("connecting to {endpoint} timed out");
+                self.retrying(format!("connecting to {endpoint} timed out"));
                 return retry;
             }
             Ok(Ok(Dialed::Refused(status))) => {
@@ -342,6 +422,7 @@ impl Driver {
             }
             Ok(Err(err)) => {
                 tracing::warn!("connecting to {endpoint} failed: {err}");
+                self.retrying(format!("connecting to {endpoint} failed: {err}"));
                 return retry;
             }
             Ok(Ok(Dialed::Open(socket))) => socket,
@@ -379,6 +460,9 @@ impl Driver {
         self.session.connected();
         let ended = self.serve_connection(socket).await;
         self.session.disconnected();
+        if matches!(ended, Served::Closed) {
+            self.report(LinkState::Connecting { last_error: None });
+        }
         match ended {
             Served::Revoked => Ended::Revoked,
             Served::Stopped => Ended::Stopped,
@@ -512,6 +596,7 @@ impl Driver {
                 session, resumed, ..
             } => {
                 tracing::info!(%session, resumed, "session open");
+                self.report(LinkState::Connected);
                 // What makes a version boot started healthy (boot.md, Running).
                 crate::boot::connected();
                 false

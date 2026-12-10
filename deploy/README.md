@@ -252,3 +252,11 @@ triggers and `release.yml` do.
   again instead of failing with "Can't mkdir parents"; a node widens it at its next start. When
   running processes' memory logs fill the 256 MiB budget, a new process's log is kept in an
   unnamed temp file with the same head and tail instead of `exec.start` replying `too_large`.
+* **0.2.17.** Personal mode: `happy-supervisor personal --state-dir <folder>` runs inside an app
+  as the signed-in user, linked to one control plane (`--multi-link` for several) and driven by
+  JSON lines on stdin and stdout. It does not join and stores no token: the app hands it a connect
+  token for each connection, and its proxy CA key lives in memory. It refuses system access and
+  `node.update`, and reports NodeInfo `personal` (docs/personal.md). `run` and `serve` are
+  unchanged. NodeInfo `defaultEnv` includes `SHELL` on Unix without a workload user. Release
+  binaries are built for size, with LTO and no symbols: about half as large (Linux x86_64 13.6 MB
+  to 6.6 MB).

@@ -136,6 +136,34 @@ windows-sys = { version = "0.61", optional = true, features = [
 tempfile = "3"
 axum = "0.8"
 
+# Release builds are what the installers and apps download, so they are small: one codegen
+# unit with LTO, no symbols, optimized for size. What moves every byte of the link (compression,
+# the WebSocket, CBOR, TLS) stays optimized for speed. Panics still unwind: a panicking
+# handler fails its own task (client.rs), not the supervisor.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.yawc]
+opt-level = 3
+
+[profile.release.package.ciborium]
+opt-level = 3
+
+[profile.release.package.ciborium-ll]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
 # Compression and CBOR run optimized in test builds too, so timings there are realistic.
 [profile.dev.package.zlib-rs]
 opt-level = 3

@@ -260,6 +260,7 @@ triggers and `release.yml` do.
   unchanged. NodeInfo `defaultEnv` includes `SHELL` on Unix without a workload user. Release
   binaries are built for size, with LTO and no symbols: about half as large (Linux x86_64 13.6 MB
   to 6.6 MB).
-* **0.2.18.** macOS: with a workload user, commands run in that user's launchd domain
+* **0.2.19.** macOS: with a workload user, commands run in that user's launchd domain
   (`user/<uid>`) instead of the System domain, so `codesign` finds certificates in keychains the
-  user added and agents can sign iOS apps (policy.md, Workload user).
+  user added and agents can sign iOS apps (policy.md, Workload user). 0.2.18 was never
+  published: its Windows build failed.

@@ -631,12 +631,17 @@ pub(crate) fn command(
         return Ok(command);
     }
     let _ = workload;
-    let mut command = std::process::Command::new(program);
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::arg0(&mut command, arg0);
+    {
+        let mut command = std::process::Command::new(program);
+        std::os::unix::process::CommandExt::arg0(&mut command, arg0);
+        Ok(command)
+    }
     #[cfg(not(unix))]
-    let _ = arg0;
-    Ok(command)
+    {
+        let _ = arg0;
+        Ok(std::process::Command::new(program))
+    }
 }
 
 /// Moves this process from launchd's System domain, where the supervisor runs as a daemon and

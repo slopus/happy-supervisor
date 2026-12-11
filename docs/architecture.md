@@ -106,7 +106,10 @@ run `fs::perform` in-process on a blocking thread. Raw commands are spawned dire
 
 With a workload user (`identity`, policy.md), `Workload::apply` adds a `pre_exec` step to every
 child the node spawns for its work: `setgroups`, `setgid`, `setuid`, then `chdir` to the
-command's `cwd` (or `/` for a helper), so the OS checks the working directory as that user. A
+command's `cwd` (or `/` for a helper), so the OS checks the working directory as that user. On
+macOS a command, raw or sandboxed, then starts as `<exe> __sandbox user-domain <program> <arg0>
+<args>` (`identity::command`), which moves into that user's launchd domain and execs it. The
+lookup is an XPC call, so it runs there, after exec, and never between fork and exec. A
 raw file command then runs as `<exe> __sandbox fs`: the helper reads one `FsRequest`, framed
 like a job, performs it unconfined as that user, and replies like a file job.
 

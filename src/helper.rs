@@ -40,6 +40,12 @@ pub const HELPER_ARG: &str = "__sandbox";
 /// framed like a job, and it replies like a file job.
 pub const UNCONFINED_FS_ARG: &str = "fs";
 
+/// After [`HELPER_ARG`], on macOS: `<program> <arg0> [args…]`. Moves into this process's user's
+/// launchd domain and execs `program` as `arg0` with the same environment, descriptors and
+/// working directory (`identity::command`). If the move fails, says why on stderr and runs it
+/// anyway.
+pub const USER_DOMAIN_ARG: &str = "user-domain";
+
 /// After [`HELPER_ARG`]: create or truncate one file log as this process's user. Its stdin
 /// holds the log's path, framed like a job. Its stdout is a Unix datagram socket, on which it
 /// sends one frame of `Result<(), Error>`, with the descriptors of the log's directory and of
@@ -250,6 +256,8 @@ fn unix_main() -> ! {
         Some(arg) if arg == UNCONFINED_FS_ARG => unconfined_fs(),
         Some(arg) if arg == crate::watch::HELPER_WATCH_ARG => crate::watch::helper_main(),
         Some(arg) if arg == OPEN_LOG_ARG => open_log(),
+        #[cfg(target_os = "macos")]
+        Some(arg) if arg == USER_DOMAIN_ARG => user_domain(),
         _ => {}
     }
     let Job { policy, op } = match read_stdin_job() {
@@ -263,6 +271,34 @@ fn unix_main() -> ! {
         JobOp::Exec { argv, cwd, env, .. } => run_exec(&policy, &argv, &cwd, &env),
         JobOp::Fs(request) => run_fs(&policy, &request),
     }
+}
+
+/// [`USER_DOMAIN_ARG`].
+#[cfg(target_os = "macos")]
+fn user_domain() -> ! {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut args = std::env::args_os().skip(3);
+    let (Some(program), Some(arg0)) = (args.next(), args.next()) else {
+        eprintln!("happy-supervisor __sandbox {USER_DOMAIN_ARG}: no program");
+        std::process::exit(EXIT_BAD_JOB)
+    };
+    if let Err(err) = crate::identity::enter_user_domain() {
+        eprintln!(
+            "happy-supervisor: {err}; running {} in launchd's System domain, where keychains \
+             the user added are not searched for certificates",
+            program.to_string_lossy()
+        );
+    }
+    let err = std::process::Command::new(&program)
+        .arg0(arg0)
+        .args(args)
+        .exec();
+    eprintln!(
+        "happy-supervisor: cannot run {}: {err}",
+        program.to_string_lossy()
+    );
+    std::process::exit(EXIT_EXEC_FAILED)
 }
 
 #[cfg(unix)]

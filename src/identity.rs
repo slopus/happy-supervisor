@@ -581,7 +581,8 @@ impl Workload {
 
     /// Makes `command`'s child this user before it execs: its supplementary groups, gid and uid,
     /// then `cwd` (or `/`), so the OS checks the working directory as this user. Do not also
-    /// set `current_dir`, which the child would enter as the supervisor.
+    /// set `current_dir`, which the child would enter as the supervisor. On macOS a command also
+    /// needs [`command`] to leave launchd's System domain.
     pub(crate) fn apply(
         &self,
         command: &mut std::process::Command,
@@ -610,6 +611,77 @@ impl Workload {
         }
         Ok(())
     }
+}
+
+/// The command that runs `program` as `arg0` for work. On macOS with a workload user it is
+/// `<exe> __sandbox user-domain <program> <arg0>`, which moves into the workload user's launchd
+/// domain ([`enter_user_domain`]) and then execs `program`; callers add the arguments as usual.
+pub(crate) fn command(
+    program: &std::ffi::OsStr,
+    arg0: &std::ffi::OsStr,
+    workload: Option<&Workload>,
+) -> Result<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    if workload.is_some() {
+        let mut command = std::process::Command::new(crate::helper::exe()?);
+        command
+            .args([crate::helper::HELPER_ARG, crate::helper::USER_DOMAIN_ARG])
+            .arg(program)
+            .arg(arg0);
+        return Ok(command);
+    }
+    let _ = workload;
+    let mut command = std::process::Command::new(program);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut command, arg0);
+    #[cfg(not(unix))]
+    let _ = arg0;
+    Ok(command)
+}
+
+/// Moves this process from launchd's System domain, where the supervisor runs as a daemon and
+/// its children start, to its user's own domain, `user/<uid>`, as `launchctl asuser` does for
+/// the bootstrap port, so what it execs reaches that user's per-user services. In the System
+/// domain the Security framework does not find certificates in keychains the user added to its
+/// search list: `codesign` cannot build a chain through such an intermediate ("unable to build
+/// chain to self-signed root", errSecInternalComponent) and `security find-identity -v` finds no
+/// valid identity.
+///
+/// Runs in the helper after exec, never between fork and exec: the lookup is an XPC call to
+/// launchd, which is not async-signal-safe.
+#[cfg(target_os = "macos")]
+pub(crate) fn enter_user_domain() -> std::result::Result<(), String> {
+    type Port = libc::c_uint;
+    unsafe extern "C" {
+        static bootstrap_port: Port;
+        static mach_task_self_: Port;
+        fn bootstrap_look_up_per_user(
+            bp: Port,
+            service: *const libc::c_char,
+            uid: libc::uid_t,
+            out: *mut Port,
+        ) -> libc::c_int;
+        fn task_set_special_port(task: Port, which: libc::c_int, port: Port) -> libc::c_int;
+    }
+    /// TASK_BOOTSTRAP_PORT in <mach/task_special_ports.h>.
+    const TASK_BOOTSTRAP_PORT: libc::c_int = 4;
+    // SAFETY: getuid has no memory effects.
+    let uid = unsafe { libc::getuid() };
+    let mut port: Port = 0;
+    // SAFETY: libSystem's own globals, with `port` to write one port name to.
+    let kr =
+        unsafe { bootstrap_look_up_per_user(bootstrap_port, std::ptr::null(), uid, &mut port) };
+    if kr != 0 {
+        return Err(format!("the lookup of user/{uid} failed ({kr})"));
+    }
+    // SAFETY: a port right this task holds, set as its own bootstrap port.
+    let kr = unsafe { task_set_special_port(mach_task_self_, TASK_BOOTSTRAP_PORT, port) };
+    if kr != 0 {
+        return Err(format!(
+            "setting the bootstrap port of user/{uid} failed ({kr})"
+        ));
+    }
+    Ok(())
 }
 
 /// The user's groups, its primary group first.

@@ -1018,9 +1018,11 @@ fn spawn_raw(
             cwd.as_str()
         )));
     }
-    let mut command = Command::new(program);
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::arg0(&mut command, argv.program());
+    let mut command = crate::identity::command(
+        program.as_os_str(),
+        std::ffi::OsStr::new(argv.program()),
+        workload,
+    )?;
     command.args(argv.args());
     // A workload user enters `cwd` itself, after becoming that user.
     if workload.is_none() {
@@ -1139,6 +1141,14 @@ fn spawn_helper(
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
+    // `prepare` gave it only a program and arguments.
+    #[cfg(target_os = "macos")]
+    if workload.is_some() {
+        let mut wrapped =
+            crate::identity::command(command.get_program(), command.get_program(), workload)?;
+        wrapped.args(command.get_args());
+        command = wrapped;
+    }
     let (mut status, status_writer) = std::io::pipe()?;
     let status_fd = status_writer.as_raw_fd();
     command

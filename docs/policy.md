@@ -280,6 +280,14 @@ it may read, write and run as that user, beneath any policy. NodeInfo `identity`
 * The node refuses to start if the user does not exist, is root (uid 0), or the supervisor is
   not root. On Linux it also refuses to start as root without a workload user, so raw and
   sandboxed work there never runs as root (install.md); only system access does (below). A Linux supervisor that is not root runs work as itself.
+* On macOS, where the supervisor is a daemon in launchd's System domain, a command moves to that
+  user's own domain (`user/<uid>`, the Background session, which needs no login) before it runs:
+  the node starts it through `<exe> __sandbox user-domain`, which sets its bootstrap port to that
+  domain's, as `launchctl asuser` does, and execs it (or `sandbox-exec`, for a sandboxed one).
+  In the System domain the Security framework does not find certificates in keychains the user
+  added to its search list, so `codesign` cannot build a chain through an intermediate there,
+  such as Apple's WWDR. If the move fails, the command runs in the System domain and its stderr
+  says why. A sandboxed command's profile still decides which services it may look up.
 * A command enters its `cwd` as that user. A raw file operation runs in the sandbox helper, as
   that user and without a policy. A `tty` command's terminal belongs to that user.
 * A watch's OS watch runs in a helper process as that user, so it can watch only what that user

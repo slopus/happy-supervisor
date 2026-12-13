@@ -1,0 +1,24 @@
+[package]
+name = "happy-inference"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Personal, inference-only Responses adapter for Happy Supervisor"
+
+[dependencies]
+happy-transport = { path = "../happy-transport", features = ["node-events"] }
+base64 = "0.22"
+httparse = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "fs", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["net", "macros", "rt"] }
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -36,11 +36,16 @@ impl App {
 
     /// [`App::start`] with more arguments, such as `--multi-link`.
     fn start_with(state: &Path, home: &Path, args: &[&str]) -> App {
+        Self::configured(state, home, args, &[])
+    }
+
+    fn configured(state: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> App {
         let mut child = Command::new(BIN)
             .args(["personal", "--state-dir"])
             .arg(state)
             .args(args)
             .env_clear()
+            .envs(env.iter().copied())
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", home)
             .env("RUST_LOG", "info")
@@ -525,4 +530,54 @@ async fn a_second_personal_supervisor_is_refused_the_folder() {
         "{second:?}"
     );
     assert_eq!(first.close().await, Some(0));
+}
+
+#[tokio::test]
+async fn personal_inference_streams_and_reset_closes_the_provider() {
+    use happy_supervisor::protocol::{
+        Bytes, InferenceProvider, StreamId, TcpData, TcpEnd, TcpMessage, TcpReset,
+    };
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(WAIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap().to_string();
+        let mut app=App::configured(&dir.path().join("state"),&home,&[],&[("HAPPY_INFERENCE_OPENAI_ADDR", &addr)]);
+        let cp=ControlPlane::start().await.unwrap();
+        app.line().await;
+        app.request(add(&cp,"inference","n_test")).await.unwrap();
+        app.state("inference","connected").await;
+        let Event::NodeReady(ready)=cp.next_event().await.unwrap() else {panic!("missing ready")};
+        assert_eq!(ready.info.private_inference,[InferenceProvider::Codex,InferenceProvider::Openai]);
+        let stream_id=StreamId::generate();
+        let mut open=json!({"streamId":format!("u'{stream_id}'"),"route":"inference","provider":"openai","consent":false});
+        assert_eq!(call(&cp,"tcp.open",open.clone()).await.unwrap_err().kind, ErrorKind::InvalidParams);
+        open["consent"]=json!(true);
+        assert_eq!(call(&cp,"tcp.open",open).await.unwrap(),json!({}));
+        let body=r#"{"model":"mock","input":"hello","stream":true,"store":false}"#;
+        let http = format!("POST /v1/responses HTTP/1.1\r\nhost: inference.local\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",body.len());
+        cp.send_tcp(TcpMessage::Data(TcpData{stream_id,data:Bytes(http.into_bytes())}));
+        cp.send_tcp(TcpMessage::End(TcpEnd{stream_id}));
+        let (mut provider,_) = listener.accept().await.unwrap();
+        let mut received=Vec::new();
+        while !received.ends_with(b"}") {assert!(provider.read_buf(&mut received).await.unwrap()>0);}
+        assert!(!String::from_utf8(received).unwrap().contains("authorization"));
+        provider.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"streamed\"}\n\n").await.unwrap();
+        let mut output=Vec::new();
+        while !String::from_utf8_lossy(&output).contains("streamed") {
+            if let Event::Tcp(event)=cp.next_event().await.unwrap() {
+                match event {
+                    TcpMessage::Data(data)=>output.extend(data.data.0),
+                    TcpMessage::Credit(_)=>{},
+                    other=>panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        cp.send_tcp(TcpMessage::Reset(TcpReset{stream_id,reason:"cancelled".into()}));
+        assert_eq!(provider.read(&mut [0]).await.unwrap(),0);
+        assert!(exec_ids(&cp).await.is_empty());
+        app.close().await;
+    }).await.unwrap();
 }

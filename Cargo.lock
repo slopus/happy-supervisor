@@ -739,6 +739,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "happy-inference"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "happy-transport",
+ "httparse",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "happy-streams"
 version = "0.1.0"
 dependencies = [
@@ -756,6 +770,7 @@ dependencies = [
  "clap",
  "cuid2",
  "futures-util",
+ "happy-inference",
  "happy-streams",
  "happy-transport",
  "http",

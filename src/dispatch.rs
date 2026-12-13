@@ -48,6 +48,7 @@ pub struct Node {
     net_dirs: AtomicU64,
     /// One link of a personal supervisor (personal.md), which refuses system access.
     personal: bool,
+    inference: Option<happy_inference::Adapters>,
 }
 
 impl Node {
@@ -109,6 +110,7 @@ impl Node {
             monitor: Arc::new(crate::node_info::Monitor::new()),
             net_dirs: AtomicU64::new(0),
             personal: false,
+            inference: None,
         }
     }
 
@@ -122,6 +124,7 @@ impl Node {
     /// Makes this a personal link's node (personal.md).
     pub fn personal(mut self) -> Node {
         self.tunnels.routes = Default::default();
+        self.inference = Some(happy_inference::Adapters::personal());
         self.personal = true;
         self
     }
@@ -137,12 +140,18 @@ impl Node {
         let sandbox = self.sandbox.clone();
         let identity = self.identity.clone();
         let network_routes = self.tunnels.routes.describe();
+        let private_inference = self
+            .inference
+            .as_ref()
+            .map(|a| a.providers())
+            .unwrap_or_default();
         let personal = self.personal.then_some(PersonalInfo {});
         tokio::task::spawn_blocking(move || {
             let mut info =
                 crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
             info.personal = personal;
             info.network_routes = network_routes;
+            info.private_inference = private_inference;
             info
         })
         .await
@@ -495,6 +504,21 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             to_value(Empty {})
         }
         CommandKind::TcpOpen => {
+            if params.as_map().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|(k, v)| k.as_text() == Some("route") && v.as_text() == Some("inference"))
+            }) {
+                let open: crate::protocol::InferenceOpen = parse(params)?;
+                let denied =
+                    || Error::new(ErrorKind::PermissionDenied, "private inference unavailable");
+                let adapters = node.inference.as_ref().ok_or_else(denied)?;
+                let request = adapters.request(open.provider).ok_or_else(denied)?;
+                node.tunnels
+                    .register(open.stream_id)?
+                    .serve(happy_inference::DEADLINE, |pipe| request.serve(pipe));
+                return to_value(Empty {});
+            }
             let params: TcpOpenParams = parse(params)?;
             let route = match &params.target {
                 TcpTarget::Loopback {
@@ -577,6 +601,26 @@ mod tests {
         dispatch(&node, method, cbor(params))
             .await
             .expect("a command gets a reply")
+    }
+
+    #[tokio::test]
+    async fn team_nodes_never_advertise_or_run_private_inference() {
+        let (node, _dir) = node();
+        let node = node.with_network_routes(
+            crate::tunnel::NetworkRoutes::parse(&["localhost:443".into()]).unwrap(),
+        );
+        assert!(node.info().await.unwrap().private_inference.is_empty());
+        let body = cbor(
+            json!({"streamId":"u'0193a3b4-0000-7000-8000-000000000001'", "route":"inference", "provider":"codex", "consent":true}),
+        );
+        assert_eq!(
+            dispatch(&node, "tcp.open", body)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind,
+            ErrorKind::PermissionDenied
+        );
     }
 
     #[tokio::test]

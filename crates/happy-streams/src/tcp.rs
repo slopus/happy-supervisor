@@ -7,9 +7,9 @@ use happy_transport::{Error, ErrorKind, Result};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
 /// Keeps this generation registered until the pump finishes or its owner is cancelled.
@@ -49,6 +49,42 @@ impl Streams {
 }
 
 impl Pending {
+    /// Serve a virtual TCP stream in-process. The handler and both pumps live in the same
+    /// task so reset, loss and deadline cancel the handler even if no bytes are moving.
+    pub fn serve<F>(
+        self,
+        deadline: Duration,
+        handler: impl FnOnce(DuplexStream) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let Pending {
+                lease,
+                tunnel: Tunnel { key, pieces, abort },
+            } = self;
+            let streams = &lease.streams;
+            let (pipe, local) = tokio::io::duplex(MAX_TCP_DATA_BYTES);
+            let (reader, writer) = tokio::io::split(pipe);
+            let work = async {
+                tokio::try_join!(
+                    upload(streams, key, reader),
+                    download(streams, key, writer, pieces),
+                    async {
+                        handler(local).await;
+                        Ok(())
+                    }
+                )
+            };
+            tokio::select! {
+                biased;
+                _ = abort => {},
+                _ = tokio::time::sleep(deadline) => streams.reset(key,"stream timed out"),
+                result = work => if result.is_err() { streams.reset(key,"local stream closed"); },
+            }
+        });
+    }
+
     /// Run the caller's authorization and dial future until connected or reset. Only the socket
     /// pump outlives this call. Lost sessions cancel pending dials just like a peer reset.
     pub async fn connect(mut self, dial: impl Future<Output = Result<TcpStream>>) -> Result<()> {
@@ -149,7 +185,11 @@ async fn run(lease: Lease, mut socket: TcpStream, tunnel: Tunnel) {
 }
 
 /// The local socket to the control plane, reading only as much as the window allows.
-async fn upload(streams: &Streams, id: Key, mut reader: ReadHalf<'_>) -> Result<(), Close> {
+async fn upload(
+    streams: &Streams,
+    id: Key,
+    mut reader: impl AsyncRead + Unpin,
+) -> Result<(), Close> {
     let mut buf = vec![0u8; MAX_TCP_DATA_BYTES];
     loop {
         let room = loop {
@@ -181,7 +221,7 @@ async fn upload(streams: &Streams, id: Key, mut reader: ReadHalf<'_>) -> Result<
 async fn download(
     streams: &Streams,
     id: Key,
-    mut writer: WriteHalf<'_>,
+    mut writer: impl AsyncWrite + Unpin,
     mut pieces: mpsc::UnboundedReceiver<Piece>,
 ) -> Result<(), Close> {
     let failed =

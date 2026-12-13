@@ -231,3 +231,10 @@ carries it:
 
 `supervisorVersion` is the version that is running. `boot.running` is the same version, as boot
 names it. Its fields travel as text (api.md, Key registry).
+
+## Personal inference
+
+`node.ready.info` and `node.info` on a personal link include `privateInference` with the
+supported provider names, such as `["codex","openai"]`. Codex is advertised independently
+of login state. OpenAI requires a configured local endpoint (personal.md). The field is
+omitted on other links. The list grants no permission to use the computer.

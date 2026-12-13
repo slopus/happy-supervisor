@@ -167,3 +167,15 @@ may the cluster send `tcp.open` with `{"streamId":"0193…","route":"inference",
 "provider":"codex","consent":true}`. No other fields are accepted. This is a virtual stream
 for one inference request. It has no `host`, `port`, `execId` or `egress` and cannot open a
 network route. The selector, provider, consent and capability use text keys.
+
+One HTTP/1.1 `POST /v1/responses` travels over the stream. Send `Host: inference.local`,
+`Content-Type: application/json` and a single `Content-Length`. `Accept: text/event-stream`
+and `Connection: close` are optional. End the request with `tcp.end`. Extra requests, credentials,
+other headers and transfer encodings are rejected. The request must fit in 8 MiB plus 8 KiB
+of headers and finish within 30 seconds. It must specify `stream: true` and `store: false`.
+
+The response uses HTTP/1.1 with a close-delimited `text/event-stream` body. The adapter rebuilds
+text and reasoning summary deltas, completed output items and completion usage. Errors carry
+only generic status information. Send `tcp.reset` to cancel. Session loss also cancels the
+provider connection. Four requests may run per personal link, each with a ten-minute deadline,
+a 32 MiB response limit and 8 MiB per event. See personal.md for local settings.

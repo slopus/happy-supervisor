@@ -85,6 +85,10 @@ impl TunnelManager {
         connect(&addresses, &format!("{host}:{port}")).await
     }
 
+    pub(crate) fn register(&self, id: crate::protocol::StreamId) -> Result<happy_streams::Pending> {
+        self.streams.register(id)
+    }
+
     /// A `tcp.*` message from the control plane. Never blocks.
     pub fn on_event(&self, message: TcpMessage) {
         self.streams.on_tcp(message);

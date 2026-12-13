@@ -294,3 +294,10 @@ use the library in-process. They run on Linux and macOS natively.
 An in-process test runs as the test harness, not as `happy-supervisor`, so before any sandboxed
 operation it calls `helper::set_exe(env!("CARGO_BIN_EXE_happy-supervisor").into())` to point the
 helper at the real binary.
+
+## Personal inference streams
+
+The `happy-inference` crate is a node dependency only. Its personal adapters consume one
+bounded request over a Tokio duplex stream. `happy-streams` drives both directions and the
+handler in a single task, so reset or session loss drops all three together. No standalone
+tunnel or shared transport crate depends on the adapters. See personal.md and tunnels.md.

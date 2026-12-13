@@ -157,3 +157,13 @@ the local socket when its window is empty, so TCP backpressure reaches the local
 * Not reverse forwarding. The node does not listen for local clients to reach the control plane.
   The credential proxy covers HTTP in that direction.
 * Not UDP.
+
+## Private inference target
+
+Personal links can advertise `privateInference` in NodeInfo as an array of supported adapter
+names (`codex`, `openai`). This advertises capability only. No sign-in is checked. Absent or
+empty means unavailable. Only after explicit consent for this member, computer and provider
+may the cluster send `tcp.open` with `{"streamId":"0193…","route":"inference",
+"provider":"codex","consent":true}`. No other fields are accepted. This is a virtual stream
+for one inference request. It has no `host`, `port`, `execId` or `egress` and cannot open a
+network route. The selector, provider, consent and capability use text keys.

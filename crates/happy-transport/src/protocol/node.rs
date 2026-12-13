@@ -417,6 +417,17 @@ pub struct NodeInfo {
     /// Exact destinations offered on this team link. An absent list offers none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_routes: Vec<NetworkRoute>,
+    /// Supported local inference adapters on a personal link. No credential status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_inference: Vec<InferenceProvider>,
+}
+
+/// The fixed adapters usable by a consented personal inference stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InferenceProvider {
+    Codex,
+    Openai,
 }
 
 /// A team network route, advertised only by a locally configured supervisor.

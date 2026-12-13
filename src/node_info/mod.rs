@@ -65,6 +65,7 @@ pub fn collect(
         boot: crate::boot::status(),
         personal: None,
         network_routes: Vec::new(),
+        private_inference: Vec::new(),
         os,
         cpu: CpuInfo {
             model: system

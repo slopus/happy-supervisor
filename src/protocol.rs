@@ -769,6 +769,22 @@ impl TryFrom<ProxySpecWire> for ProxySpec {
 // ---------------------------------------------------------------------------------------------
 // TCP tunnels (docs/tunnels.md)
 
+/// A virtual stream to one inference adapter on a personal link. No destination fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InferenceOpen {
+    pub stream_id: StreamId,
+    pub route: InferenceRoute,
+    pub provider: InferenceProvider,
+    pub consent: True,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InferenceRoute {
+    Inference,
+}
+
 /// `tcp.open`'s params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TcpOpenWire", into = "TcpOpenWire")]
@@ -1071,6 +1087,9 @@ mod tests {
         "gpuPercent",
         "diskReadBytesPerSecond",
         "diskWriteBytesPerSecond",
+        "privateInference",
+        "provider",
+        "consent",
         "networkRoutes",
         "route",
         // tcp.open egress
@@ -1201,6 +1220,33 @@ mod tests {
 
     fn id(text: &str) -> Uuid {
         Uuid::parse_str(text).unwrap()
+    }
+
+    #[test]
+    fn private_inference_is_a_separate_consented_target() {
+        let mut info = node_info_json();
+        info["privateInference"] = json!(["codex", "openai"]);
+        assert_eq!(
+            round_trip::<NodeInfo>(info).private_inference,
+            [InferenceProvider::Codex, InferenceProvider::Openai]
+        );
+        let open =
+            json!({"streamId":u(ID_A),"route":"inference","provider":"codex","consent":true});
+        round_trip::<InferenceOpen>(open.clone());
+        rejects::<TcpOpenParams>(open.clone());
+        for (key, value) in [
+            ("consent", json!(false)),
+            ("host", json!("localhost")),
+            ("port", json!(8080)),
+            ("execId", json!("x")),
+            ("egress", json!(null)),
+            ("provider", json!("other")),
+            ("route", json!("team")),
+        ] {
+            let mut invalid = open.clone();
+            invalid[key] = value;
+            rejects::<InferenceOpen>(invalid);
+        }
     }
 
     #[test]

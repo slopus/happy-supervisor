@@ -53,6 +53,8 @@ read-only in the agent sandbox:
 export TMPDIR=$PWD/.context/tmp ZIG_GLOBAL_CACHE_DIR=$PWD/.context/zig ZIG_LOCAL_CACHE_DIR=$PWD/.context/zig XWIN_CACHE_DIR=$PWD/.context/xwin
 mkdir -p $TMPDIR
 cargo fmt --check
+cargo clippy --offline -p happy-transport -p happy-streams --all-targets -- -D warnings
+cargo test --offline -p happy-transport -p happy-streams
 cargo clippy --offline --all-targets --all-features -- -D warnings
 cargo test --offline --all-features
 cargo xwin clippy --offline --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings

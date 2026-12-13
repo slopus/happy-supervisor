@@ -43,7 +43,7 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |
 | `WatchManager` | `watch` | files track |
-| `Streams`: the node's one stream table for proxy streams and tunnels. A stream is a `Kind` (`Http` with its command, or `Tcp`), an `Outbound` side (window, uncredited bytes, ended) and an `Inbound` side (awaiting a proxy response head, open, ended); one lock, one 1024-stream limit, one 32 MiB budget of uncredited bytes. `Upstream` (implemented by `Outbox`) is where its `proxy.*` and `tcp.*` messages go | `streams` | proxy track |
+| `Streams`: the node's one stream table for proxy streams and tunnels. A stream is a `Kind` (`Http` with its command, or `Tcp`), an `Outbound` side (window, uncredited bytes, ended) and an `Inbound` side (awaiting a proxy response head, open, ended); one lock, one 1024-stream limit, one 32 MiB budget of uncredited bytes. `Upstream` (implemented by `Outbox`) is where its `proxy.*` and `tcp.*` messages go | `crates/happy-streams` via `streams` | proxy track |
 | `NodeCa` (the CA and `public/ca-bundle.pem`; `ephemeral` keeps a personal link's in memory), `ProxyManager` (what every command proxy shares: streams, CA, resolver, the `net.denied` sink; `on_event`, `session_lost`), `egress::start` → `CommandProxy` (one command's HTTP and SOCKS5 proxies in `http`, `socks5`, its decisions and environment; proxy.md), `address` (the internal-address filter) | `proxy/*` | proxy track |
 | `TunnelManager` (`open` for `tcp.open`, `on_event`, `session_lost`): one task per tunnel moving bytes between its socket (loopback, or a host its `egress` allows, decided by `proxy::egress::decide` like an isolated command's proxy) and its stream | `tunnel` | proxy track |
 | `connect::main` (`happy-supervisor __connect <host> <port>`, the SSH `ProxyCommand` of an isolated command: one connection through the SOCKS5 proxy in `ALL_PROXY`, over stdio) | `connect` | Linux track |
@@ -139,6 +139,20 @@ raw file helper, for as long as the watch lives. It reads the path from stdin, r
 canonical root or an error, then writes one frame of `Seen` per OS event to stdout, and exits
 when its stdin closes. The supervisor checks the policy against that root and applies the
 filter to what it reports, so the helper needs no policy.
+
+## Stream runtime
+
+`crates/happy-streams` depends on `happy-transport` and Tokio. Its default build is TCP only.
+Supervisor enables `proxy` so the two kinds of streams share a single table and credit budget.
+The caller registers the ID synchronously, then supplies an async authorization and dial operation.
+`connect` tries only the supplied socket addresses. The target label is for diagnostics.
+DNS, egress rules, namespace selection and standalone tunnel allowlists belong to the caller.
+
+Dropping a pending open frees the reservation. Reset and session loss signal the pending dial or
+socket pump even during a blocked read or write. A local generation distinguishes a new use of
+the same wire ID from a previous task still unwinding. Each pump keeps the stream registered
+through both half-closes and the last buffered write. Only the TCP receiver's outstanding bytes
+can be returned as credit, preserving the one-window limit even on excess credit.
 
 ## The link
 

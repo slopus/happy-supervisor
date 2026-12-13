@@ -8,8 +8,8 @@ repository = "https://github.com/slopus/happy-supervisor"
 
 [workspace]
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
-members = ["boot", "crates/happy-transport"]
-default-members = [".", "crates/happy-transport"]
+members = ["boot", "crates/happy-transport", "crates/happy-streams"]
+default-members = [".", "crates/happy-transport", "crates/happy-streams"]
 
 [lib]
 name = "happy_supervisor"
@@ -44,6 +44,7 @@ control-plane = []
 # The supervisor itself.
 node = [
     "control-plane",
+    "dep:happy-streams",
     "tokio/full",
     "hyper/client",
     "hyper/server",
@@ -71,6 +72,7 @@ node = [
 testing = ["node", "happy-transport/testing", "dep:axum", "yawc/axum"]
 
 [dependencies]
+happy-streams = { path = "crates/happy-streams", features = ["proxy"], optional = true }
 happy-transport = { path = "crates/happy-transport", features = ["node-events"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 yawc = { version = "0.5", default-features = false, features = ["zlib"] }

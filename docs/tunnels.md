@@ -75,7 +75,8 @@ Data may follow only after the reply `{}`. The control plane can also send `tcp.
 after `tcp.open`, without waiting. The node buffers it within the stream's window, and discards it
 if the connect fails.
 A `tcp.reset` for the stream while the node is still connecting makes `tcp.open` reply `io`, and
-the connection, if it was made, is closed with an RST.
+the connection, if it was made, is closed with an RST. A reset or lost session cancels the
+pending open. Work from that open cannot affect a later use of the same stream ID.
 
 ## Bytes
 
@@ -89,7 +90,8 @@ Both directions, all events (no reply):
   local socket with an RST (linger 0) when it receives one, and sends one when the local socket
   fails.
 * `tcp.credit { streamId, bytes }`. The receiver has written `bytes` more to its side (the local
-  socket, or the control plane's client), so the sender's window grows by that much.
+  socket, or the control plane's client), so the sender's window grows by that much. The node ignores credit beyond
+  the bytes outstanding on that stream.
 
 A sender may have at most 1 MiB of uncredited `tcp.data` per direction. The node stops reading
 the local socket when its window is empty, so TCP backpressure reaches the local server.

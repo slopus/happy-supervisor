@@ -1,0 +1,18 @@
+[package]
+name = "happy-streams"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Flow-controlled Happy TCP streams and socket pump"
+
+[features]
+proxy = ["happy-transport/node-events"]
+
+[dependencies]
+happy-transport = { path = "../happy-transport" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "net", "io-util"] }
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -739,6 +739,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "happy-streams"
+version = "0.1.0"
+dependencies = [
+ "happy-transport",
+ "tokio",
+]
+
+[[package]]
 name = "happy-supervisor"
 version = "0.1.0"
 dependencies = [
@@ -748,6 +756,7 @@ dependencies = [
  "clap",
  "cuid2",
  "futures-util",
+ "happy-streams",
  "happy-transport",
  "http",
  "http-body-util",

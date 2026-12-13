@@ -2,7 +2,9 @@
 //! (docs/tunnels.md): `tcp.open`, then `tcp.*` streams in the same stream table, and under the
 //! same flow control, as the credential proxy.
 
+mod routes;
 use happy_streams::connect;
+pub use routes::NetworkRoutes;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ use crate::streams::Streams;
 /// Every tunnel of this node. Cheap to clone.
 #[derive(Clone)]
 pub struct TunnelManager {
+    pub(crate) routes: NetworkRoutes,
     streams: Arc<Streams>,
     resolver: Arc<dyn Resolver>,
 }
@@ -28,6 +31,7 @@ impl TunnelManager {
     /// resolver.
     pub fn new(proxy: &ProxyManager) -> TunnelManager {
         TunnelManager {
+            routes: NetworkRoutes::default(),
             streams: proxy.streams().clone(),
             resolver: proxy.resolver().clone(),
         }
@@ -54,6 +58,10 @@ impl TunnelManager {
                     }
                     (TcpTarget::Loopback { .. }, TunnelRoute::Netns(netns)) => {
                         connect_in(netns, port).await
+                    }
+                    (TcpTarget::Team { host }, _) => {
+                        let addresses = self.routes.check(host, port, &self.resolver).await?;
+                        connect(&addresses, &format!("{host}:{port}")).await
                     }
                     (TcpTarget::Remote { host, egress }, _) => {
                         self.connect_out(host, egress, port).await
@@ -144,6 +152,7 @@ mod tests {
     #[tokio::test]
     async fn past_the_stream_limit_tcp_open_is_too_large() {
         let tunnels = TunnelManager {
+            routes: NetworkRoutes::default(),
             streams: Arc::new(Streams::new(Box::new(Nowhere))),
             resolver: Arc::new(crate::proxy::SystemResolver),
         };

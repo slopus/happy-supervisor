@@ -112,8 +112,16 @@ impl Node {
         }
     }
 
+    pub(crate) fn with_network_routes(mut self, routes: crate::tunnel::NetworkRoutes) -> Node {
+        if !self.personal {
+            self.tunnels.routes = routes;
+        }
+        self
+    }
+
     /// Makes this a personal link's node (personal.md).
     pub fn personal(mut self) -> Node {
+        self.tunnels.routes = Default::default();
         self.personal = true;
         self
     }
@@ -128,11 +136,13 @@ impl Node {
         let name = self.name.clone();
         let sandbox = self.sandbox.clone();
         let identity = self.identity.clone();
+        let network_routes = self.tunnels.routes.describe();
         let personal = self.personal.then_some(PersonalInfo {});
         tokio::task::spawn_blocking(move || {
             let mut info =
                 crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
             info.personal = personal;
+            info.network_routes = network_routes;
             info
         })
         .await
@@ -567,6 +577,36 @@ mod tests {
         dispatch(&node, method, cbor(params))
             .await
             .expect("a command gets a reply")
+    }
+
+    #[tokio::test]
+    async fn team_routes_are_disabled_by_default_and_in_personal_mode() {
+        let (node, _dir) = node();
+        let routes = crate::tunnel::NetworkRoutes::parse(&["127.0.0.1:8080".into()]).unwrap();
+        let check = async |node: &Node| {
+            let info = node.info().await.unwrap();
+            assert!(
+                serde_json::to_value(info)
+                    .unwrap()
+                    .get("networkRoutes")
+                    .is_none()
+            );
+            let body = cbor(
+                json!({"streamId":"u'0193a3b4-0000-7000-8000-000000000001'", "route":"team", "host":"127.0.0.1", "port":8080}),
+            );
+            assert_eq!(
+                dispatch(node, "tcp.open", body)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::PermissionDenied
+            );
+        };
+        check(&node).await;
+        let personal = node.with_network_routes(routes.clone()).personal();
+        check(&personal).await;
+        check(&personal.with_network_routes(routes)).await;
     }
 
     #[tokio::test]

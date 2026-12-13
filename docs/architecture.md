@@ -142,6 +142,11 @@ filter to what it reports, so the helper needs no policy.
 
 ## Stream runtime
 
+`run --network-route` supplies a bounded `tunnel::NetworkRoutes` to the joined node. The same
+list provides `NodeInfo.network_routes` and authorizes `TcpTarget::Team` at open time. Only
+`TunnelManager` selects a network destination. A personal node clears this list and a listening
+node starts with an empty list.
+
 `crates/happy-streams` depends on `happy-transport` and Tokio. Its default build is TCP only.
 Supervisor enables `proxy` so the two kinds of streams share a single table and credit budget.
 The caller registers the ID synchronously, then supplies an async authorization and dial operation.

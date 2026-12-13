@@ -786,6 +786,8 @@ pub enum TcpTarget {
         host: LoopbackHost,
         exec_id: Option<ExecId>,
     },
+    /// An exact host and port enabled locally on this team link, including for loopback.
+    Team { host: RemoteHost },
     /// Any other host, from the node's own network, where `egress` allows it.
     Remote {
         host: RemoteHost,
@@ -793,9 +795,28 @@ pub enum TcpTarget {
     },
 }
 
+// Only an omitted route selects legacy behavior. In particular, null and unknown
+// selectors must never fall through to a legacy loopback connection.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Route {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    Team,
+}
+
+impl Route {
+    fn legacy(&self) -> bool {
+        matches!(self, Route::Legacy)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TcpOpenWire {
+    #[serde(default, skip_serializing_if = "Route::legacy")]
+    route: Route,
     stream_id: StreamId,
     host: String,
     port: u16,
@@ -812,26 +833,38 @@ impl TryFrom<TcpOpenWire> for TcpOpenParams {
         if wire.port == 0 {
             return Err(Error::invalid_params("port must be 1 to 65535, got 0"));
         }
-        let target = match LoopbackHost::parse(&wire.host) {
-            Some(host) => TcpTarget::Loopback {
-                host,
-                exec_id: wire.exec_id,
-            },
-            None => {
-                let host = RemoteHost::try_from(wire.host)?;
-                if wire.exec_id.is_some() {
-                    return Err(Error::invalid_params(format!(
-                        "execId reaches a process's loopback, not {host}"
-                    )));
+        let target = match wire.route {
+            Route::Team => {
+                if wire.exec_id.is_some() || wire.egress.is_some() {
+                    return Err(Error::invalid_params(
+                        "a team route takes neither execId nor egress",
+                    ));
                 }
-                let Some(egress) = wire.egress else {
-                    return Err(Error::invalid_params(format!(
-                        "a tunnel to {host}, which is not loopback, needs egress"
-                    )));
-                };
-                egress.validate()?;
-                TcpTarget::Remote { host, egress }
+                TcpTarget::Team {
+                    host: RemoteHost::try_from(wire.host)?,
+                }
             }
+            Route::Legacy => match LoopbackHost::parse(&wire.host) {
+                Some(host) => TcpTarget::Loopback {
+                    host,
+                    exec_id: wire.exec_id,
+                },
+                None => {
+                    let host = RemoteHost::try_from(wire.host)?;
+                    if wire.exec_id.is_some() {
+                        return Err(Error::invalid_params(format!(
+                            "execId reaches a process's loopback, not {host}"
+                        )));
+                    }
+                    let Some(egress) = wire.egress else {
+                        return Err(Error::invalid_params(format!(
+                            "a tunnel to {host}, which is not loopback, needs egress"
+                        )));
+                    };
+                    egress.validate()?;
+                    TcpTarget::Remote { host, egress }
+                }
+            },
         };
         Ok(TcpOpenParams {
             stream_id: wire.stream_id,
@@ -843,11 +876,15 @@ impl TryFrom<TcpOpenWire> for TcpOpenParams {
 
 impl From<TcpOpenParams> for TcpOpenWire {
     fn from(params: TcpOpenParams) -> TcpOpenWire {
-        let (host, exec_id, egress) = match params.target {
-            TcpTarget::Loopback { host, exec_id } => (host.into(), exec_id, None),
-            TcpTarget::Remote { host, egress } => (host.to_string(), None, Some(egress)),
+        let (route, host, exec_id, egress) = match params.target {
+            TcpTarget::Team { host } => (Route::Team, host.to_string(), None, None),
+            TcpTarget::Loopback { host, exec_id } => (Route::Legacy, host.into(), exec_id, None),
+            TcpTarget::Remote { host, egress } => {
+                (Route::Legacy, host.to_string(), None, Some(egress))
+            }
         };
         TcpOpenWire {
+            route,
             stream_id: params.stream_id,
             host,
             port: params.port,
@@ -1034,6 +1071,8 @@ mod tests {
         "gpuPercent",
         "diskReadBytesPerSecond",
         "diskWriteBytesPerSecond",
+        "networkRoutes",
+        "route",
         // tcp.open egress
         "rules",
         // NodeInfo `personal`
@@ -1162,6 +1201,32 @@ mod tests {
 
     fn id(text: &str) -> Uuid {
         Uuid::parse_str(text).unwrap()
+    }
+
+    #[test]
+    fn team_route_selector_is_explicit_and_exclusive() {
+        let mut info = node_info_json();
+        info["networkRoutes"] = json!([{"host":"db.internal","port":5432}]);
+        assert_eq!(round_trip::<NodeInfo>(info).network_routes[0].port, 5432);
+        let open = json!({"streamId":u(ID_A),"route":"team","host":"127.0.0.1","port":5432});
+        assert!(matches!(
+            round_trip::<TcpOpenParams>(open.clone()).target,
+            TcpTarget::Team { .. }
+        ));
+        for (key, value) in [
+            ("route", json!(null)),
+            ("route", json!("unknown")),
+            ("route", json!("legacy")),
+            ("execId", json!("run")),
+            (
+                "egress",
+                json!({"rules":{"default":"allow","allow":[],"deny":[]},"ports":null}),
+            ),
+        ] {
+            let mut invalid = open.clone();
+            invalid[key] = value;
+            rejects::<TcpOpenParams>(invalid);
+        }
     }
 
     #[test]

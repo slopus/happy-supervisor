@@ -13,6 +13,42 @@ windows per direction, `credit`, `reset`, and ordered, confirmed, never-dropped 
 (api.md, Link protocol). One stream table in the node holds both kinds, and the per-node stream
 limit counts both.
 
+## Team network routes
+
+A joined team supervisor can offer exact destinations over its existing link. Enable them
+locally at startup, repeating `--network-route` for each pair. Restart without the flags to
+disable them. The default is disabled. `personal` and `serve` never offer them.
+
+```sh
+happy-supervisor run --network-route db.internal:5432 --network-route '[::1]:8080'
+```
+
+There are at most 64 distinct entries. Each takes a DNS name or IP literal and an explicit
+port from 1 to 65535. IPv6 addresses in the flag use brackets. DNS names are lowercase on
+the wire, with a trailing dot removed. IP literals are canonical, without brackets, with
+IPv4-mapped addresses converted to IPv4. No wildcard, subnet or implicit loopback rule applies.
+
+Use only a pair advertised in `node.ready.info.networkRoutes` or `node.info` on the current
+connected team session. An absent list offers no routes. Older nodes can ignore new fields,
+so never probe for support by opening a stream. The explicit selector distinguishes this
+request from an ordinary loopback or egress connection.
+
+```json
+{ "streamId": "0193…", "host": "db.internal", "port": 5432, "route": "team" }
+```
+
+`route` and `networkRoutes` use text keys. A team route with `execId` or `egress`, or an
+unknown selector, yields `invalid_params`. The node checks the normalized host and port before
+DNS lookup. An unlisted destination yields `permission_denied` even for loopback. `localhost`
+uses the two loopback addresses. The node resolves other names once per open and checks every
+address before connecting. It refuses the entire answer for link-local, multicast, unspecified,
+broadcast and cloud metadata endpoints (including Azure WireServer, Alibaba metadata and AWS
+IPv6 metadata). These restrictions also cover mapped IPv4, NAT64 and 6to4 addresses. Only the
+checked addresses are dialed. No listener, registration or route credential is required.
+
+The rules below for opening without `route` remain independent of team routes. Both use the
+same stream table, timeout, credit, cancellation and half-close protocol.
+
 ## Opening
 
 `tcp.open` is a **command** from the control plane:

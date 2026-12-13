@@ -414,7 +414,20 @@ pub struct NodeInfo {
     /// Present only on a node in personal mode (personal.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal: Option<PersonalInfo>,
+    /// Exact destinations offered on this team link. An absent list offers none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_routes: Vec<NetworkRoute>,
 }
+
+/// A team network route, advertised only by a locally configured supervisor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRoute {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The largest list a supervisor can advertise.
+pub const MAX_NETWORK_ROUTES: usize = 64;
 
 /// NodeInfo's `personal`: this node is one link of a personal supervisor (personal.md). It has
 /// no fields yet.

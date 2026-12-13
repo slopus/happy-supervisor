@@ -68,13 +68,6 @@ impl Node {
     }
 
     async fn start_with(options: Options) -> Node {
-        Self::with_routes(options, &[]).await.0
-    }
-
-    async fn with_routes(
-        options: Options,
-        routes: &[String],
-    ) -> (Node, Vec<happy_supervisor::protocol::NetworkRoute>) {
         let cp = ControlPlane::start_with(options).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -94,11 +87,6 @@ impl Node {
                 options.deflate_level.to_string(),
             )
             .arg("run")
-            .args(
-                routes
-                    .iter()
-                    .flat_map(|route| ["--network-route", route.as_str()]),
-            )
             .arg("--state-dir")
             .arg(&state)
             .stdin(Stdio::null())
@@ -113,10 +101,8 @@ impl Node {
             _child: child,
             seen: Vec::new(),
         };
-        let Event::NodeReady(ready) = node.event(|e| matches!(e, Event::NodeReady(_))).await else {
-            unreachable!()
-        };
-        (node, ready.info.network_routes)
+        node.event(|e| matches!(e, Event::NodeReady(_))).await;
+        node
     }
 
     fn log(&self) -> String {
@@ -611,42 +597,4 @@ async fn throughput_of_one_tunnel() {
             node.kill("echo").await;
         }
     }
-}
-
-#[tokio::test]
-async fn team_routes_are_advertised_and_enforced_on_the_same_link() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (mut node, routes) = Node::with_routes(
-        Options::default(),
-        &[format!("127.0.0.1:{port}"), "DB.internal.:5432".into()],
-    )
-    .await;
-    let expected = json!([{"host":"127.0.0.1","port":port},{"host":"db.internal","port":5432}]);
-    assert_eq!(serde_json::to_value(routes).unwrap(), expected);
-    assert_eq!(
-        node.ok("node.info", json!({})).await["networkRoutes"],
-        expected
-    );
-    let id = StreamId::generate();
-    let mut body = open_body(id, port);
-    body["route"] = json!("team");
-    for (key, value) in [("host", json!("localhost")), ("port", json!(1))] {
-        let mut denied = body.clone();
-        denied[key] = value;
-        assert_eq!(
-            node.call("tcp.open", denied).await.unwrap_err().kind,
-            ErrorKind::PermissionDenied
-        );
-    }
-    assert_eq!(node.ok("tcp.open", body).await, json!({}));
-    let echo = tokio::spawn(async move {
-        let (mut peer, _) = listener.accept().await.unwrap();
-        let (mut read, mut write) = peer.split();
-        tokio::io::copy(&mut read, &mut write).await.unwrap()
-    });
-    let mut pipes = [Pipe::new(id, b"team route".to_vec())];
-    node.carry(&mut pipes, |_, _| {}).await;
-    assert_eq!(pipes[0].received, b"team route");
-    assert_eq!(echo.await.unwrap(), 10);
 }

@@ -189,27 +189,3 @@ An event has `event` instead of `id`:
 
 Nothing in it is secret. A link's directory is created whole, then renamed into place, so a
 crash leaves no half link.
-
-## Private inference
-
-The cluster must obtain explicit permission from the member for this computer and provider
-before requesting inference and check the grant on every open. Supervisor trusts the cluster's
-`consent: true` assertion on this authenticated personal link. It parses a complete request
-before accessing a login. The feature uses the existing stream table and opens no listener.
-It cannot invoke a local tool, shell, MCP server or sign-in flow. Function declarations and
-replay items are model input only. Images must be inline. Hosted tools, remote image URLs,
-file references, arbitrary request headers, endpoint selection and redirects are refused.
-
-* `codex` uses the local Codex ChatGPT file login at `$CODEX_HOME/auth.json` or
-  `~/.codex/auth.json`. It reads `tokens.access_token` and `tokens.account_id` only for the
-  fixed HTTPS subscription endpoint `https://chatgpt.com/backend-api/codex/responses`.
-  An unavailable login or rejected credential fails the request. Supervisor never refreshes
-  the login, reads a keyring, falls back to an API key or sends credentials to the cluster.
-* To enable `openai`, start the personal supervisor with `HAPPY_INFERENCE_OPENAI_ADDR` set
-  to a literal loopback socket address such as `127.0.0.1:8080`. It must serve streaming
-  Responses at `POST /v1/responses` over local HTTP without authentication. Optionally set
-  `HAPPY_INFERENCE_OPENAI_MODEL` to the local model name. Use a trusted inference-only server.
-  The adapter does not forward credentials or use environment proxies.
-
-The inference restrictions apply to the virtual target only. Ordinary supervisor commands
-continue to have the access described in policy.md.

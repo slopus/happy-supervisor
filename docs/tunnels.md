@@ -13,42 +13,6 @@ windows per direction, `credit`, `reset`, and ordered, confirmed, never-dropped 
 (api.md, Link protocol). One stream table in the node holds both kinds, and the per-node stream
 limit counts both.
 
-## Team network routes
-
-A joined team supervisor can offer exact destinations over its existing link. Enable them
-locally at startup, repeating `--network-route` for each pair. Restart without the flags to
-disable them. The default is disabled. `personal` and `serve` never offer them.
-
-```sh
-happy-supervisor run --network-route db.internal:5432 --network-route '[::1]:8080'
-```
-
-There are at most 64 distinct entries. Each takes a DNS name or IP literal and an explicit
-port from 1 to 65535. IPv6 addresses in the flag use brackets. DNS names are lowercase on
-the wire, with a trailing dot removed. IP literals are canonical, without brackets, with
-IPv4-mapped addresses converted to IPv4. No wildcard, subnet or implicit loopback rule applies.
-
-Use only a pair advertised in `node.ready.info.networkRoutes` or `node.info` on the current
-connected team session. An absent list offers no routes. Older nodes can ignore new fields,
-so never probe for support by opening a stream. The explicit selector distinguishes this
-request from an ordinary loopback or egress connection.
-
-```json
-{ "streamId": "0193…", "host": "db.internal", "port": 5432, "route": "team" }
-```
-
-`route` and `networkRoutes` use text keys. A team route with `execId` or `egress`, or an
-unknown selector, yields `invalid_params`. The node checks the normalized host and port before
-DNS lookup. An unlisted destination yields `permission_denied` even for loopback. `localhost`
-uses the two loopback addresses. The node resolves other names once per open and checks every
-address before connecting. It refuses the entire answer for link-local, multicast, unspecified,
-broadcast and cloud metadata endpoints (including Azure WireServer, Alibaba metadata and AWS
-IPv6 metadata). These restrictions also cover mapped IPv4, NAT64 and 6to4 addresses. Only the
-checked addresses are dialed. No listener, registration or route credential is required.
-
-The rules below for opening without `route` remain independent of team routes. Both use the
-same stream table, timeout, credit, cancellation and half-close protocol.
-
 ## Opening
 
 `tcp.open` is a **command** from the control plane:
@@ -111,8 +75,7 @@ Data may follow only after the reply `{}`. The control plane can also send `tcp.
 after `tcp.open`, without waiting. The node buffers it within the stream's window, and discards it
 if the connect fails.
 A `tcp.reset` for the stream while the node is still connecting makes `tcp.open` reply `io`, and
-the connection, if it was made, is closed with an RST. A reset or lost session cancels the
-pending open. Work from that open cannot affect a later use of the same stream ID.
+the connection, if it was made, is closed with an RST.
 
 ## Bytes
 
@@ -126,8 +89,7 @@ Both directions, all events (no reply):
   local socket with an RST (linger 0) when it receives one, and sends one when the local socket
   fails.
 * `tcp.credit { streamId, bytes }`. The receiver has written `bytes` more to its side (the local
-  socket, or the control plane's client), so the sender's window grows by that much. The node ignores credit beyond
-  the bytes outstanding on that stream.
+  socket, or the control plane's client), so the sender's window grows by that much.
 
 A sender may have at most 1 MiB of uncredited `tcp.data` per direction. The node stops reading
 the local socket when its window is empty, so TCP backpressure reaches the local server.
@@ -157,30 +119,3 @@ the local socket when its window is empty, so TCP backpressure reaches the local
 * Not reverse forwarding. The node does not listen for local clients to reach the control plane.
   The credential proxy covers HTTP in that direction.
 * Not UDP.
-
-## Private inference target
-
-Personal links can advertise `privateInference` in NodeInfo as an array of supported adapter
-names (`codex`, `openai`). This advertises capability only. No sign-in is checked. Absent or
-empty means unavailable. Only after explicit consent for this member, computer and provider
-may the cluster send `tcp.open` with `{"streamId":"0193…","route":"inference",
-"provider":"codex","consent":true}`. No other fields are accepted. This is a virtual stream
-for one inference request. It has no `host`, `port`, `execId` or `egress` and cannot open a
-network route. The selector, provider, consent and capability use text keys.
-
-One HTTP/1.1 `POST /v1/responses` travels over the stream. Send `Host: inference.local`,
-`Content-Type: application/json` and a single `Content-Length`. `Accept: text/event-stream`
-and `Connection: close` are optional. End the request with `tcp.end`. Extra requests, credentials,
-other headers and transfer encodings are rejected. The request must fit in 8 MiB plus 8 KiB
-of headers and finish within 30 seconds. It must specify `stream: true` and `store: false`.
-
-The response uses HTTP/1.1 with a close-delimited `text/event-stream` body. The adapter rebuilds
-text and reasoning summary deltas, completed output items and completion usage. A provider
-writes its replies' text parts as `{"type":"output_text","text":…,"annotations":[],"logprobs":[]}`.
-The adapter keeps `type`, `text` and `annotations` of such a part and drops every other key,
-both in a completed message and in a message replayed in a later request's `input`, so a reply
-kept from any Responses provider can be replayed. A filled `annotations` or another part type
-still fails the response, and those or an extra key anywhere else still refuse a request.
-Errors carry only generic status information. Send `tcp.reset` to cancel. Session loss also cancels the
-provider connection. Four requests may run per personal link, each with a ten-minute deadline,
-a 32 MiB response limit and 8 MiB per event. See personal.md for local settings.

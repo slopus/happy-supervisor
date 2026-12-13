@@ -25,7 +25,6 @@ use crate::link::{
 use crate::personal::LinkState;
 use crate::protocol::{ByeReason, MsgId, SessionId, Value};
 use crate::state::StateDir;
-use crate::tunnel::NetworkRoutes;
 use crate::ws::{DEAD_AFTER, Dialed, Event, PING_EVERY, Socket};
 
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -66,15 +65,6 @@ pub async fn run_until(
     state: StateDir,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
-    run_with_routes(state, NetworkRoutes::default(), stop).await
-}
-
-/// A joined node with locally authorized team destinations on its existing link.
-pub async fn run_with_routes(
-    state: StateDir,
-    routes: NetworkRoutes,
-    stop: impl Future<Output = ()> + Send + 'static,
-) -> Result<RunExit> {
     let (credentials, installation_id) = {
         let state = state.clone();
         blocking(move || Ok((state.credentials()?, state.installation_id()?))).await?
@@ -93,7 +83,7 @@ pub async fn run_with_routes(
         let state = state.clone();
         blocking(move || state.lock()).await?
     };
-    drive(state, identity, Source::Dial, None, routes, stop).await
+    drive(state, identity, Source::Dial, None, stop).await
 }
 
 /// One link of a personal supervisor (personal.md): [`run_until`] against `app.endpoint` as
@@ -123,15 +113,7 @@ pub async fn run_link(
                 status: status.clone(),
                 app,
             };
-            drive(
-                state,
-                identity,
-                Source::Dial,
-                Some(link),
-                NetworkRoutes::default(),
-                stop,
-            )
-            .await
+            drive(state, identity, Source::Dial, Some(link), stop).await
         }
         Err(err) => Err(err),
     };
@@ -198,15 +180,7 @@ pub async fn serve_until(
         node_id: installation_id.clone(),
         installation_id,
     };
-    drive(
-        state,
-        identity,
-        Source::Listen(sockets, None),
-        None,
-        NetworkRoutes::default(),
-        stop,
-    )
-    .await
+    drive(state, identity, Source::Listen(sockets, None), None, stop).await
 }
 
 /// Where connections come from.
@@ -222,7 +196,6 @@ async fn drive(
     identity: NodeIdentity,
     source: Source,
     link: Option<Link>,
-    routes: NetworkRoutes,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -238,11 +211,7 @@ async fn drive(
         let (state, outbox) = (state.clone(), outbox.clone());
         blocking(move || Node::open(state, outbox)).await?
     };
-    let node = Arc::new(if personal {
-        node.personal()
-    } else {
-        node.with_network_routes(routes)
-    });
+    let node = Arc::new(if personal { node.personal() } else { node });
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let stopper = tokio::spawn(async move {

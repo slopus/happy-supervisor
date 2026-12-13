@@ -3,7 +3,7 @@
 //! names themselves and filter internal addresses, and send requests for the credential route's
 //! hosts through the control plane as `proxy.*` streams.
 
-pub(crate) mod address;
+mod address;
 mod ca;
 pub mod egress;
 mod http;

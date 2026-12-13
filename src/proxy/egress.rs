@@ -193,7 +193,7 @@ pub(crate) async fn decide(
 }
 
 /// The host's addresses, canonical (IPv4-mapped as IPv4). `None` when there are none.
-pub(crate) async fn resolve(resolver: &Arc<dyn Resolver>, host: &str) -> Option<Vec<IpAddr>> {
+async fn resolve(resolver: &Arc<dyn Resolver>, host: &str) -> Option<Vec<IpAddr>> {
     let ips = match host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => {

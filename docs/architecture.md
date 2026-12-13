@@ -1,6 +1,6 @@
 # happy-supervisor architecture
 
-The `happy-supervisor` package has a library (`src/lib.rs`) and a binary (`src/main.rs`).
+One Rust crate, `happy-supervisor`, with a library (`src/lib.rs`) and a binary (`src/main.rs`).
 The library is what the binary runs (feature `node`, the default), and what a Rust control plane
 depends on for its side of the link (feature `control-plane` alone: `protocol`, `wire`, `link`,
 `ws`, `server`; api.md, Control-plane library). The in-process test control plane is `testing`,
@@ -43,7 +43,7 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `ExecManager` (processes, timeouts, output logs, `exec.log`, terminals) | `exec`, `process/{unix,windows,pty}` | exec track |
 | `fs::perform(&FsRequest) -> Result<FsResponse>`, `fs::handle(FsRequest, Confinement)` | `fs` | files track |
 | `WatchManager` | `watch` | files track |
-| `Streams`: the node's one stream table for proxy streams and tunnels. A stream is a `Kind` (`Http` with its command, or `Tcp`), an `Outbound` side (window, uncredited bytes, ended) and an `Inbound` side (awaiting a proxy response head, open, ended); one lock, one 1024-stream limit, one 32 MiB budget of uncredited bytes. `Upstream` (implemented by `Outbox`) is where its `proxy.*` and `tcp.*` messages go | `crates/happy-streams` via `streams` | proxy track |
+| `Streams`: the node's one stream table for proxy streams and tunnels. A stream is a `Kind` (`Http` with its command, or `Tcp`), an `Outbound` side (window, uncredited bytes, ended) and an `Inbound` side (awaiting a proxy response head, open, ended); one lock, one 1024-stream limit, one 32 MiB budget of uncredited bytes. `Upstream` (implemented by `Outbox`) is where its `proxy.*` and `tcp.*` messages go | `streams` | proxy track |
 | `NodeCa` (the CA and `public/ca-bundle.pem`; `ephemeral` keeps a personal link's in memory), `ProxyManager` (what every command proxy shares: streams, CA, resolver, the `net.denied` sink; `on_event`, `session_lost`), `egress::start` → `CommandProxy` (one command's HTTP and SOCKS5 proxies in `http`, `socks5`, its decisions and environment; proxy.md), `address` (the internal-address filter) | `proxy/*` | proxy track |
 | `TunnelManager` (`open` for `tcp.open`, `on_event`, `session_lost`): one task per tunnel moving bytes between its socket (loopback, or a host its `egress` allows, decided by `proxy::egress::decide` like an isolated command's proxy) and its stream | `tunnel` | proxy track |
 | `connect::main` (`happy-supervisor __connect <host> <port>`, the SSH `ProxyCommand` of an isolated command: one connection through the SOCKS5 proxy in `ALL_PROXY`, over stdio) | `connect` | Linux track |
@@ -140,36 +140,7 @@ canonical root or an error, then writes one frame of `Seen` per OS event to stdo
 when its stdin closes. The supervisor checks the policy against that root and applies the
 filter to what it reports, so the helper needs no policy.
 
-## Stream runtime
-
-`run --network-route` supplies a bounded `tunnel::NetworkRoutes` to the joined node. The same
-list provides `NodeInfo.network_routes` and authorizes `TcpTarget::Team` at open time. Only
-`TunnelManager` selects a network destination. A personal node clears this list and a listening
-node starts with an empty list.
-
-`crates/happy-streams` depends on `happy-transport` and Tokio. Its default build is TCP only.
-Supervisor enables `proxy` so the two kinds of streams share a single table and credit budget.
-The caller registers the ID synchronously, then supplies an async authorization and dial operation.
-`connect` tries only the supplied socket addresses. The target label is for diagnostics.
-DNS, egress rules, namespace selection and standalone tunnel allowlists belong to the caller.
-
-Dropping a pending open frees the reservation. Reset and session loss signal the pending dial or
-socket pump even during a blocked read or write. A local generation distinguishes a new use of
-the same wire ID from a previous task still unwinding. Each pump keeps the stream registered
-through both half-closes and the last buffered write. Only the TCP receiver's outstanding bytes
-can be returned as credit, preserving the one-window limit even on excess credit.
-
 ## The link
-
-`crates/happy-transport` owns the frame and event types, CBOR registry, errors, link,
-WebSocket transport and control-plane driver. Supervisor re-exports them under their existing
-module paths and enables `node-events` for typed events and their queue accounting. Command
-schemas, policy and dispatch stay in Supervisor. Each endpoint owns its own WebSocket dialer.
-
-A standalone tunnel uses the default transport without node events. `Role::Tunnel` adds
-`role: "tunnel"` and the application's version to each hello. `Session::ready_tunnel` takes
-its own serializable info and empty process and watch lists. The link queues and resends that
-actual payload, so size accounting, fragmentation and resume need no rewriting by the client.
 
 `link::Session` holds no sockets and no tasks. It is a state machine fed with events
 (`connected`, `frame received`, `disconnected`, `tick(now)`) that returns frames to write and
@@ -294,10 +265,3 @@ use the library in-process. They run on Linux and macOS natively.
 An in-process test runs as the test harness, not as `happy-supervisor`, so before any sandboxed
 operation it calls `helper::set_exe(env!("CARGO_BIN_EXE_happy-supervisor").into())` to point the
 helper at the real binary.
-
-## Personal inference streams
-
-The `happy-inference` crate is a node dependency only. Its personal adapters consume one
-bounded request over a Tokio duplex stream. `happy-streams` drives both directions and the
-handler in a single task, so reset or session loss drops all three together. No standalone
-tunnel or shared transport crate depends on the adapters. See personal.md and tunnels.md.

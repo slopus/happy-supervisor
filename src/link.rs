@@ -20,12 +20,10 @@
 //! frames are kept, byte for byte, until confirmed, and resent first after a resume.
 //!
 //! Messages queued while no session is live wait in their lanes and go out once one is. On the
-//! node a new session goes live only after queuing `node.ready` at the
+//! node a new session goes live only after [`Session::ready`], whose `node.ready` goes to the
 //! front of the control lane, so it is always the session's first message.
 
-#[cfg(feature = "node-events")]
-use std::collections::HashSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -34,15 +32,12 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::protocol::{
-    ACK_DELAY_MS, ACK_EVERY_MSGS, Ack, Bye, ByeReason, Bytes, DROPPABLE_QUEUE_BYTES, Event, Frame,
-    Hello, MAX_MESSAGE_BYTES, MAX_PART_BYTES, MAX_PARTIAL_BYTES, MsgId, Outcome, Part, REPLY_KIND,
-    RETAINED_QUEUE_BYTES, Reply, SessionId, TcpMessage, Welcome,
-};
-#[cfg(feature = "node-events")]
-use crate::protocol::{
-    BootStatus, Change, ExecExit, ExecId, ExecOutput, ExecSummary, ExecTimedOut, ExitStatus,
-    NetBindDenied, NetDenied, NodeInfo, NodeReady, ProxyMessage, Stream, TimeoutAction, True,
-    WatchEvent, WatchEventBody, WatchId,
+    ACK_DELAY_MS, ACK_EVERY_MSGS, Ack, BootStatus, Bye, ByeReason, Bytes, Change,
+    DROPPABLE_QUEUE_BYTES, Event, ExecExit, ExecId, ExecOutput, ExecSummary, ExecTimedOut,
+    ExitStatus, Frame, Hello, MAX_MESSAGE_BYTES, MAX_PART_BYTES, MAX_PARTIAL_BYTES, MsgId,
+    NetBindDenied, NetDenied, NodeInfo, NodeReady, Outcome, Part, ProxyMessage, REPLY_KIND,
+    RETAINED_QUEUE_BYTES, Reply, SessionId, Stream, TcpMessage, TimeoutAction, True, WatchEvent,
+    WatchEventBody, WatchId, Welcome,
 };
 use crate::wire::{Value, from_cbor, from_value, msg_head, to_cbor, to_value};
 
@@ -88,11 +83,6 @@ impl Clock for ManualClock {
 pub enum Role {
     /// Dials, sends `hello`, and sends `node.ready` first in each new session.
     Node(NodeIdentity),
-    /// An endpoint with its own version and `role: "tunnel"` on every hello.
-    Tunnel {
-        identity: NodeIdentity,
-        version: String,
-    },
     /// Answers `hello` with `welcome`, chooses session IDs, and keeps a dropped session for
     /// `resume_window_ms`.
     ControlPlane { resume_window_ms: u64 },
@@ -291,11 +281,9 @@ enum Conn {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Class {
-    #[cfg(feature = "node-events")]
     Droppable,
     Retained,
     /// A watch's `overflow: true` marker. Retained.
-    #[cfg(feature = "node-events")]
     Overflow(WatchId),
 }
 
@@ -338,7 +326,6 @@ struct State {
     /// The clock reading of the call in progress.
     now: u64,
     node: Option<NodeIdentity>,
-    tunnel_version: Option<String>,
     resume_window_ms: Option<u64>,
     limits: Limits,
     ids: IdGen,
@@ -363,10 +350,8 @@ struct State {
     resent: usize,
     droppable_bytes: usize,
     retained_bytes: usize,
-    #[cfg(feature = "node-events")]
     dropped: HashMap<(ExecId, Stream), u64>,
     /// Watches whose overflow marker is queued and not yet written.
-    #[cfg(feature = "node-events")]
     overflowed: HashSet<WatchId>,
     /// Written commands: message ID to the ID their reply is delivered under.
     commands: HashMap<MsgId, MsgId>,
@@ -402,15 +387,13 @@ impl Session {
         limits: Limits,
         seed: u64,
     ) -> (Session, Outbox) {
-        let (node, tunnel_version, resume_window_ms) = match role {
-            Role::Node(identity) => (Some(identity), None, None),
-            Role::Tunnel { identity, version } => (Some(identity), Some(version), None),
-            Role::ControlPlane { resume_window_ms } => (None, None, Some(resume_window_ms)),
+        let (node, resume_window_ms) = match role {
+            Role::Node(identity) => (Some(identity), None),
+            Role::ControlPlane { resume_window_ms } => (None, Some(resume_window_ms)),
         };
         let state = State {
             now: 0,
             node,
-            tunnel_version,
             resume_window_ms,
             limits,
             ids: IdGen::new(seed),
@@ -428,9 +411,7 @@ impl Session {
             resent: 0,
             droppable_bytes: 0,
             retained_bytes: 0,
-            #[cfg(feature = "node-events")]
             dropped: HashMap::new(),
-            #[cfg(feature = "node-events")]
             overflowed: HashSet::new(),
             commands: HashMap::new(),
             reply_lanes: HashMap::new(),
@@ -485,25 +466,9 @@ impl Session {
                 cursor: s.cursor,
                 node_id: node.node_id,
                 installation_id: node.installation_id,
-                version: s
-                    .tunnel_version
-                    .clone()
-                    .unwrap_or_else(|| crate::VERSION.to_owned()),
+                version: crate::VERSION.to_string(),
             });
-            if s.tunnel_version.is_some() {
-                #[derive(Serialize)]
-                struct TunnelHello {
-                    #[serde(flatten)]
-                    hello: Frame,
-                    role: &'static str,
-                }
-                s.handshake_sent(TunnelHello {
-                    hello,
-                    role: "tunnel",
-                });
-            } else {
-                s.handshake_sent(hello);
-            }
+            s.handshake_sent(hello);
         }
     }
 
@@ -620,60 +585,32 @@ impl Session {
         self.shared.lock().session
     }
 
-    /// The node has a new session that waits for `node.ready`.
+    /// The node has a new session that waits for [`Session::ready`].
     pub fn needs_ready(&self) -> bool {
         let s = self.shared.lock();
         s.node.is_some() && s.session.is_some() && !s.live
     }
 
     /// Queues `node.ready` as the new session's first message and lets the lanes flow.
-    #[cfg(feature = "node-events")]
     pub fn ready(
         &mut self,
         info: NodeInfo,
         execs: Vec<ExecSummary>,
         watches: Vec<WatchId>,
     ) -> Result<()> {
-        self.queue_ready(|previous_session| {
-            to_cbor(&NodeReady {
-                info,
-                previous_session,
-                execs,
-                watches,
-            })
-        })
-    }
-
-    /// Queues the tunnel's actual identity as the first retained message of the session.
-    /// Its encoded bytes (including `previousSession`) are replayed unchanged on resume.
-    pub fn ready_tunnel<T: Serialize>(&mut self, info: &T) -> Result<()> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Ready<'a, T> {
-            info: &'a T,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            previous_session: Option<SessionId>,
-            execs: [(); 0],
-            watches: [(); 0],
-        }
-        self.queue_ready(|previous_session| {
-            to_cbor(&Ready {
-                info,
-                previous_session,
-                execs: [],
-                watches: [],
-            })
-        })
-    }
-
-    fn queue_ready(&mut self, encode: impl FnOnce(Option<SessionId>) -> Vec<u8>) -> Result<()> {
         let mut s = self.shared.lock();
         if !(s.node.is_some() && s.session.is_some() && !s.live) {
             return Err(Error::invalid_params(
                 "no new session is waiting for node.ready",
             ));
         }
-        let body = msg_body("node.ready", &encode(s.previous));
+        let body = NodeReady {
+            info,
+            previous_session: s.previous,
+            execs,
+            watches,
+        };
+        let body = msg_body("node.ready", &to_cbor(&body));
         s.retained_bytes += body.len();
         let ready = Outgoing {
             body,
@@ -753,7 +690,6 @@ impl Outbox {
     /// Queues one chunk of output, at most
     /// [`MAX_OUTPUT_CHUNK_BYTES`](crate::protocol::MAX_OUTPUT_CHUNK_BYTES). If the droppable
     /// budget is full it is dropped, and its size goes into the stream's next `droppedBytes`.
-    #[cfg(feature = "node-events")]
     pub fn exec_output(&self, exec_id: ExecId, stream: Stream, data: Vec<u8>) {
         let mut s = self.lock();
         let key = (exec_id, stream);
@@ -775,7 +711,6 @@ impl Outbox {
 
     /// Queues that a timeout elapsed, after a chunk carrying any dropped output count. After a
     /// `background` action, send no more output for the process.
-    #[cfg(feature = "node-events")]
     pub fn exec_timed_out(&self, exec_id: ExecId, action: TimeoutAction, log_bytes: u64) {
         let mut s = self.lock();
         s.flush_dropped(&exec_id);
@@ -794,7 +729,6 @@ impl Outbox {
     }
 
     /// Queues a process's exit, after a chunk carrying any dropped output count.
-    #[cfg(feature = "node-events")]
     pub fn exec_exit(&self, exec_id: ExecId, exit: ExitStatus, log_bytes: u64) {
         let mut s = self.lock();
         s.flush_dropped(&exec_id);
@@ -817,7 +751,6 @@ impl Outbox {
     /// droppable budget is full, `overflow: true` is queued instead. Until that marker is
     /// written, further changes of the watch are discarded, since the rescan it asks for
     /// covers them.
-    #[cfg(feature = "node-events")]
     pub fn watch_changes(&self, watch_id: WatchId, changes: Vec<Change>) {
         let mut s = self.lock();
         if changes.is_empty() || s.overflowed.contains(&watch_id) {
@@ -837,7 +770,6 @@ impl Outbox {
     }
 
     /// Queues a `net.denied` in its process's lane. The command proxy rate-limits them.
-    #[cfg(feature = "node-events")]
     pub fn net_denied(&self, event: NetDenied) {
         let lane = Lane::Exec(event.exec_id.to_string());
         let body = msg_body("net.denied", &to_cbor(&event));
@@ -846,7 +778,6 @@ impl Outbox {
 
     /// Queues a `node.boot` in the control lane, never dropped: boot's status changes only on a
     /// request or a restart.
-    #[cfg(feature = "node-events")]
     pub fn node_boot(&self, status: BootStatus) {
         let body = msg_body("node.boot", &to_cbor(&status));
         self.lock()
@@ -854,7 +785,6 @@ impl Outbox {
     }
 
     /// Queues a `net.bindDenied` in its process's lane. The exec rate-limits them.
-    #[cfg(feature = "node-events")]
     pub fn net_bind_denied(&self, event: NetBindDenied) {
         let lane = Lane::Exec(event.exec_id.to_string());
         let body = msg_body("net.bindDenied", &to_cbor(&event));
@@ -862,7 +792,6 @@ impl Outbox {
     }
 
     /// Queues `overflow: true`, for a watch whose OS queue overflowed.
-    #[cfg(feature = "node-events")]
     pub fn watch_overflow(&self, watch_id: WatchId) {
         let mut s = self.lock();
         if !s.overflowed.contains(&watch_id) {
@@ -887,7 +816,6 @@ impl Outbox {
 
     /// Queues a `proxy.*` stream message (proxy.md) in its stream's lane. Never dropped: the
     /// stream's flow-control window, not the queue, bounds how much is in flight.
-    #[cfg(feature = "node-events")]
     pub fn proxy(&self, message: ProxyMessage) {
         let kind = message.kind();
         let lane = Lane::Stream(message.stream_id().0);
@@ -914,7 +842,7 @@ impl State {
         matches!(self.conn, Conn::Open) && self.live && !self.closing
     }
 
-    fn handshake_sent(&mut self, frame: impl Serialize) {
+    fn handshake_sent(&mut self, frame: Frame) {
         self.control.push_back(to_cbor(&frame));
         self.acked = self.cursor;
         self.unacked = 0;
@@ -947,7 +875,6 @@ impl State {
             if let Some(ticket) = out.ticket {
                 self.commands.insert(id, ticket);
             }
-            #[cfg(feature = "node-events")]
             if let Class::Overflow(watch_id) = &out.class {
                 self.overflowed.remove(watch_id);
             }
@@ -1175,10 +1102,8 @@ impl State {
             let kept = self.kept.pop_front().expect("checked");
             self.resent = self.resent.saturating_sub(1);
             match kept.release {
-                #[cfg(feature = "node-events")]
                 (Class::Droppable, len) => self.droppable_bytes -= len,
                 (Class::Retained, len) => self.retained_bytes -= len,
-                #[cfg(feature = "node-events")]
                 (Class::Overflow(watch_id), len) => {
                     self.retained_bytes -= len;
                     self.overflowed.remove(&watch_id);
@@ -1235,9 +1160,7 @@ impl State {
         self.resent = 0;
         self.droppable_bytes = 0;
         self.retained_bytes = 0;
-        #[cfg(feature = "node-events")]
         self.dropped.clear();
-        #[cfg(feature = "node-events")]
         self.overflowed.clear();
         self.commands.clear();
         self.reply_lanes.clear();
@@ -1257,7 +1180,6 @@ impl State {
         }
     }
 
-    #[cfg(feature = "node-events")]
     fn fits_droppable(&self, kind: &str, body: &[u8]) -> bool {
         self.droppable_bytes + msg_head(kind).len() + body.len() <= self.limits.droppable_bytes
     }
@@ -1265,9 +1187,8 @@ impl State {
     /// Queues the `msg` body `body` in `lane`.
     fn enqueue(&mut self, lane: Lane, body: Vec<u8>, class: Class, ticket: Option<MsgId>) {
         match class {
-            #[cfg(feature = "node-events")]
             Class::Droppable => self.droppable_bytes += body.len(),
-            _ => self.retained_bytes += body.len(),
+            Class::Retained | Class::Overflow(_) => self.retained_bytes += body.len(),
         }
         let out = Outgoing {
             body,
@@ -1302,7 +1223,6 @@ impl State {
         }
     }
 
-    #[cfg(feature = "node-events")]
     fn flush_dropped(&mut self, exec_id: &ExecId) {
         for stream in [Stream::Stdout, Stream::Stderr] {
             if let Some(dropped_bytes) = self.dropped.remove(&(exec_id.clone(), stream)) {
@@ -1323,7 +1243,6 @@ impl State {
         }
     }
 
-    #[cfg(feature = "node-events")]
     fn overflow(&mut self, watch_id: WatchId) {
         let event = WatchEvent {
             watch_id: watch_id.clone(),
@@ -1407,7 +1326,7 @@ fn random_bits(uuid: u128) -> u128 {
     (((uuid >> 64) & 0xfff) << 62) | (uuid & RAND_B_MASK)
 }
 
-#[cfg(all(test, feature = "node-events"))]
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU64;
 
@@ -2617,64 +2536,5 @@ mod tests {
         assert_eq!(rolled.as_u128() >> 80, (T0 + 1) as u128);
         assert_eq!(rolled.get_version_num(), 7);
         assert!(ids.next(T0 + 10).as_u128() >> 80 == (T0 + 10) as u128);
-    }
-}
-
-#[cfg(test)]
-mod tunnel_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn tunnel_hello_on_every_connection_and_ready_replayed_byte_for_byte() {
-        let clock = Arc::new(ManualClock::default());
-        let (mut tunnel, _) = Session::new(
-            Role::Tunnel {
-                identity: NodeIdentity {
-                    node_id: "tun_one".into(),
-                    installation_id: "machine".into(),
-                },
-                version: "4.2".into(),
-            },
-            clock.clone(),
-        );
-        let (mut peer, _) = Session::new(
-            Role::ControlPlane {
-                resume_window_ms: 60_000,
-            },
-            clock,
-        );
-        let mut first = None;
-        for resumed in [false, true] {
-            tunnel.connected();
-            peer.connected();
-            let hello = tunnel.poll_transmit().unwrap();
-            let body = crate::wire::split(&hello).unwrap().1;
-            let hello_map = crate::testkit::json(from_cbor(body).unwrap());
-            assert_eq!(hello_map["role"], "tunnel");
-            assert_eq!(hello_map["version"], "4.2");
-            assert_eq!(hello_map["nodeId"], "tun_one");
-            peer.receive(&hello);
-            tunnel.receive(&peer.poll_transmit().unwrap());
-            assert_eq!(tunnel.needs_ready(), !resumed);
-            let info = json!({"name":"home", "allow":["localhost"]});
-            if !resumed {
-                tunnel.ready_tunnel(&info).unwrap();
-            }
-            let frame = tunnel.poll_transmit().unwrap();
-            if let Some(original) = &first {
-                assert_eq!(&frame, original);
-            }
-            let body = crate::wire::split(&frame).unwrap().1;
-            assert_eq!(
-                crate::testkit::json(from_cbor(body).unwrap()),
-                json!({
-                    "t":"msg", "kind":"node.ready", "body":{"info":info,"execs":[],"watches":[]}
-                })
-            );
-            first = Some(frame);
-            tunnel.disconnected();
-            peer.disconnected();
-        }
     }
 }

@@ -190,7 +190,7 @@ impl Command {
         let Ok((guard, head)) = streams.open_http(request) else {
             return status(StatusCode::SERVICE_UNAVAILABLE);
         };
-        self.tasks.spawn(pump(streams.clone(), guard.key(), body));
+        self.tasks.spawn(pump(streams.clone(), guard.id(), body));
         match head.await {
             Ok(Ok((response, pieces))) => respond(response, pieces, guard),
             _ => status(StatusCode::BAD_GATEWAY),
@@ -284,7 +284,7 @@ fn is_upgrade<B>(req: &Request<B>) -> bool {
 
 /// Reads the client's request body into `proxy.body` pieces, pausing while the stream has no
 /// window, then sends `proxy.end`.
-async fn pump(streams: Arc<Streams>, id: crate::streams::Key, mut body: Incoming) {
+async fn pump(streams: Arc<Streams>, id: StreamId, mut body: Incoming) {
     loop {
         match body.frame().await {
             None => return streams.end_outbound(id),
@@ -331,7 +331,7 @@ fn respond(
         Err(err) => {
             guard
                 .streams()
-                .reset(guard.key(), &format!("invalid proxy.response: {err}"));
+                .reset(guard.id(), &format!("invalid proxy.response: {err}"));
             status(StatusCode::BAD_GATEWAY)
         }
     }
@@ -353,7 +353,7 @@ impl hyper::body::Body for ResponseBody {
     ) -> Poll<Option<Result<Frame<bytes::Bytes>, BoxError>>> {
         Poll::Ready(match ready!(self.pieces.poll_recv(cx)) {
             Some(Piece::Data(data)) => {
-                self.guard.streams().consumed(self.guard.key(), data.len());
+                self.guard.streams().consumed(self.guard.id(), data.len());
                 Some(Ok(Frame::data(data.into())))
             }
             Some(Piece::Abort) => Some(Err("the response was abandoned".into())),

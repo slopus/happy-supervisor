@@ -42,9 +42,6 @@ enum Command {
     },
     /// Connect to the control plane and serve it until revoked or interrupted.
     Run {
-        /// Offer this exact team TCP route over the joined link. Repeat for more destinations.
-        #[arg(long, value_name = "HOST:PORT")]
-        network_route: Vec<String>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Run every command, file operation and watch as this user (Unix, supervisor running
@@ -229,25 +226,20 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Run {
-            network_route,
             state_dir,
             workload_user,
-        } => match client::run_with_routes(
-            {
-                // Before the state opens: with boot, its cgroup handoff needs to know (boot.md).
-                happy_supervisor::boot::attach();
-                let state = open_state(state_dir, workload_user)?;
-                // An automatic update moves system access from `happy-system` to root.
-                match identity::upgrade_system(&state) {
-                    Ok(Some(_)) => tracing::info!("system access moved from happy-system to root"),
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!("system access was not moved to root: {err}"),
-                }
-                state
-            },
-            happy_supervisor::tunnel::NetworkRoutes::parse(&network_route)?,
-            client::shutdown_signal(),
-        )
+        } => match client::run({
+            // Before the state opens: with boot, its cgroup handoff needs to know (boot.md).
+            happy_supervisor::boot::attach();
+            let state = open_state(state_dir, workload_user)?;
+            // An automatic update moves system access from `happy-system` to root.
+            match identity::upgrade_system(&state) {
+                Ok(Some(_)) => tracing::info!("system access moved from happy-system to root"),
+                Ok(None) => {}
+                Err(err) => tracing::warn!("system access was not moved to root: {err}"),
+            }
+            state
+        })
         .await?
         {
             RunExit::Revoked => {

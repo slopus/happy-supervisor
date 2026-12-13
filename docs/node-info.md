@@ -10,14 +10,6 @@ collection. On the wire a `null` field is omitted (api.md, Encoding). Collection
 under 5 seconds. The external probes (`nvidia-smi`, `system_profiler`, PowerShell) run alongside
 the rest of the collection, and each is cut off at 3 seconds.
 
-## Team network routes
-
-On a joined team link with routes enabled, `node.ready.info` and the `node.info` result include
-`"networkRoutes": [{"host":"db.internal","port":5432}]`. Each of up to 64 entries identifies
-an exact host and port authorized locally (tunnels.md, Team network routes). Reachability is
-checked when a stream opens. The field is omitted when disabled, during join and on personal
-or listening nodes. Consumers must use the current connected link's report for discovery.
-
 ## Example
 
 ```json
@@ -231,10 +223,3 @@ carries it:
 
 `supervisorVersion` is the version that is running. `boot.running` is the same version, as boot
 names it. Its fields travel as text (api.md, Key registry).
-
-## Personal inference
-
-`node.ready.info` and `node.info` on a personal link include `privateInference` with the
-supported provider names, such as `["codex","openai"]`. Codex is advertised independently
-of login state. OpenAI requires a configured local endpoint (personal.md). The field is
-omitted on other links. The list grants no permission to use the computer.

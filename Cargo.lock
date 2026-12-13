@@ -739,40 +739,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "happy-inference"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "happy-transport",
- "httparse",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "happy-streams"
-version = "0.1.0"
-dependencies = [
- "happy-transport",
- "tokio",
-]
-
-[[package]]
 name = "happy-supervisor"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "ciborium",
  "clap",
  "cuid2",
  "futures-util",
- "happy-inference",
- "happy-streams",
- "happy-transport",
  "http",
  "http-body-util",
  "hyper",
@@ -791,6 +767,7 @@ dependencies = [
  "sha1",
  "sysinfo",
  "tempfile",
+ "thiserror",
  "time",
  "tokio",
  "tokio-rustls",
@@ -814,25 +791,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
-]
-
-[[package]]
-name = "happy-transport"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ciborium",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
- "yawc",
 ]
 
 [[package]]

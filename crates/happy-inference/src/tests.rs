@@ -162,3 +162,90 @@ fn only_inert_functions_and_inline_inputs() {
         assert!(!request::valid(&invalid));
     }
 }
+
+/// The documented Responses stream: `event:` lines, envelope fields, and a completed message
+/// whose text part carries `annotations` and `logprobs`, repeated in `response.completed`.
+const DOCUMENTED: &str = concat!(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    "event: response.output_text.delta\n",
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hello\",\"logprobs\":[],\"sequence_number\":4}\n\n",
+    "event: response.output_item.done\n",
+    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\",\"annotations\":[],\"logprobs\":[]}]},\"sequence_number\":7}\n\n",
+    "event: response.completed\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\",\"annotations\":[],\"logprobs\":[]}]}],\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":7}},\"sequence_number\":8}\n\n",
+);
+
+#[tokio::test]
+async fn a_reply_in_the_documented_shape_completes_without_its_logprobs() {
+    let (addr, task) = mock(DOCUMENTED).await;
+    let result = exchange(Target::Local(addr, None), post(body())).await;
+    task.await.unwrap();
+    assert_eq!(
+        result,
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"delta\":\"Hello\",\"type\":\"response.output_text.delta\"}\n\n",
+            "data: {\"item\":{\"content\":[{\"annotations\":[],\"text\":\"Hello\",\"type\":\"output_text\"}],\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},\"type\":\"response.output_item.done\"}\n\n",
+            "data: {\"response\":{\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":7}},\"type\":\"response.completed\"}\n\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_reply_still_fails_on_an_unknown_part_or_a_filled_annotation() {
+    for part in [
+        r#"{"type":"refusal","refusal":"no"}"#,
+        r#"{"type":"output_text","text":"Hello","annotations":[{"type":"url_citation","url":"https://example.org"}],"logprobs":[]}"#,
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{part}]}}}}\n\n"
+        )
+        .leak();
+        let (addr, task) = mock(reply).await;
+        let result = exchange(Target::Local(addr, None), post(body())).await;
+        task.await.unwrap();
+        assert_eq!(
+            result,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"error\",\"message\":\"inference failed\"}\n\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_reply_loses_its_logprobs_and_is_sent() {
+    let mut replay = body();
+    replay["input"] = json!([
+        {"role":"user","content":[{"type":"input_text","text":"hello"}]},
+        {"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Hello","annotations":[],"logprobs":[]}]},
+        {"role":"user","content":[{"type":"input_text","text":"again"}]},
+    ]);
+    let (addr, task) = mock(SUCCESS).await;
+    let result = exchange(Target::Local(addr, None), post(replay)).await;
+    let sent = task.await.unwrap();
+    assert!(result.starts_with("HTTP/1.1 200 OK"));
+    assert!(sent.contains(
+        r#"{"content":[{"annotations":[],"text":"Hello","type":"output_text"}],"id":"msg_1","role":"assistant","status":"completed","type":"message"}"#
+    ));
+    assert!(!sent.contains("logprobs"));
+}
+
+#[tokio::test]
+async fn extra_keys_anywhere_else_in_a_request_are_still_refused() {
+    for input in [
+        json!([{"role":"user","content":[{"type":"input_text","text":"hello","logprobs":[]}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","logprobs":[]}]}]),
+        json!([{"role":"assistant","content":[{"type":"output_text","text":"Hello","annotations":[{"type":"url_citation","url":"https://example.org"}],"logprobs":[]}]}]),
+        json!([{"role":"assistant","logprobs":[],"content":[{"type":"output_text","text":"Hello"}]}]),
+        json!([{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"Hello","logprobs":[]}]}]),
+        json!([{"type":"reasoning","summary":[{"type":"summary_text","text":"Hello","logprobs":[]}]}]),
+    ] {
+        let mut invalid = body();
+        invalid["input"] = input;
+        let result = exchange(
+            Target::Local("127.0.0.1:1".parse().unwrap(), None),
+            post(invalid),
+        )
+        .await;
+        assert!(result.starts_with("HTTP/1.1 400"));
+    }
+}

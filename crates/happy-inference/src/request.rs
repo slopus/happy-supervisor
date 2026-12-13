@@ -48,8 +48,30 @@ pub async fn read(pipe: &mut DuplexStream) -> Option<Value> {
     {
         return None;
     }
-    let value: Value = serde_json::from_slice(body).ok()?;
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    if let Some(items) = value.get_mut("input").and_then(Value::as_array_mut) {
+        items.iter_mut().for_each(reply);
+    }
     valid(&value).then_some(value)
+}
+
+const TEXT: &[&str] = &["type", "text", "annotations"];
+
+/// A provider's reply text carries metadata such as `logprobs`. It is dropped from a message's
+/// `output_text` parts, in a reply and in its replay, and never forwarded. Any other extra key
+/// is left for [`item`] to refuse.
+pub(super) fn reply(item: &mut Value) {
+    if !matches!(item["type"].as_str(), None | Some("message")) {
+        return;
+    }
+    let parts = item.get_mut("content").and_then(Value::as_array_mut);
+    for part in parts.into_iter().flatten() {
+        if part["type"] == "output_text"
+            && let Some(part) = part.as_object_mut()
+        {
+            part.retain(|key, _| TEXT.contains(&key.as_str()));
+        }
+    }
 }
 
 fn fields(v: &Value, allowed: &[&str]) -> bool {
@@ -62,7 +84,7 @@ fn content(v: &Value) -> bool {
         || v.as_array().is_some_and(|parts| {
             parts.iter().all(|p| match p["type"].as_str() {
                 Some("input_text" | "output_text") => {
-                    fields(p, &["type", "text", "annotations"])
+                    fields(p, TEXT)
                         && p["text"].is_string()
                         && (p["annotations"].is_null()
                             || p["annotations"].as_array().is_some_and(Vec::is_empty))

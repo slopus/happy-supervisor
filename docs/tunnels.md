@@ -175,7 +175,12 @@ other headers and transfer encodings are rejected. The request must fit in 8 MiB
 of headers and finish within 30 seconds. It must specify `stream: true` and `store: false`.
 
 The response uses HTTP/1.1 with a close-delimited `text/event-stream` body. The adapter rebuilds
-text and reasoning summary deltas, completed output items and completion usage. Errors carry
-only generic status information. Send `tcp.reset` to cancel. Session loss also cancels the
+text and reasoning summary deltas, completed output items and completion usage. A provider
+writes its replies' text parts as `{"type":"output_text","text":…,"annotations":[],"logprobs":[]}`.
+The adapter keeps `type`, `text` and `annotations` of such a part and drops every other key,
+both in a completed message and in a message replayed in a later request's `input`, so a reply
+kept from any Responses provider can be replayed. A filled `annotations` or another part type
+still fails the response, and those or an extra key anywhere else still refuse a request.
+Errors carry only generic status information. Send `tcp.reset` to cancel. Session loss also cancels the
 provider connection. Four requests may run per personal link, each with a ten-minute deadline,
 a 32 MiB response limit and 8 MiB per event. See personal.md for local settings.

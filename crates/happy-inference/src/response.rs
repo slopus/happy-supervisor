@@ -94,6 +94,7 @@ fn filter(mut event: Value) -> Result<Option<Value>, ()> {
             item.as_object_mut()
                 .ok_or(())?
                 .retain(|key, _| keys.contains(&key.as_str()));
+            super::request::reply(&mut item);
             if !super::request::item(&item) {
                 return Err(());
             }

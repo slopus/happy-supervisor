@@ -8,7 +8,8 @@ repository = "https://github.com/slopus/happy-supervisor"
 
 [workspace]
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
-members = ["boot"]
+members = ["boot", "crates/happy-transport"]
+default-members = [".", "crates/happy-transport"]
 
 [lib]
 name = "happy_supervisor"
@@ -67,16 +68,16 @@ node = [
     "dep:url",
     "dep:windows-sys",
 ]
-testing = ["node", "dep:axum", "yawc/axum"]
+testing = ["node", "happy-transport/testing", "dep:axum", "yawc/axum"]
 
 [dependencies]
+happy-transport = { path = "crates/happy-transport", features = ["node-events"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 yawc = { version = "0.5", default-features = false, features = ["zlib"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = { version = "0.22", optional = true }
-thiserror = "2"
 clap = { version = "4", features = ["derive"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", optional = true }
@@ -86,7 +87,6 @@ notify = { version = "8", optional = true }
 sysinfo = { version = "0.37", optional = true }
 cuid2 = { version = "0.1", optional = true }
 uuid = { version = "1.29", features = ["v7", "serde"] }
-ciborium = "0.2"
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -131,6 +131,7 @@ windows-sys = { version = "0.61", optional = true, features = [
 ] }
 
 [dev-dependencies]
+happy-transport = { path = "crates/happy-transport", features = ["testing"] }
 tempfile = "3"
 axum = "0.8"
 

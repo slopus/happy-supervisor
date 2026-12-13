@@ -745,10 +745,10 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "ciborium",
  "clap",
  "cuid2",
  "futures-util",
+ "happy-transport",
  "http",
  "http-body-util",
  "hyper",
@@ -767,7 +767,6 @@ dependencies = [
  "sha1",
  "sysinfo",
  "tempfile",
- "thiserror",
  "time",
  "tokio",
  "tokio-rustls",
@@ -791,6 +790,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "happy-transport"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ciborium",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "yawc",
 ]
 
 [[package]]

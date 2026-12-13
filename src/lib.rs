@@ -16,7 +16,7 @@ pub mod controller;
 pub mod dispatch;
 #[cfg(feature = "node")]
 pub mod enroll;
-pub mod error;
+pub use happy_transport::{VERSION, error, link, server, wire};
 #[cfg(feature = "node")]
 pub mod exec;
 #[cfg(feature = "node")]
@@ -27,7 +27,6 @@ pub mod helper;
 pub mod identity;
 #[cfg(all(feature = "node", unix))]
 pub mod init;
-pub mod link;
 #[cfg(feature = "node")]
 pub mod node_info;
 #[cfg(feature = "node")]
@@ -42,7 +41,6 @@ pub mod proxy;
 pub mod sandbox;
 #[cfg(feature = "node")]
 pub mod serve;
-pub mod server;
 #[cfg(feature = "node")]
 pub mod state;
 #[cfg(feature = "node")]
@@ -55,22 +53,14 @@ pub mod testing;
 pub mod tunnel;
 #[cfg(feature = "node")]
 pub mod watch;
-pub mod wire;
 pub mod ws;
 
 /// JSON literals for CBOR values, for this crate's tests and for tests of a control plane.
 #[cfg(any(test, feature = "testing"))]
-pub mod testkit;
+pub use happy_transport::testkit;
 
 #[cfg(feature = "node")]
 pub use controller::Controller;
 pub use error::{Error, ErrorKind, Result};
 #[cfg(feature = "node")]
 pub use process::init_limits;
-
-/// The version reported as `supervisorVersion` and in `hello`: the release version a release
-/// build sets in `HAPPY_SUPERVISOR_VERSION` (deploy/README.md), else the crate version.
-pub const VERSION: &str = match option_env!("HAPPY_SUPERVISOR_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};

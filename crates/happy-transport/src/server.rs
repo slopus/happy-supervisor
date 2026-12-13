@@ -1,7 +1,7 @@
 //! The control plane's side of the link (api.md, Control-plane library): a
 //! [`Session`] in the control-plane role for one node, over whichever of its WebSockets is the
 //! latest. The program accepts the sockets ([`crate::ws::upgrade`]) or dials them
-//! ([`Controller`](crate::Controller)); every link rule stays in [`crate::link`].
+//! (a client dialer); every link rule stays in [`crate::link`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +14,9 @@ use tokio::time::Instant;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::link::{Clock, Incoming, LostReason, Outbox, Role, Session, SystemClock};
-use crate::protocol::{ByeReason, Event, Hello, MsgId, ProxyMessage, SessionId, TcpMessage, Value};
+#[cfg(feature = "node-events")]
+use crate::protocol::ProxyMessage;
+use crate::protocol::{ByeReason, Event, Hello, MsgId, SessionId, TcpMessage, Value};
 use crate::ws::{CLOSE_REPLACED, DEAD_AFTER, PING_EVERY, Socket};
 
 /// How long a dropped session stays resumable unless the program says otherwise.
@@ -72,6 +74,7 @@ enum Control {
         body: Value,
         reply: oneshot::Sender<CallResult<Value>>,
     },
+    #[cfg(feature = "node-events")]
     Proxy(ProxyMessage),
     Tcp(TcpMessage),
     Bye(ByeReason, Option<String>),
@@ -143,6 +146,7 @@ impl ControlPlaneLink {
     }
 
     /// Sends a `proxy.*` stream message, as the control plane's side of a stream (proxy.md).
+    #[cfg(feature = "node-events")]
     pub fn send_proxy(&self, message: ProxyMessage) {
         let _ = self.control.send(Control::Proxy(message));
     }
@@ -375,6 +379,7 @@ impl Actor {
                 let id = self.outbox.command(&kind, &body);
                 self.pending.insert(id, reply);
             }
+            #[cfg(feature = "node-events")]
             Control::Proxy(message) => self.outbox.proxy(message),
             Control::Tcp(message) => self.outbox.tcp(message),
             Control::Bye(reason, message) => self.session.bye(reason, message),

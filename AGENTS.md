@@ -7,11 +7,11 @@ machine description, and `architecture.md` is the module map. A behavior change 
 in the same commit. If code and doc disagree, one of them is a bug. Decide which, and fix it in
 that commit.
 
-`src/protocol.rs` models every wire shape. Its tests round-trip each api.md and node-info.md
+`src/protocol.rs` models the commands and re-exports `crates/happy-transport/src/protocol.rs` for link and event shapes. Its tests round-trip each api.md and node-info.md
 example as literal JSON, and `api_md_kinds_are_all_modeled` fails when api.md gains a command
 heading that `CommandKind` lacks, or an `(event)` heading that `Event` lacks.
 
-`src/link.rs` holds every link-protocol rule (queue, acks, dedup, resume, lost sessions) as a
+`crates/happy-transport/src/link.rs` holds every link-protocol rule (queue, acks, dedup, resume, lost sessions) as a
 sans-IO state machine. Transport code only moves frames and calls it. Do not reimplement a
 protocol rule in `client` or `testing`.
 

@@ -401,8 +401,8 @@ pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, String> {
 
 /// The text map keys left in compact CBOR, outside free-form maps (`env`, `defaultEnv`): field
 /// names missing from the registry. The protocol tests that use it run on Unix.
-#[cfg(all(test, unix))]
-pub(crate) fn text_keys(bytes: &[u8]) -> Vec<String> {
+#[cfg(feature = "testing")]
+pub fn text_keys(bytes: &[u8]) -> Vec<String> {
     fn walk(value: &Value, free_form: bool, out: &mut Vec<String>) {
         match value {
             Value::Map(entries) => {
@@ -432,7 +432,7 @@ pub(crate) fn text_keys(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node-events"))]
 mod tests {
     use super::*;
     use crate::protocol::{Ack, Bytes, ExecId, ExecOutput, Frame, Msg, MsgId, Part, Stream};
@@ -591,7 +591,7 @@ mod tests {
         for (_, name, _) in REGISTRY {
             assert!(seen.insert(*name), "{name} is registered twice");
         }
-        let doc = include_str!("../docs/api.md");
+        let doc = include_str!("../../../docs/api.md");
         let rows: Vec<String> = doc
             .lines()
             .filter(|l| {

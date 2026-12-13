@@ -1,6 +1,6 @@
 # happy-supervisor architecture
 
-One Rust crate, `happy-supervisor`, with a library (`src/lib.rs`) and a binary (`src/main.rs`).
+The `happy-supervisor` package has a library (`src/lib.rs`) and a binary (`src/main.rs`).
 The library is what the binary runs (feature `node`, the default), and what a Rust control plane
 depends on for its side of the link (feature `control-plane` alone: `protocol`, `wire`, `link`,
 `ws`, `server`; api.md, Control-plane library). The in-process test control plane is `testing`,
@@ -141,6 +141,16 @@ when its stdin closes. The supervisor checks the policy against that root and ap
 filter to what it reports, so the helper needs no policy.
 
 ## The link
+
+`crates/happy-transport` owns the frame and event types, CBOR registry, errors, link,
+WebSocket transport and control-plane driver. Supervisor re-exports them under their existing
+module paths and enables `node-events` for typed events and their queue accounting. Command
+schemas, policy and dispatch stay in Supervisor. Each endpoint owns its own WebSocket dialer.
+
+A standalone tunnel uses the default transport without node events. `Role::Tunnel` adds
+`role: "tunnel"` and the application's version to each hello. `Session::ready_tunnel` takes
+its own serializable info and empty process and watch lists. The link queues and resends that
+actual payload, so size accounting, fragmentation and resume need no rewriting by the client.
 
 `link::Session` holds no sockets and no tasks. It is a state machine fed with events
 (`connected`, `frame received`, `disconnected`, `tick(now)`) that returns frames to write and

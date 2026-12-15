@@ -1,0 +1,70 @@
+#!/bin/sh
+# The sandbox image's boot: joins the control plane on the first start and serves it, on every
+# later start reconnects with the node token it kept. Run as root, on every start of the machine,
+# by whatever starts its services (README.md). It takes no arguments.
+#
+# First start, no credentials in the state directory yet: joins with HAPPY_JOIN_URL and the
+# single-use HAPPY_JOIN_TOKEN from the environment (and HAPPY_NODE_NAME, optional), as
+# `happy-supervisor join` reads them, then enables system access, as a sudo install.sh does.
+# Every start: drops the join variables and runs happy-supervisor-boot, which runs the supervisor
+# as root with every command, file operation and watch as happy-workload. A later start never
+# reads the token, which the first join spent.
+#
+# On a Namespace Devbox it also sets the task marker $NAMESPACE_DEVBOX_TASKS_DIR/happy-sandbox, so
+# Namespace's idle stop never fires and the cluster's idle clock decides.
+#
+# Exits 0 instead of 3 once the control plane revoked the node (docs/install.md, Containers), so a
+# restart policy that restarts only failures leaves it stopped; a failed join exits non-zero.
+set -eu
+
+STATE=/var/lib/happy-supervisor
+BOOT=/usr/local/bin/happy-supervisor-boot
+BOOT_DIR=/usr/local/lib/happy-supervisor
+SUPERVISOR=/usr/local/bin/happy-supervisor
+WORKLOAD_USER=happy-workload
+MARKER=happy-sandbox
+BASE="${HAPPY_INSTALL_BASE:-https://get.happy.engineering}"
+
+say() {
+  echo "happy-sandbox: $1" >&2
+}
+
+[ "$(id -u)" = 0 ] || {
+  say "runs as root, to run the supervisor as root and its work as $WORKLOAD_USER"
+  exit 1
+}
+
+marker=
+if [ -n "${NAMESPACE_DEVBOX_TASKS_DIR:-}" ]; then
+  mkdir -p "$NAMESPACE_DEVBOX_TASKS_DIR"
+  marker="$NAMESPACE_DEVBOX_TASKS_DIR/$MARKER"
+  touch "$marker"
+fi
+
+if [ ! -f "$STATE/private/credentials.json" ]; then
+  [ -n "${HAPPY_JOIN_URL:-}" ] || { say "not joined, and HAPPY_JOIN_URL is not set"; exit 1; }
+  [ -n "${HAPPY_JOIN_TOKEN:-}" ] || { say "not joined, and HAPPY_JOIN_TOKEN is not set"; exit 1; }
+  "$SUPERVISOR" join --url "$HAPPY_JOIN_URL" ${HAPPY_NODE_NAME:+--name "$HAPPY_NODE_NAME"} \
+    --state-dir "$STATE" --workload-user "$WORKLOAD_USER"
+  "$SUPERVISOR" system enable --state-dir "$STATE" ||
+    say "system access is off (above); enable it with: happy-supervisor system enable --state-dir $STATE"
+fi
+# The supervisor and its commands never see them.
+unset HAPPY_JOIN_URL HAPPY_JOIN_TOKEN HAPPY_NODE_NAME
+
+"$BOOT" run --dir "$BOOT_DIR" --base "$BASE" -- \
+  run --state-dir "$STATE" --workload-user "$WORKLOAD_USER" &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null' TERM INT HUP
+wait "$pid" && code=0 || code=$?
+# A trapped signal ends the wait early, with 128 plus the signal; wait again for the real code.
+while kill -0 "$pid" 2>/dev/null; do
+  wait "$pid" && code=0 || code=$?
+done
+if [ "$code" -eq 3 ]; then
+  say "the control plane revoked this node; it stays stopped"
+  # Nothing works here any more: let Namespace's idle stop have it.
+  [ -z "$marker" ] || rm -f "$marker"
+  exit 0
+fi
+exit "$code"

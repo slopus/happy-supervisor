@@ -26,6 +26,7 @@ half lives only in Secret Manager secret `happy-supervisor-signing-key`.
 | `install.sh`, `install.ps1` | The installers (below). |
 | `test_install.py` | `install.sh` in a scratch filesystem: `python3 -m unittest discover -s deploy -p 'test_*.py'`. CI runs it with shellcheck. |
 | `publish.sh` | Signs a staged release and publishes it (the publish trigger runs a byte copy). |
+| `sandbox-image/` | A draft of the Happy Sandboxes image, with the supervisor baked in, and its boot contract ([its README](sandbox-image/README.md)). `test_sandbox_image.py` tests its scripts. |
 | `../.github/workflows/release.yml` | Tests, builds and stages a release, then makes it a GitHub Release. |
 
 ## The installers

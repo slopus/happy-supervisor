@@ -4,8 +4,9 @@
 which joins the cluster by itself at its first start (Steve, 2026-12-15: "we are baking
 supervisor to the image and once booted it would join server"). Nothing is installed at runtime.
 This folder is one way to build that image; the team may build it elsewhere, and the contract
-below is what the cluster's Namespace source (happy-cluster `crates/hc-plugins-namespace`)
-relies on, whoever builds it.
+below is what the cluster's sandbox backends (happy-cluster `crates/hc-plugins-sandboxes`:
+Namespace, Daytona, E2B) rely on, whoever builds it. Every provider boots this same image; only
+how it is registered and started differs (see "Per provider").
 
 | File | What it is |
 |---|---|
@@ -63,6 +64,16 @@ instead, so a restart-on-failure policy leaves it stopped (docs/install.md, Cont
 start, so Namespace's idle stop never fires and the cluster's idle clock decides; markers survive
 a stop. A revoked node removes it.
 
+## Per provider
+
+| Provider | Register the image as | What starts `happy-sandbox-start` |
+|---|---|---|
+| Namespace | a Devbox image (`devbox image build … --name happy/sandbox`) | the Devbox's one supervised service, `happy-supervisor`, that the cluster creates; no `ENTRYPOINT` |
+| Daytona | a snapshot built from this Dockerfile, **with entrypoint `/usr/local/bin/happy-sandbox-start`** (or `tini -- /usr/local/bin/happy-sandbox-start`), and the tier's CPU, memory and disk (Daytona takes a sandbox's resources from its snapshot) | Daytona runs the snapshot's entrypoint on every start, including after a restore from archive. For a Linux VM sandbox class, build a `linux-vm` snapshot. |
+| E2B | a template built from this Dockerfile **with no start command**: E2B runs a template's start command at build time and snapshots the running result, so the supervisor would start once without a join token | the cluster, through envd as root after create: `setsid nohup /usr/local/bin/happy-sandbox-start`, guarded so it runs once; the join token goes to that one process only. A pause keeps memory, so a resumed sandbox resumes the running supervisor, which reconnects. |
+
+Where the script is the container's command it is PID 1 and reaps nothing: wrap it with `tini`.
+
 ## Not verified
 
 - The image has not been built here (no Docker daemon on the build host). `fetch-release.sh` and
@@ -75,3 +86,5 @@ a stop. A revoked node removes it.
 - Without systemd there is no delegated cgroup, so `limits.memoryBytes` and `limits.processes` are
   not enforced (docs/install.md, Linux).
 - macOS: Namespace's macOS Devboxes take no custom image, so there is no macOS sandbox image.
+- Daytona and E2B: everything in the per-provider table; the backends' own lists are in
+  happy-cluster `crates/hc-plugins-sandboxes/README.md`.

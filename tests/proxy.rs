@@ -423,10 +423,8 @@ async fn an_unlisted_https_host_is_tunnelled_untouched() {
 async fn credential_and_private_routes_still_require_the_password() {
     let mut h = Harness::start(&["api.example.test", "git-relay.happy.invalid", "*.tunnel"]).await;
     let port = h.port();
-    for proxy in [
-        format!("http://127.0.0.1:{port}"),
-        format!("http://happy:wrong@127.0.0.1:{port}"),
-    ] {
+    let wrong_auth = auth_header(&format!("http://happy:wrong@127.0.0.1:{port}"));
+    for auth in ["", wrong_auth.as_str()] {
         for host in [
             "api.example.test",
             "git-relay.happy.invalid",
@@ -434,18 +432,21 @@ async fn credential_and_private_routes_still_require_the_password() {
             "127.0.0.1",
             "[::1]",
         ] {
-            for (scheme, status) in [("http", "%{http_code}"), ("https", "%{http_connect}")] {
-                let (code, stderr) = run(h.curl(&[
-                    "-o",
-                    "/dev/null",
-                    "-w",
-                    status,
-                    "--proxy",
-                    &proxy,
-                    &format!("{scheme}://{host}/"),
-                ]))
-                .await;
-                assert_eq!(code, "407", "{scheme} {host}: {stderr}");
+            // Send the literal target: some curl builds fail on [::1] before returning a status.
+            for (target, authority) in [
+                (format!("GET http://{host}/"), host.to_string()),
+                (format!("CONNECT {host}:443"), format!("{host}:443")),
+            ] {
+                let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let request = format!("{target} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n");
+                tcp.write_all(request.as_bytes()).await.unwrap();
+                let response = tokio::time::timeout(Duration::from_secs(10), read_head(&mut tcp))
+                    .await
+                    .unwrap_or_else(|_| panic!("no response for {target}"));
+                assert!(
+                    response.starts_with("HTTP/1.1 407 "),
+                    "{target}: {response}"
+                );
             }
         }
     }

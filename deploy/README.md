@@ -264,7 +264,7 @@ triggers and `release.yml` do.
   (`user/<uid>`) instead of the System domain, so `codesign` finds certificates in keychains the
   user added and agents can sign iOS apps (policy.md, Workload user). 0.2.18 was never
   published: its Windows build failed.
-* **0.2.20.** A command's HTTP proxy on a TCP port with a credential route answers a client that
+* **0.2.21.** A command's HTTP proxy on a TCP port with a credential route answers a client that
   omits the proxy password, such as Chrome, for direct public addresses: it applies the command's
   network policy, checks that every address it could dial is public unicast (excluding the node
   itself and special-use, documentation and transition ranges), and connects only to those
@@ -275,4 +275,5 @@ triggers and `release.yml` do.
   `CONNECT` and absolute-form `http://` requests are parsed and authorized against the one route
   they use, with no second resolution after the check. The proxy matches the destination host,
   not the page that asked: a credential host listed on another command has no effect on a browser
-  command (docs/proxy.md).
+  command (docs/proxy.md). 0.2.20 was never published: a test of this change failed on Windows and
+  macOS x86_64, where curl gives no status for a bracketed IPv6 target.

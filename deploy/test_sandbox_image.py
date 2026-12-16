@@ -181,5 +181,73 @@ class FetchRelease(unittest.TestCase):
         self.assertIn("bad version '../0.2.19'", done.stderr)
 
 
+IMAGE = Path(__file__).parent / 'sandbox-image'
+
+
+def instructions(text):
+    """The Dockerfile's instructions as Docker reads them: comment lines dropped, each line ending
+    in a backslash joined to the next without the backslash and newline."""
+    out, current = [], ''
+    for line in text.splitlines():
+        if line.lstrip().startswith('#') or (not line.strip() and not current):
+            continue
+        if line.endswith('\\'):
+            current += line[:-1]
+            continue
+        out.append(current + line)
+        current = ''
+    assert not current, 'the Dockerfile ends inside a line continuation'
+    return [tuple((line.strip().split(None, 1) + [''])[:2]) for line in out]
+
+
+class SandboxDockerfile(unittest.TestCase):
+    def setUp(self):
+        self.text = (IMAGE / 'Dockerfile').read_text()
+
+    def test_it_is_generated_from_the_scripts(self):
+        done = subprocess.run(['python3', str(IMAGE / 'generate.py'), '--check'],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_it_needs_no_build_context_and_has_one_stage(self):
+        # What every provider's builder takes: no files to COPY or ADD (none can upload a
+        # context), one stage and no heredocs (E2B's), and no start command (E2B's).
+        steps = instructions(self.text)
+        self.assertEqual([k for k, _ in steps if k == 'FROM'], ['FROM'])
+        self.assertEqual(steps[0], ('FROM', 'debian:13-slim'))
+        self.assertEqual(sorted({k for k, _ in steps}), ['ARG', 'FROM', 'RUN', 'USER', 'WORKDIR'])
+        self.assertFalse([rest for _, rest in steps if '<<' in rest])
+        self.assertEqual(steps[-2:], [('WORKDIR', '/'), ('USER', 'root')])
+
+    def test_its_steps_write_the_scripts_byte_for_byte(self):
+        root = Path(tempfile.mkdtemp(dir=os.environ.get('TMPDIR')))
+        self.addCleanup(shutil.rmtree, root)
+        embedded = [rest for kind, rest in instructions(self.text)
+                    if kind == 'RUN' and rest.startswith("printf '%s\\n'")
+                    and 'base64 -d' in rest]
+        self.assertEqual(len(embedded), 2)
+        for command in embedded:
+            command = command.replace('/usr/local/bin/', f'{root}/')
+            done = subprocess.run(['sh', '-c', command], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        for name, source in (('fetch-release', 'fetch-release.sh'),
+                             ('happy-sandbox-start', 'happy-sandbox-start')):
+            self.assertEqual((root / name).read_bytes(), (IMAGE / source).read_bytes())
+            self.assertTrue(os.access(root / name, os.X_OK))
+
+    def test_the_release_step_fetches_checked_and_cleans_up(self):
+        (release,) = [rest for kind, rest in instructions(self.text)
+                      if kind == 'RUN' and 'fetch-release /tmp/release' in rest]
+        self.assertTrue(release.startswith(
+            'HAPPY_INSTALL_BASE="$HAPPY_INSTALL_BASE"'
+            '         fetch-release /tmp/release "$HAPPY_SUPERVISOR_VERSION"'), release)
+        self.assertIn('happy-supervisor-boot install --dir /usr/local/lib/happy-supervisor', release)
+        self.assertTrue(release.endswith('rm -rf /tmp/release /usr/local/bin/fetch-release'))
+        (packages,) = [rest for kind, rest in instructions(self.text)
+                       if kind == 'RUN' and 'apt-get install' in rest]
+        for package in ('bubblewrap', 'curl', 'minisign', 'ca-certificates', 'git'):
+            self.assertIn(f' {package} ', packages)
+
+
 if __name__ == '__main__':
     unittest.main()

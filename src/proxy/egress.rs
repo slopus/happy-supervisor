@@ -686,6 +686,7 @@ mod tests {
     impl Resolver for Public {
         fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
             match host {
+                "api.stripe.com" | "js.stripe.com" => Ok(vec!["8.8.8.8".parse().unwrap()]),
                 "www.google.com" => Ok(vec![
                     "142.250.80.4".parse().unwrap(),
                     "::ffff:142.250.80.4".parse().unwrap(),
@@ -694,6 +695,58 @@ mod tests {
                 _ => Err(io::Error::new(io::ErrorKind::NotFound, "no such name")),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_public_host_is_protected_only_on_the_command_that_lists_it() {
+        use crate::link::{ManualClock, Role, Session};
+        use crate::proxy::NodeCa;
+
+        let private = tempfile::tempdir().unwrap();
+        let public = tempfile::tempdir().unwrap();
+        let ca = NodeCa::load_or_create(private.path(), public.path()).unwrap();
+        let (_session, outbox) = Session::new(
+            Role::ControlPlane {
+                resume_window_ms: 0,
+            },
+            ManualClock::new(0),
+        );
+        let node =
+            ProxyManager::new(outbox, ca, |_| panic!("unexpected denial")).with_resolver(Public);
+        let config = |id: &str, host: &str| CommandProxyConfig {
+            exec_id: ExecId::try_from(id).unwrap(),
+            egress: None,
+            credential: Some(CredentialRoute {
+                token: ProxyToken::try_from(id).unwrap(),
+                hosts: vec![HostPattern::try_from(host).unwrap()],
+            }),
+            listen: ListenOn::Loopback,
+        };
+        let browser = start(config("browser", "git-relay.happy.invalid"), &node)
+            .await
+            .unwrap();
+        let billing = start(config("billing", "api.stripe.com"), &node)
+            .await
+            .unwrap();
+        let api = "api.stripe.com";
+        assert!(
+            browser
+                .command
+                .route(api, 443, Via::Http)
+                .await
+                .is_public_direct()
+        );
+        assert!(matches!(
+            billing.command.route(api, 443, Via::Http).await,
+            Route::Credential
+        ));
+        assert!(
+            billing
+                .command
+                .route("js.stripe.com", 443, Via::Http)
+                .await
+                .is_public_direct()
+        );
     }
 
     #[tokio::test]

@@ -28,6 +28,12 @@ configuration: which upstream, which credential, what to allow.
 
 Raw and sandboxed commands can both use a proxy.
 
+For general browsing, leave endpoint secrets off the browser command. If a separate command
+lists `api.stripe.com`, that has no effect on the browser. If the browser itself lists that
+host, requests to it from any page in that browser use the credential route once authorized.
+The proxy matches the destination host regardless of the page that initiated the request.
+An exact entry for `api.stripe.com` leaves `js.stripe.com` under ordinary network policy.
+
 ## One proxy per command
 
 Every exec whose policy has `network.mode: "isolated"` (policy.md, Network), and every exec with a

@@ -19,6 +19,9 @@ use tokio::process::{Child, Command};
 const BIN: &str = env!("CARGO_BIN_EXE_happy-supervisor");
 const TOKEN: &str = "tok_workload_test";
 const WAIT: Duration = Duration::from_secs(30);
+/// How long a package install may stay silent: piped, `brew` and `npm` may print nothing while
+/// they fetch, and on a slow runner that takes well over [`WAIT`].
+const INSTALL_WAIT: Duration = Duration::from_secs(300);
 const USER: &str = "nobody";
 
 fn root() -> bool {
@@ -175,6 +178,21 @@ impl Node {
         tty: bool,
         env: Json,
     ) -> (ExitStatus, String) {
+        self.sh_within(exec_id, script, access, tty, env, WAIT)
+            .await
+    }
+
+    /// [`Node::sh_in`] waiting up to `wait` for each event. A command that stays silent that
+    /// long fails the test with what it printed so far.
+    async fn sh_within(
+        &self,
+        exec_id: &str,
+        script: &str,
+        access: Json,
+        tty: bool,
+        env: Json,
+        wait: Duration,
+    ) -> (ExitStatus, String) {
         let mut events = self.ctl.events();
         let mut params = json!({ "execId": exec_id, "argv": ["/bin/sh", "-c", script],
                                  "cwd": "/", "env": env, "access": access });
@@ -184,7 +202,13 @@ impl Node {
         let _: Json = self.ctl.command("exec.start", params).await.unwrap();
         let mut output = Vec::new();
         loop {
-            match tokio::time::timeout(WAIT, events.next()).await.unwrap() {
+            let Ok(event) = tokio::time::timeout(wait, events.next()).await else {
+                panic!(
+                    "`{script}` printed nothing for {wait:?}; so far:\n{}",
+                    String::from_utf8_lossy(&output)
+                );
+            };
+            match event {
                 Some(Event::ExecOutput(ExecOutput {
                     exec_id: id, data, ..
                 })) if id.as_str() == exec_id => output.extend(data.0),
@@ -683,14 +707,26 @@ async fn system_access_installs_packages() {
             format!("system access enabled: it runs as {account}\n")
         );
     }
+    // Package managers keep their caches in `HOME`, which must be the account's, not the
+    // workload user's that `defaultEnv` carries.
+    let home = nix::unistd::User::from_name(&account).unwrap().unwrap().dir;
+    assert_eq!(
+        node.sh_in("home", "echo $HOME $USER", system(), false, env.clone())
+            .await,
+        (
+            ExitStatus::Exited { code: 0 },
+            format!("{} {account}\n", home.display())
+        )
+    );
     for (n, install) in installs.iter().enumerate() {
         let (exit, output) = node
-            .sh_in(
+            .sh_within(
                 &format!("system-{n}"),
                 install,
                 system(),
                 false,
                 env.clone(),
+                INSTALL_WAIT,
             )
             .await;
         eprintln!("system `{install}`: {exit:?}\n{output}");

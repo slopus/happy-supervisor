@@ -264,3 +264,15 @@ triggers and `release.yml` do.
   (`user/<uid>`) instead of the System domain, so `codesign` finds certificates in keychains the
   user added and agents can sign iOS apps (policy.md, Workload user). 0.2.18 was never
   published: its Windows build failed.
+* **0.2.20.** A command's HTTP proxy on a TCP port with a credential route answers a client that
+  omits the proxy password, such as Chrome, for direct public addresses: it applies the command's
+  network policy, checks that every address it could dial is public unicast (excluding the node
+  itself and special-use, documentation and transition ranges), and connects only to those
+  checked addresses. Every other passwordless route still gets `407`, including credential hosts
+  and any address list with a private address in it; a proxy on a Unix socket, which only the
+  sandbox reaches, still needs no password. Earlier versions answered `407` to every passwordless
+  connection, so such a browser had no network once the command had an endpoint secret.
+  `CONNECT` and absolute-form `http://` requests are parsed and authorized against the one route
+  they use, with no second resolution after the check. The proxy matches the destination host,
+  not the page that asked: a credential host listed on another command has no effect on a browser
+  command (docs/proxy.md).

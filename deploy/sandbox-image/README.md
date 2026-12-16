@@ -111,8 +111,49 @@ A prebuilt public image (built with `docker build` from this Dockerfile and push
 on every provider: registered on Namespace by ref, a Daytona snapshot from `image`, an E2B
 template from an image, under the same rules.
 
-**TODO:** the exact tool calls per provider (tool names and arguments), once the plugins' typed
-tools for these fields land in happy-cluster.
+### The tool calls
+
+These use the team plugins Namespace, Daytona and E2B (happy-cluster `crates/hc-plugins-<name>`;
+each one's `docs/README.md` has the same recipe under "Prepare the Happy Sandboxes image").
+Pin a version first: write it after `ARG HAPPY_SUPERVISOR_VERSION=` in the Dockerfile's text,
+since no builder takes build arguments. Then put the result into the Happy Sandboxes tier's
+`image` in SuperAdmin.
+
+**Namespace** (tier `image`: the registered name, such as `happy/sandbox`)
+
+1. `image_create_blueprint` with `{"blueprintName": "happy-sandbox", "spec": {"dockerfile":
+   {"content": "<the Dockerfile>"}}}`, then `image_build` with `{"blueprintName":
+   "happy-sandbox", "site": "iad"}`, then `image_fetch_blueprint` until the site is `ready`; take
+   its `imageRef`. With a prebuilt image, skip this and use its ref, pinned by digest.
+2. `devbox_wire_image` with `{"imageRef": "<ref>", "name": "happy/sandbox", "metadata":
+   {"wholeSystemPersistency": true}}`. No user or startup scripts.
+3. `devbox_optimize_image` with the registered image's `repository`, `digest` and each `site`.
+4. Check with `devbox_describe_image` (`{"name": "happy/sandbox"}`).
+
+**Daytona** (tier `image`: the snapshot's name)
+
+1. `create_snapshot` with `{"name": "happy-sandbox-<version>", "buildInfo":
+   {"dockerfileContent": "<the Dockerfile>"}, "entrypoint":
+   ["/usr/local/bin/happy-sandbox-start"], "cpu": <vcpus>, "memory": <GB>, "disk": <GB>}`, the
+   tier's sizes. Or `"imageName": "<registry>/<image>:<tag>"` instead of `buildInfo`, with a tag
+   other than `latest`.
+2. `get_snapshot` until `active`; on `build_failed`, `get_snapshot_build_logs`.
+
+One snapshot per tier size, since Daytona takes a sandbox's resources from its snapshot.
+
+**E2B** (tier `image`: the template's `name:tag`)
+
+1. `request_template_build` with `body: {"name": "happy-sandbox:<version>", "cpuCount": <vcpus>,
+   "memoryMB": <MiB>}`.
+2. `start_template_build` with its `templateID` and `buildID` and `dockerfile` set to the
+   Dockerfile's text, with no `startCmd` or `readyCmd`. Or `body: {"fromImage":
+   "<registry>/<image>:<tag>"}` instead of `dockerfile`.
+3. `get_template_build_status` until `ready`.
+
+One template per tier size, since E2B takes a sandbox's CPU and memory from its template.
+
+These calls are checked against each plugin's tests on a fake provider, with this Dockerfile;
+none has run against a real provider.
 
 ## Not verified
 

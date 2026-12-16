@@ -95,12 +95,26 @@ pub(crate) enum Route {
     Unresolved,
 }
 
+impl Route {
+    /// A passwordless client must be safe on every address `connect` might try.
+    pub(crate) fn is_public_direct(&self) -> bool {
+        let Self::Direct(addresses) = self else {
+            return false;
+        };
+        let own = address::own_addresses();
+        !addresses.is_empty()
+            && addresses
+                .iter()
+                .all(|addr| address::public(addr.ip(), &own))
+    }
+}
+
 /// One command's proxies, shared by their connections.
 pub(crate) struct Command {
     pub(crate) exec_id: ExecId,
     egress: Option<Egress>,
     pub(crate) credential: Option<(ProxyToken, Vec<HostPattern>)>,
-    /// `happy:<secret>`, which `proxy-authorization` must carry. Set when the HTTP proxy has a
+    /// `happy:<secret>` for credential and non-public HTTP routes. Set when the HTTP proxy has a
     /// credential route and listens on TCP, where any local process could reach it.
     pub(crate) password: Option<String>,
     pub(crate) node: ProxyManager,
@@ -630,6 +644,41 @@ mod tests {
             limiter.admit(start + Duration::from_secs(1)),
             Admit::Send { dropped: None }
         );
+    }
+
+    #[test]
+    fn only_a_direct_route_with_all_public_addresses_can_skip_auth() {
+        let direct = |ips: &[&str]| {
+            Route::Direct(
+                ips.iter()
+                    .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443))
+                    .collect(),
+            )
+        };
+        assert!(direct(&["8.8.8.8", "2606:4700:4700::1111"]).is_public_direct());
+        assert!(!direct(&[]).is_public_direct());
+        assert!(!Route::Credential.is_public_direct());
+        assert!(!Route::Refused(DenyReason::Egress).is_public_direct());
+        assert!(!Route::Unresolved.is_public_direct());
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "168.63.129.16",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "fd00::1",
+            "64:ff9b::7f00:1",
+            "2001:db8::1",
+            "2002:808:808::1",
+            "3fff::1",
+        ] {
+            assert!(!direct(&["8.8.8.8", ip]).is_public_direct(), "{ip}");
+        }
     }
 
     struct Public;

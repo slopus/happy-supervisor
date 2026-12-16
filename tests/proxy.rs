@@ -420,36 +420,36 @@ async fn an_unlisted_https_host_is_tunnelled_untouched() {
 }
 
 #[tokio::test]
-async fn a_client_without_the_secret_gets_407() {
-    let h = Harness::start(&["api.example.test"]).await;
+async fn credential_and_private_routes_still_require_the_password() {
+    let mut h = Harness::start(&["api.example.test", "git-relay.happy.invalid", "*.tunnel"]).await;
     let port = h.port();
     for proxy in [
         format!("http://127.0.0.1:{port}"),
         format!("http://happy:wrong@127.0.0.1:{port}"),
     ] {
-        let (code, _) = run(h.curl(&[
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            "--proxy",
-            &proxy,
-            "http://api.example.test/",
-        ]))
-        .await;
-        assert_eq!(code, "407");
-        let (code, _) = run(h.curl(&[
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_connect}",
-            "--proxy",
-            &proxy,
-            "https://api.example.test/",
-        ]))
-        .await;
-        assert_eq!(code, "407");
+        for host in [
+            "api.example.test",
+            "git-relay.happy.invalid",
+            "metrics.tunnel",
+            "127.0.0.1",
+            "[::1]",
+        ] {
+            for (scheme, status) in [("http", "%{http_code}"), ("https", "%{http_connect}")] {
+                let (code, stderr) = run(h.curl(&[
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    status,
+                    "--proxy",
+                    &proxy,
+                    &format!("{scheme}://{host}/"),
+                ]))
+                .await;
+                assert_eq!(code, "407", "{scheme} {host}: {stderr}");
+            }
+        }
     }
+    assert!(h.from_node.try_recv().is_err());
 }
 
 #[tokio::test]

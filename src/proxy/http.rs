@@ -55,7 +55,12 @@ pub(crate) async fn serve(command: Arc<Command>, stream: Box<dyn Io>) {
 
 impl Command {
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
-        if !self.authorized(&req) {
+        let Some(target) = Target::of(&req) else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        // Authorize the exact route we use. Never resolve a second time after checking DNS.
+        let route = self.route(&target.host, target.port, Via::Http).await;
+        if !self.authorized(&req) && !route.is_public_direct() {
             let mut response = status(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
             response.headers_mut().insert(
                 header::PROXY_AUTHENTICATE,
@@ -64,12 +69,9 @@ impl Command {
             return response;
         }
         if req.method() == Method::CONNECT {
-            return self.connect(req).await;
+            return self.connect(req, target, route).await;
         }
-        let Some(target) = Target::of(req.uri()) else {
-            return status(StatusCode::BAD_REQUEST);
-        };
-        match self.route(&target.host, target.port, Via::Http).await {
+        match route {
             Route::Credential if is_upgrade(&req) => status(StatusCode::NOT_IMPLEMENTED),
             Route::Credential => self.forward(req, Scheme::Http, target).await,
             Route::Direct(addresses) => self.direct(req, &addresses).await,
@@ -94,17 +96,14 @@ impl Command {
         scheme.eq_ignore_ascii_case("basic") && constant_time_eq(&decoded, password.as_bytes())
     }
 
-    async fn connect(self: Arc<Self>, mut req: Request<Incoming>) -> Response<Body> {
-        let Some(target) = req.uri().authority().and_then(|a| {
-            a.port_u16().map(|port| Target {
-                host: normalize(a.host()),
-                port,
-            })
-        }) else {
-            return status(StatusCode::BAD_REQUEST);
-        };
+    async fn connect(
+        self: Arc<Self>,
+        mut req: Request<Incoming>,
+        target: Target,
+        route: Route,
+    ) -> Response<Body> {
         let upgrade = hyper::upgrade::on(&mut req);
-        match self.route(&target.host, target.port, Via::Http).await {
+        match route {
             Route::Credential => {
                 let config = match self.node.ca.server_config(&target.host) {
                     Ok(config) => config,
@@ -258,14 +257,20 @@ struct Target {
 }
 
 impl Target {
-    /// The target of an absolute-form `http://` request.
-    fn of(uri: &Uri) -> Option<Target> {
-        let authority = uri
-            .authority()
-            .filter(|_| uri.scheme_str() == Some("http"))?;
+    /// CONNECT needs an explicit port. Absolute-form HTTP defaults to port 80.
+    fn of<B>(req: &Request<B>) -> Option<Target> {
+        let uri = req.uri();
+        let authority = uri.authority()?;
+        let port = if req.method() == Method::CONNECT {
+            authority.port_u16()?
+        } else if uri.scheme_str() == Some("http") {
+            authority.port_u16().unwrap_or(80)
+        } else {
+            return None;
+        };
         Some(Target {
             host: normalize(authority.host()),
-            port: authority.port_u16().unwrap_or(80),
+            port,
         })
     }
 }

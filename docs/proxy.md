@@ -103,10 +103,16 @@ The node **sets** these variables, replacing any the control plane passed:
 | `GIT_SSH_COMMAND` | `ssh -o ProxyCommand='<supervisor> __connect %h %p'`, isolated mode only |
 | `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` | the node's CA bundle path, with a credential route |
 
-`<secret>` is 32 random bytes, base64url, fresh for each command. A connection to the HTTP proxy
-without it gets `407`. Any local process can reach a TCP port, so a credential route there needs
-the secret; on a Unix socket only the sandbox reaches the proxy, and there is none. Without a
-credential route the proxy grants nothing a local process could not do itself.
+`<secret>` is 32 random bytes, base64url, fresh for each command. On a TCP proxy with a
+credential route, clients such as Chrome that omit the password can still reach **direct public
+addresses**. The proxy checks each HTTP request and `CONNECT` after applying the command's
+network policy. Every address it could dial must be public unicast, excluding the node itself,
+special-use and transition ranges. It connects only to those checked addresses.
+
+Any local process can reach a TCP port. Without the password the proxy returns `407` for every
+other route, including credential hosts (even with public IPs) and mixed public/private address
+lists. Unix sockets remain private to the sandbox and need no password. A proxy without a
+credential route has no password either.
 
 Programs that ignore the proxy variables have no network in isolated mode, and bypass the proxy
 in host mode, where it catches traffic but is not a network boundary.

@@ -21,6 +21,32 @@ pub(crate) fn internal(ip: IpAddr, own: &[IpAddr]) -> bool {
     }
 }
 
+/// Public unicast only for passwordless HTTP. In addition to the sandbox's internal
+/// addresses, exclude special-use, documentation and transition ranges (hc-compute egress).
+pub(crate) fn public(ip: IpAddr, own: &[IpAddr]) -> bool {
+    let ip = ip.to_canonical();
+    if internal(ip, own) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_documentation()
+                && !matches!(
+                    v4.octets(),
+                    [192, 0, 0, _] | [192, 88, 99, _] | [198, 18..=19, ..] | [240..=255, ..]
+                )
+        }
+        IpAddr::V6(v6) => {
+            let [first, second, ..] = v6.segments();
+            (0x2000..=0x3fff).contains(&first)
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
 /// Azure's host endpoint (DHCP, DNS, the guest agent), reachable from every VM.
 const AZURE_WIRESERVER: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
 

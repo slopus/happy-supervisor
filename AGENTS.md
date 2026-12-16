@@ -74,11 +74,3 @@ export CARGO_HOME=/Volumes/HappyScratch400/nmwmk88dj0mjsl46fbzmjxfu/cargo RUSTUP
 
 Rsync the checkout without `target/` and `.git/`, using the ssh options of the task's `mac.sh`
 helper, then run `cargo test --all-features` there.
-
-## Commits
-
-Author and committer email `steve@korshakov.com`:
-
-```
-git -c user.name="Steve Korshakov" -c user.email=steve@korshakov.com commit ...
-```

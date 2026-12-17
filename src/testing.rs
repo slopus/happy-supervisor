@@ -605,15 +605,15 @@ impl Actor {
                 // Nothing reaches a peer while there is no connection.
                 None => while self.session.poll_transmit().is_some() {},
                 Some(conn) if conn.socket.is_writable() => {
-                    if let Some(frame) = self.session.poll_transmit() {
-                        if self.stall_acks && is_ack(&frame) {
+                    if let Some(transmit) = self.session.poll_transmit_frame() {
+                        if self.stall_acks && is_ack(&transmit.frame) {
                             continue;
                         }
                         let mut sent = lock(&self.shared.sent);
                         sent.0 += 1;
-                        sent.1 += frame.len() as u64;
+                        sent.1 += transmit.frame.len() as u64;
                         drop(sent);
-                        if conn.socket.send(frame).is_err() {
+                        if conn.socket.transmit(transmit).is_err() {
                             self.disconnect();
                         }
                         continue;

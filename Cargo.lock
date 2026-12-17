@@ -2961,8 +2961,6 @@ dependencies = [
 [[package]]
 name = "yawc"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7b69940f68e6cbe7d7f85350b81e51fafe62786d812b92c263727addc13a272"
 dependencies = [
  "axum-core",
  "base64 0.22.1",

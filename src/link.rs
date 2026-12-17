@@ -41,6 +41,22 @@ use crate::protocol::{
 };
 use crate::wire::{Value, from_cbor, from_value, msg_head, to_cbor, to_value};
 
+/// A frame to write, and whether the WebSocket may compress it (api.md, Compression).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transmit {
+    pub frame: Vec<u8>,
+    /// `false` for file contents and tunnelled bytes, which rarely compress: compressing them
+    /// would cost the sender's CPU and gain nothing. They go out with RSV1 clear.
+    pub compress: bool,
+}
+
+/// Whether the WebSocket compresses a message of `kind`, or the reply to a command of `kind`
+/// (api.md, Compression): not file contents (`fs.read`'s reply, `fs.write`) nor tunnelled bytes
+/// (`proxy.body`, `tcp.data`).
+pub fn compressed(kind: &str) -> bool {
+    !matches!(kind, "fs.read" | "fs.write" | "proxy.body" | "tcp.data")
+}
+
 /// The deficit round robin quantum: what each busy lane may write per round.
 pub const QUANTUM_BYTES: usize = 64 << 10;
 
@@ -297,6 +313,8 @@ struct Outgoing {
     of: Option<MsgId>,
     /// For a command, the ID [`Outbox::command`] returned, which its reply is delivered under.
     ticket: Option<MsgId>,
+    /// The WebSocket may compress its frames ([`compressed`]).
+    compress: bool,
 }
 
 /// The key of a lane queue. Every [`Lane::Own`] message gets a key of its own.
@@ -318,6 +336,7 @@ struct LaneQueue {
 struct Kept {
     id: MsgId,
     frame: Vec<u8>,
+    compress: bool,
     /// The budget this frame's share of its message releases once confirmed.
     release: (Class, usize),
 }
@@ -356,7 +375,7 @@ struct State {
     /// Written commands: message ID to the ID their reply is delivered under.
     commands: HashMap<MsgId, MsgId>,
     /// Received commands not yet replied to, and their lanes.
-    reply_lanes: HashMap<MsgId, Lane>,
+    reply_lanes: HashMap<MsgId, (Lane, bool)>,
 
     /// The latest data frame received from the peer in this session.
     cursor: Option<MsgId>,
@@ -544,24 +563,37 @@ impl Session {
     /// frame, then a kept frame to resend, then the control lane, then the other lanes in deficit
     /// round robin. Call it when the socket can take a frame, not ahead of time.
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        self.poll_transmit_frame().map(|transmit| transmit.frame)
+    }
+
+    /// [`poll_transmit`](Session::poll_transmit), with whether the WebSocket may compress the
+    /// frame. Drivers write with this.
+    pub fn poll_transmit_frame(&mut self) -> Option<Transmit> {
         let mut s = self.shared.lock();
         if let Some(body) = s.control.pop_front() {
             let id = s.next_id();
-            return Some(crate::wire::frame(id.0, &body));
+            return Some(Transmit {
+                frame: crate::wire::frame(id.0, &body),
+                compress: true,
+            });
         }
         if !s.writable() {
             return None;
         }
         if s.resent < s.kept.len() {
             s.resent += 1;
-            return Some(s.kept[s.resent - 1].frame.clone());
+            let kept = &s.kept[s.resent - 1];
+            return Some(Transmit {
+                frame: kept.frame.clone(),
+                compress: kept.compress,
+            });
         }
         if let Some(out) = s.control_lane.pop_front() {
-            let (frame, rest) = s.write(out);
+            let (transmit, rest) = s.write(out);
             if let Some(rest) = rest {
                 s.control_lane.push_front(rest);
             }
-            return Some(frame);
+            return Some(transmit);
         }
         s.write_lanes()
     }
@@ -618,6 +650,7 @@ impl Session {
             written: 0,
             of: None,
             ticket: None,
+            compress: true,
         };
         if s.single_lane {
             s.push(LaneKey::Single, ready, true);
@@ -667,7 +700,7 @@ impl Outbox {
         let body = msg_body(kind, &to_cbor(&body));
         let mut s = self.lock();
         let ticket = s.next_id();
-        s.enqueue(lane, body, Class::Retained, Some(ticket));
+        s.enqueue_as(lane, body, Class::Retained, Some(ticket), compressed(kind));
         ticket
     }
 
@@ -680,11 +713,11 @@ impl Outbox {
         };
         let body = msg_body(REPLY_KIND, &to_cbor(&reply));
         let mut s = self.lock();
-        let Some(lane) = s.reply_lanes.remove(&to) else {
+        let Some((lane, compress)) = s.reply_lanes.remove(&to) else {
             tracing::debug!(%to, "dropped the reply to a command of a lost session");
             return;
         };
-        s.enqueue(lane, body, Class::Retained, None);
+        s.enqueue_as(lane, body, Class::Retained, None, compress);
     }
 
     /// Queues one chunk of output, at most
@@ -811,7 +844,8 @@ impl Outbox {
             TcpMessage::Credit(body) => to_cbor(body),
         };
         let body = msg_body(kind, &body);
-        self.lock().enqueue(lane, body, Class::Retained, None);
+        self.lock()
+            .enqueue_as(lane, body, Class::Retained, None, compressed(kind));
     }
 
     /// Queues a `proxy.*` stream message (proxy.md) in its stream's lane. Never dropped: the
@@ -828,7 +862,8 @@ impl Outbox {
             ProxyMessage::Credit(body) => to_cbor(body),
         };
         let body = msg_body(kind, &body);
-        self.lock().enqueue(lane, body, Class::Retained, None);
+        self.lock()
+            .enqueue_as(lane, body, Class::Retained, None, compressed(kind));
     }
 }
 
@@ -852,7 +887,7 @@ impl State {
 
     /// Writes the next frame of `out`: the whole message, or its next part. Returns the frame,
     /// and what is left of `out` to write.
-    fn write(&mut self, mut out: Outgoing) -> (Vec<u8>, Option<Outgoing>) {
+    fn write(&mut self, mut out: Outgoing) -> (Transmit, Option<Outgoing>) {
         let id = self.next_id();
         let total = out.body.len();
         let first = out.of.is_none();
@@ -882,14 +917,19 @@ impl State {
         self.kept.push_back(Kept {
             id,
             frame: frame.clone(),
+            compress: out.compress,
             release: (out.class.clone(), out.written - start),
         });
         self.resent = self.kept.len();
-        (frame, (!done).then_some(out))
+        let transmit = Transmit {
+            frame,
+            compress: out.compress,
+        };
+        (transmit, (!done).then_some(out))
     }
 
     /// The next frame from the lanes, in deficit round robin.
-    fn write_lanes(&mut self) -> Option<Vec<u8>> {
+    fn write_lanes(&mut self) -> Option<Transmit> {
         loop {
             let key = self.ring.front()?.clone();
             let lane = self.lanes.get_mut(&key).expect("ring lanes are queued");
@@ -902,7 +942,7 @@ impl State {
             }
             lane.deficit -= cost;
             let out = lane.messages.pop_front().expect("checked");
-            let (frame, rest) = self.write(out);
+            let (transmit, rest) = self.write(out);
             let lane = self.lanes.get_mut(&key).expect("still queued");
             if let Some(rest) = rest {
                 lane.messages.push_front(rest);
@@ -911,7 +951,7 @@ impl State {
                 self.lanes.remove(&key);
                 self.ring.pop_front();
             }
-            return Some(frame);
+            return Some(transmit);
         }
     }
 
@@ -1088,7 +1128,8 @@ impl State {
             }
         } else {
             if !Event::is_event(&kind) {
-                self.reply_lanes.insert(id, lane_of(&kind, &body));
+                self.reply_lanes
+                    .insert(id, (lane_of(&kind, &body), compressed(&kind)));
             }
             Incoming::Message { id, kind, body }
         };
@@ -1186,6 +1227,18 @@ impl State {
 
     /// Queues the `msg` body `body` in `lane`.
     fn enqueue(&mut self, lane: Lane, body: Vec<u8>, class: Class, ticket: Option<MsgId>) {
+        self.enqueue_as(lane, body, class, ticket, true);
+    }
+
+    /// [`State::enqueue`], sent compressed or not ([`compressed`]).
+    fn enqueue_as(
+        &mut self,
+        lane: Lane,
+        body: Vec<u8>,
+        class: Class,
+        ticket: Option<MsgId>,
+        compress: bool,
+    ) {
         match class {
             Class::Droppable => self.droppable_bytes += body.len(),
             Class::Retained | Class::Overflow(_) => self.retained_bytes += body.len(),
@@ -1196,6 +1249,7 @@ impl State {
             written: 0,
             of: None,
             ticket,
+            compress,
         };
         let key = match lane {
             _ if self.single_lane => LaneKey::Single,
@@ -1334,7 +1388,9 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorKind;
-    use crate::protocol::{ChangeKind, ExecState, ProxyBody, ProxyEnd, StreamId};
+    use crate::protocol::{
+        ChangeKind, ExecState, ProxyBody, ProxyEnd, StreamId, TcpCredit, TcpData,
+    };
     use crate::testkit::cbor;
     use crate::wire::split;
 
@@ -1915,6 +1971,74 @@ mod tests {
         assert_eq!(
             drain(&mut session)[0]["body"],
             json!({ "watchId": "w", "changes": [ { "kind": "modified", "path": "/c" } ] })
+        );
+    }
+
+    /// File contents and tunnelled bytes go out uncompressed, every part of them, and resent
+    /// as they first went; everything else may be compressed.
+    #[test]
+    fn file_contents_and_tunnelled_bytes_are_sent_uncompressed() {
+        const S3: &str = "0193a3b4-7c2e-7aa1-9f00-3c1d2e4f5a6c";
+        const S4: &str = "0193a3b4-7c2e-7aa1-9f00-3c1d2e4f5a6d";
+        let (mut node, outbox, _) = open_node(Limits::default());
+        let stream = StreamId(Uuid::parse_str(S2).unwrap());
+        command_at(&mut node, S3, "fs.read", json!({ "path": "/f" }));
+        command_at(&mut node, S4, "fs.stat", json!({ "path": "/f" }));
+        let data = Value::Bytes(vec![7; MAX_PART_BYTES * 2]);
+        outbox.reply(MsgId(Uuid::parse_str(S3).unwrap()), Ok(data));
+        outbox.reply(MsgId(Uuid::parse_str(S4).unwrap()), Ok(Value::Null));
+        outbox.tcp(TcpMessage::Data(TcpData {
+            stream_id: stream,
+            data: Bytes(vec![1]),
+        }));
+        outbox.tcp(TcpMessage::Credit(TcpCredit {
+            stream_id: stream,
+            bytes: 1,
+        }));
+        outbox.proxy(ProxyMessage::Body(ProxyBody {
+            stream_id: stream,
+            data: Bytes(vec![1]),
+        }));
+        outbox.command("fs.write", &json!({ "path": "/f", "data": "x" }));
+        outbox.command("exec.start", &json!({ "execId": "e" }));
+        let sent: Vec<_> = std::iter::from_fn(|| node.poll_transmit_frame())
+            .map(|t| {
+                let kind = match literal(&t.frame) {
+                    json if json["t"] == "part" => "part".to_string(),
+                    json if json["kind"] == "reply" => format!("reply {}", json["body"]["to"]),
+                    json => json["kind"].as_str().unwrap().to_string(),
+                };
+                (kind, t.compress)
+            })
+            .collect();
+        let reply = |id: &str| format!("reply \"u'{id}'\"");
+        assert_eq!(
+            sent,
+            // The read's reply is three parts, which share the link with the other lanes.
+            [
+                ("part".to_string(), false),
+                (reply(S4), true),
+                ("tcp.data".to_string(), false),
+                ("tcp.credit".to_string(), true),
+                ("proxy.body".to_string(), false),
+                ("fs.write".to_string(), false),
+                ("exec.start".to_string(), true),
+                ("part".to_string(), false),
+                ("part".to_string(), false),
+            ]
+        );
+        // After a reconnect, `hello`, then the kept frames again, as they first went.
+        node.disconnected();
+        node.connected();
+        node.receive(&welcome(S1, true, None));
+        let resent: Vec<_> = std::iter::from_fn(|| node.poll_transmit_frame())
+            .map(|t| t.compress)
+            .collect();
+        assert_eq!(
+            resent,
+            [
+                true, false, true, false, true, false, false, true, false, false
+            ]
         );
     }
 

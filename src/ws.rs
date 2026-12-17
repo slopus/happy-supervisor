@@ -208,6 +208,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<S> {
         self.start(yawc::Frame::binary(payload))
     }
 
+    /// Writes a frame the link chose, like [`send`](Socket::send), uncompressed (RSV1 clear)
+    /// when it says the WebSocket may not compress it (api.md, Compression).
+    pub fn transmit(&mut self, transmit: crate::link::Transmit) -> Result<(), WebSocketError> {
+        let frame = yawc::Frame::binary(transmit.frame);
+        self.start(if transmit.compress {
+            frame
+        } else {
+            frame.without_compression()
+        })
+    }
+
     /// Writes a ping, like [`send`](Socket::send).
     pub fn ping(&mut self) -> Result<(), WebSocketError> {
         self.start(yawc::Frame::ping(Bytes::new()))

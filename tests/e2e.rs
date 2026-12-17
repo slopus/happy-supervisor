@@ -683,6 +683,43 @@ async fn the_link_is_compressed_with_permessage_deflate() {
     }
 }
 
+/// File contents cross the link uncompressed both ways, even when they would compress, and
+/// the rest of the link stays compressed around them (api.md, Compression).
+#[tokio::test]
+async fn file_contents_cross_the_link_uncompressed() {
+    let node = Node::start().await;
+    let work = tempfile::tempdir().unwrap();
+    let at = format!("{}/zeros", path(work.path()));
+    // 1 MiB of zeros: DEFLATE would send it in about a kilobyte.
+    let zeros = vec![0u8; 1 << 20];
+
+    let before = node.cp.sent();
+    node.ok(
+        "fs.write",
+        json!({ "path": at, "data": hex(&zeros), "mode": "create", "access": raw() }),
+    )
+    .await;
+    let written = since(before, node.cp.sent());
+    assert!(written.wire_bytes > 1 << 20, "{written:?}");
+    assert_eq!(std::fs::read(&at).unwrap(), zeros);
+
+    let before = node.cp.received();
+    let read = node
+        .ok("fs.read", json!({ "path": at, "access": raw() }))
+        .await;
+    let received = since(before, node.cp.received());
+    assert!(received.wire_bytes > 1 << 20, "{received:?}");
+    assert_eq!(read["size"], json!(1 << 20));
+
+    // A reply that is not a file's contents is still compressed, after the read as before it.
+    let before = node.cp.received();
+    for _ in 0..5 {
+        node.ok("node.info", json!({})).await;
+    }
+    let info = since(before, node.cp.received());
+    assert!(info.wire_bytes * 10 < info.frame_bytes * 3, "{info:?}");
+}
+
 #[tokio::test]
 async fn a_control_plane_that_declines_compression_is_refused() {
     let node = Node::spawn(

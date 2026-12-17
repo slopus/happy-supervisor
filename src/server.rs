@@ -270,8 +270,8 @@ impl Actor {
                 // Nothing reaches a peer while there is no connection.
                 None => while self.session.poll_transmit().is_some() {},
                 Some(conn) if conn.socket.is_writable() => {
-                    let sent = if let Some(frame) = self.session.poll_transmit() {
-                        Some(conn.socket.send(frame))
+                    let sent = if let Some(transmit) = self.session.poll_transmit_frame() {
+                        Some(conn.socket.transmit(transmit))
                     } else if conn.ping_due {
                         conn.ping_due = false;
                         Some(conn.socket.ping())

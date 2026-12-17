@@ -580,8 +580,8 @@ impl Driver {
                 self.collect_ready(Duration::ZERO);
             }
             if socket.is_writable() {
-                let sent = if let Some(frame) = self.session.poll_transmit() {
-                    Some(socket.send(frame))
+                let sent = if let Some(transmit) = self.session.poll_transmit_frame() {
+                    Some(socket.transmit(transmit))
                 } else if ping_due {
                     ping_due = false;
                     Some(socket.ping())

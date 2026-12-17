@@ -341,7 +341,13 @@ Compression is **always on**. The control plane must select the subprotocol `hap
 **and** accept the permessage-deflate extension. If its response lacks either, the node closes the
 connection and retries with backoff, logging which one was missing. Every message is compressed,
 with context takeover in both directions (the default), so each direction of the connection is one
-DEFLATE stream. Every frame compresses against what was sent before it: repeated keys, IDs, the
+DEFLATE stream, except file contents and tunnelled bytes, which rarely compress: the reply to
+`fs.read`, `fs.write`, `proxy.body` and `tcp.data` messages are sent uncompressed, RSV1 clear, as
+RFC 7692 lets a sender choose per message, in both directions and each of their `part` frames.
+Compressing them only cost the sender's CPU: at DEFLATE level 2 it held a connection to about
+85 MB/s on a fast core, against about 800 MB/s uncompressed. A receiver inflates only what has
+RSV1 set, so it needs nothing for this, and the DEFLATE stream of each direction skips those
+messages on both sides. Every frame compresses against what was sent before it: repeated keys, IDs, the
 same process's previous output. Small frames shrink as much as large ones. On a measured sequence
 of build-output frames and acks, frames averaged 80.5 bytes uncompressed and 26.7 bytes with a
 shared stream.

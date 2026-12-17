@@ -9,6 +9,8 @@ repository = "https://github.com/slopus/happy-supervisor"
 [workspace]
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
 members = ["boot"]
+# yawc 0.5.0 with one patch (vendor/yawc/PATCHED.md), a crate of its own.
+exclude = ["vendor/yawc"]
 
 [lib]
 name = "happy_supervisor"
@@ -185,3 +187,8 @@ unsafe_op_in_unsafe_fn = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# yawc 0.5.0 with per-message compression control: files and tunnelled bytes go uncompressed
+# (vendor/yawc/PATCHED.md). happy-cluster patches yawc with this same copy.
+[patch.crates-io]
+yawc = { path = "vendor/yawc" }

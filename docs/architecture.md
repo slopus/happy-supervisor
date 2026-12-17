@@ -158,8 +158,11 @@ they are confirmed.
 
 `ws` is the WebSocket, on yawc. Compression is yawc's permessage-deflate with context takeover
 at DEFLATE level 2 (zlib-rs, pure Rust), below the link: a `Session` produces and consumes
-uncompressed frames. `ws::Socket::next` polls reading and writing together, alternating which
-goes first, and reports either a message or that the socket can take the next frame. A driver
+uncompressed frames, and says of each frame it transmits whether the WebSocket may compress it
+(`link::Transmit`, `link::compressed`): file contents and tunnelled bytes go out uncompressed.
+yawc 0.5.0 cannot send one message uncompressed, so `vendor/yawc` is its copy with
+`Frame::without_compression` added (`vendor/yawc/PATCHED.md`), patched in for crates.io's.
+`ws::Socket::next` polls reading and writing together, alternating which goes first, and reports either a message or that the socket can take the next frame. A driver
 writes one frame, then waits for that, and keeps reading meanwhile. A driver that stopped
 reading while it wrote would deadlock against a peer doing the same once both socket buffers
 fill.

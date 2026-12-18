@@ -9,7 +9,8 @@ repository = "https://github.com/slopus/happy-supervisor"
 [workspace]
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
 # happy-opus (crates/happy-opus): the pure-Rust Opus (CELT) encoder of happy-stream audio.
-members = ["boot", "crates/happy-opus"]
+# happy-h264 (crates/happy-h264): the pure-Rust H.264 encoder of happy-stream video.
+members = ["boot", "crates/happy-opus", "crates/happy-h264"]
 # yawc 0.5.0 with one patch (vendor/yawc/PATCHED.md), a crate of its own.
 exclude = ["vendor/yawc"]
 
@@ -200,6 +201,10 @@ strip = true
 [profile.release.package.zlib-rs]
 opt-level = 3
 
+# Video encoding is all arithmetic in tight loops.
+[profile.release.package.happy-h264]
+opt-level = 3
+
 [profile.release.package.yawc]
 opt-level = 3
 
@@ -213,6 +218,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.ring]
+opt-level = 3
+
+# The video encoder runs optimized in test builds too: its tests encode whole streams.
+[profile.dev.package.happy-h264]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.dev.package.kodecs-h264]
 opt-level = 3
 
 # Compression and CBOR run optimized in test builds too, so timings there are realistic.

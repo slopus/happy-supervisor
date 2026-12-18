@@ -207,8 +207,57 @@ mod openh264_encoder {
     }
 }
 
+/// An access unit in AVCC form (each NAL unit after a 4-byte big-endian length), as VideoToolbox
+/// writes it, in Annex B with `parameter_sets` (SPS, PPS) before an IDR. `None` when a length
+/// runs past the end. The second value says whether it holds an IDR slice.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn avcc_to_annex_b(avcc: &[u8], parameter_sets: &[&[u8]]) -> Option<(Vec<u8>, bool)> {
+    let mut nals = Vec::new();
+    let mut rest = avcc;
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*len) as usize;
+        if len == 0 || len > tail.len() {
+            return None;
+        }
+        nals.push(&tail[..len]);
+        rest = &tail[len..];
+    }
+    let idr = nals.iter().any(|nal| nal[0] & 0x1f == 5);
+    let mut out = Vec::with_capacity(avcc.len() + 64);
+    let sets: &[&[u8]] = if idr { parameter_sets } else { &[] };
+    for nal in sets.iter().chain(nals.iter()) {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Some((out, idr))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avcc_becomes_annex_b_with_parameter_sets_before_an_idr() {
+        let sps: &[u8] = &[0x67, 0x64, 0x00, 0x1f];
+        let pps: &[u8] = &[0x68, 0xee];
+        let idr = [0, 0, 0, 2, 0x06, 0x05, 0, 0, 0, 3, 0x65, 0x88, 0x84];
+        assert_eq!(
+            super::avcc_to_annex_b(&idr, &[sps, pps]),
+            Some((
+                vec![
+                    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x06,
+                    0x05, 0, 0, 0, 1, 0x65, 0x88, 0x84
+                ],
+                true
+            ))
+        );
+        let p = [0, 0, 0, 2, 0x41, 0x9a];
+        assert_eq!(
+            super::avcc_to_annex_b(&p, &[sps, pps]),
+            Some((vec![0, 0, 0, 1, 0x41, 0x9a], false))
+        );
+        assert_eq!(super::avcc_to_annex_b(&[0, 0, 0, 9, 0x41], &[]), None);
+    }
+
     use super::*;
 
     #[test]

@@ -12,8 +12,10 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::link::Outbox;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::protocol::MAX_SCREENS;
+#[cfg(not(target_os = "macos"))]
+use crate::protocol::ScreenInput;
 use crate::protocol::{
-    ScreenId, ScreenInfo, ScreenInput, ScreenRelayParams, ScreenStartParams, ScreenStartResult,
+    ScreenId, ScreenInfo, ScreenRelayParams, ScreenStartParams, ScreenStartResult,
     ScreenStopParams, ScreenViewersParams,
 };
 
@@ -112,6 +114,12 @@ pub fn info() -> ScreenInfo {
         }
     }
 }
+
+/// How a stream ends when its source goes away: the X11 display on Linux, the app on macOS.
+#[cfg(target_os = "linux")]
+const SOURCE_GONE: crate::protocol::ScreenEndReason = crate::protocol::ScreenEndReason::DisplayGone;
+#[cfg(target_os = "macos")]
+const SOURCE_GONE: crate::protocol::ScreenEndReason = crate::protocol::ScreenEndReason::AppQuit;
 
 /// Whether an error means the captured display or app went away.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

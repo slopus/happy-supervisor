@@ -78,6 +78,16 @@ node = [
     "dep:ring",
     "dep:x11rb",
     "dep:openh264",
+    "dep:objc2",
+    "dep:block2",
+    "dep:dispatch2",
+    "dep:objc2-foundation",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-core-media",
+    "dep:objc2-core-video",
+    "dep:objc2-video-toolbox",
+    "dep:objc2-screen-capture-kit",
 ]
 testing = ["node", "dep:axum", "yawc/axum"]
 
@@ -127,6 +137,20 @@ moq-net = { version = "=0.22.3", features = ["async"], optional = true }
 hang = { version = "=0.22.3", features = ["async"], optional = true }
 moq-tokio = { version = "=0.22.3", default-features = false, optional = true }
 ring = { version = "0.17", optional = true }
+
+# Screen streams on macOS (screens.md, The host): ScreenCaptureKit, VideoToolbox and CGEvent,
+# called through objc2 from src/screen/macos.rs alone.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+dispatch2 = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-core-foundation = { version = "0.3", optional = true }
+objc2-core-graphics = { version = "0.3", optional = true }
+objc2-core-media = { version = "0.3", optional = true }
+objc2-core-video = { version = "0.3", optional = true }
+objc2-video-toolbox = { version = "0.3", optional = true }
+objc2-screen-capture-kit = { version = "0.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }

@@ -710,7 +710,7 @@ fn capture_loop(
             },
             Err(err) => {
                 let reason = if super::is_source_gone(&err) {
-                    ScreenEndReason::DisplayGone
+                    super::SOURCE_GONE
                 } else {
                     ScreenEndReason::Error
                 };
@@ -1005,7 +1005,7 @@ fn cursor_loop(
             Ok(sample) => sample,
             Err(err) => {
                 let reason = if super::is_source_gone(&err) {
-                    ScreenEndReason::DisplayGone
+                    super::SOURCE_GONE
                 } else {
                     ScreenEndReason::Error
                 };
@@ -1157,7 +1157,7 @@ fn input_loop(
             && let Err(err) = c.flush()
         {
             let reason = if super::is_source_gone(&err) {
-                ScreenEndReason::DisplayGone
+                super::SOURCE_GONE
             } else {
                 ScreenEndReason::Error
             };

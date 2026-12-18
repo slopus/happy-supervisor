@@ -115,6 +115,56 @@ fn luma_row(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// NV12 (a luma plane, then interleaved Cb Cr at half size, each with its row stride) into
+/// `out`, as ScreenCaptureKit delivers it. Both are video range, so it is a copy.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn nv12_to_i420(
+    luma: &[u8],
+    luma_stride: usize,
+    chroma: &[u8],
+    chroma_stride: usize,
+    width: usize,
+    height: usize,
+    out: &mut I420,
+) {
+    out.reshape(width, height);
+    for (row, dst) in out.y.chunks_exact_mut(width).enumerate() {
+        dst.copy_from_slice(&luma[row * luma_stride..][..width]);
+    }
+    let cw = out.chroma_width();
+    for row in 0..out.chroma_height() {
+        let src = &chroma[row * chroma_stride..][..cw * 2];
+        let (u, v) = (&mut out.u[row * cw..][..cw], &mut out.v[row * cw..][..cw]);
+        for (i, pair) in src.as_chunks::<2>().0.iter().enumerate() {
+            u[i] = pair[0];
+            v[i] = pair[1];
+        }
+    }
+}
+
+/// `frame` into NV12 planes with the given row strides, as VideoToolbox takes it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn i420_to_nv12(
+    frame: &I420,
+    luma: &mut [u8],
+    luma_stride: usize,
+    chroma: &mut [u8],
+    chroma_stride: usize,
+) {
+    let width = frame.width;
+    for (row, src) in frame.y.chunks_exact(width).enumerate() {
+        luma[row * luma_stride..][..width].copy_from_slice(src);
+    }
+    let cw = frame.chroma_width();
+    for row in 0..frame.chroma_height() {
+        let dst = &mut chroma[row * chroma_stride..][..cw * 2];
+        let (u, v) = (&frame.u[row * cw..][..cw], &frame.v[row * cw..][..cw]);
+        for (i, pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [u[i], v[i]];
+        }
+    }
+}
+
 /// `src` scaled into `out` at `width × height` (both even, at most `src`'s size).
 pub fn scale(src: &I420, width: usize, height: usize, out: &mut I420, scratch: &mut I420) {
     if (width, height) == (src.width, src.height) {
@@ -217,6 +267,22 @@ pub fn fit(src_w: usize, src_h: usize, max_w: usize, max_h: usize) -> (usize, us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_round_trips_through_i420() {
+        // 4×2 with padded rows: luma stride 6, chroma stride 6.
+        let luma = [1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0];
+        let chroma = [10, 20, 11, 21, 0, 0];
+        let mut frame = I420::default();
+        nv12_to_i420(&luma, 6, &chroma, 6, 4, 2, &mut frame);
+        assert_eq!(frame.y, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.u, [10, 11]);
+        assert_eq!(frame.v, [20, 21]);
+        let (mut y, mut uv) = ([9u8; 16], [9u8; 8]);
+        i420_to_nv12(&frame, &mut y, 8, &mut uv, 8);
+        assert_eq!(y, [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9]);
+        assert_eq!(uv, [10, 20, 11, 21, 9, 9, 9, 9]);
+    }
 
     fn solid(w: usize, h: usize, bgra: [u8; 4]) -> Vec<u8> {
         bgra.repeat(w * h)

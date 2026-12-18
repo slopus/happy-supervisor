@@ -1,0 +1,667 @@
+//! A screen stream end to end on Linux (screens.md): the real binary against
+//! `testing::ControlPlane`, an `Xvfb` display with an animation, a local `moq-relay`, and a test
+//! viewer that subscribes to the broadcast, opens and decodes its frames, answers its cursor and
+//! pongs, and drives the display with sealed input.
+//!
+//! It needs `Xvfb` and `moq-relay` (`HAPPY_MOQ_RELAY`, or on `PATH`; `cargo install moq-relay
+//! --version 0.22.3`). Without them it says so and passes.
+#![cfg(target_os = "linux")]
+
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use happy_supervisor::protocol::{Event, ScreenEndReason};
+use happy_supervisor::screen::encode::nal_units;
+use happy_supervisor::screen::seal::{Opener, Sealer, input_key, unix_micros};
+use happy_supervisor::screen::wire::{
+    CursorShape, CursorState, Feedback, HostStats, IdrReason, InputBatch, InputEvent, Pong,
+};
+use happy_supervisor::testing::ControlPlane;
+use happy_supervisor::testkit::{cbor, json};
+use serde_json::{Value as Json, json};
+use tokio::process::{Child, Command};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
+
+const BIN: &str = env!("CARGO_BIN_EXE_happy-supervisor");
+const WAIT: Duration = Duration::from_secs(30);
+const PREVIEW: &str = "pv1";
+const VIEWER: &str = "8f14e45fceea167a5a36dedd4bea2543";
+const MEDIA_KEY: [u8; 32] = [1; 32];
+const CONTROL_KEY: [u8; 32] = [2; 32];
+
+fn which(binary: &str) -> Option<String> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|dir| Path::new(dir).join(binary))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+fn free_port() -> u16 {
+    for _ in 0..50 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port free for both TCP and UDP");
+}
+
+/// `Xvfb` on a free display, 1280×720.
+struct Display {
+    child: Child,
+    name: String,
+}
+
+impl Display {
+    async fn start(xvfb: &str) -> Display {
+        let number = (100..200)
+            .find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+            .unwrap();
+        let name = format!(":{number}");
+        let child = Command::new(xvfb)
+            .args([
+                name.as_str(),
+                "-screen",
+                "0",
+                "1280x720x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if x11rb::connect(Some(&name)).is_ok() {
+                return Display { child, name };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("Xvfb never listened on {name}");
+    }
+}
+
+/// Draws a moving box over the whole screen at 60 Hz until `stop`.
+fn animate(display: String, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (conn, screen) = x11rb::connect(Some(&display)).unwrap();
+        let screen = conn.setup().roots[screen].clone();
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            screen.root_depth,
+            window,
+            screen.root,
+            0,
+            0,
+            screen.width_in_pixels,
+            screen.height_in_pixels,
+            0,
+            xproto::WindowClass::INPUT_OUTPUT,
+            0,
+            &xproto::CreateWindowAux::new()
+                .background_pixel(0x203040)
+                .event_mask(xproto::EventMask::KEY_PRESS),
+        )
+        .unwrap();
+        conn.map_window(window).unwrap();
+        let gc = conn.generate_id().unwrap();
+        conn.create_gc(gc, window, &xproto::CreateGCAux::new())
+            .unwrap();
+        let mut frame = 0u32;
+        while !stop.load(Ordering::Relaxed) {
+            let x = (frame * 8 % 1100) as i16;
+            let color = 0x00ff_0000u32.rotate_right(frame % 24);
+            let _ = conn.change_gc(gc, &xproto::ChangeGCAux::new().foreground(0x203040));
+            let _ = conn.poly_fill_rectangle(
+                window,
+                gc,
+                &[xproto::Rectangle {
+                    x: x.saturating_sub(8),
+                    y: 200,
+                    width: 8,
+                    height: 160,
+                }],
+            );
+            let _ = conn.change_gc(gc, &xproto::ChangeGCAux::new().foreground(color | 0x40));
+            let _ = conn.poly_fill_rectangle(
+                window,
+                gc,
+                &[xproto::Rectangle {
+                    x,
+                    y: 200,
+                    width: 160,
+                    height: 160,
+                }],
+            );
+            let _ = conn.flush();
+            frame += 1;
+            std::thread::sleep(Duration::from_micros(16_667));
+        }
+    })
+}
+
+/// A `moq-relay` admitting anyone, its certificate fetched over HTTP.
+struct Relay {
+    child: Child,
+    url: String,
+}
+
+impl Relay {
+    async fn start(binary: &str) -> Relay {
+        let port = free_port();
+        let listen = format!("127.0.0.1:{port}");
+        let child = Command::new(binary)
+            .args(["--listen", &listen, "--web-http-listen", &listen])
+            .args(["--listen-tls-generate", "localhost"])
+            .args(["--auth-public", ""])
+            .args(["--log-level", "warn"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Relay {
+                    child,
+                    url: format!("http://127.0.0.1:{port}/"),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the relay never listened");
+    }
+}
+
+/// A joined node running `happy-supervisor run`.
+struct Node {
+    cp: ControlPlane,
+    dir: tempfile::TempDir,
+    _child: Child,
+    seen: Vec<Event>,
+}
+
+impl Node {
+    async fn start() -> Node {
+        let cp = ControlPlane::start().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let joined = Command::new(BIN)
+            .args(["join", "--url", &cp.join_url()])
+            .env("HAPPY_JOIN_TOKEN", cp.issue_join_token())
+            .args(["--name", "screen-node", "--state-dir"])
+            .arg(&state)
+            .output()
+            .await
+            .unwrap();
+        assert!(joined.status.success(), "join failed: {joined:?}");
+        let log = std::fs::File::create(dir.path().join("run.log")).unwrap();
+        let child = Command::new(BIN)
+            .arg("run")
+            .arg("--state-dir")
+            .arg(&state)
+            .env_remove("DISPLAY")
+            .env("RUST_LOG", "happy_supervisor=debug")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut node = Node {
+            cp,
+            dir,
+            _child: child,
+            seen: Vec::new(),
+        };
+        node.event(|e| matches!(e, Event::NodeReady(_))).await;
+        node
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("run.log")).unwrap_or_default()
+    }
+
+    async fn call(&self, kind: &str, body: Json) -> Result<Json, happy_supervisor::Error> {
+        let reply = tokio::time::timeout(WAIT, self.cp.command(kind, cbor(body)))
+            .await
+            .unwrap_or_else(|_| panic!("no reply to {kind}; node log:\n{}", self.log()));
+        reply.map(json)
+    }
+
+    async fn event(&mut self, wanted: impl Fn(&Event) -> bool) -> Event {
+        if let Some(at) = self.seen.iter().position(&wanted) {
+            return self.seen.remove(at);
+        }
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let event = tokio::time::timeout_at(deadline, self.cp.next_event())
+                .await
+                .unwrap_or_else(|_| panic!("no such event; node log:\n{}", self.log()))
+                .unwrap();
+            if wanted(&event) {
+                return event;
+            }
+            self.seen.push(event);
+        }
+    }
+}
+
+fn hex_key(key: &[u8; 32]) -> String {
+    format!(
+        "h'{}'",
+        key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+fn now_ms() -> u64 {
+    unix_micros() / 1000
+}
+
+/// The test viewer's relay session: it follows the host broadcast and publishes its own.
+struct Viewer {
+    _connection: moq_tokio::Connection,
+    host: moq_net::broadcast::Consumer,
+    route: moq_net::origin::Route,
+    input: (moq_net::track::Producer, Sealer),
+    ping: (moq_net::track::Producer, Sealer),
+    feedback: (moq_net::track::Producer, Sealer),
+    seq: u64,
+}
+
+fn moq_frame(timestamp_us: u64, object: bytes::Bytes) -> moq_net::frame::Frame {
+    moq_net::frame::Frame::new(
+        moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+        object,
+    )
+}
+
+fn send_one(track: &mut (moq_net::track::Producer, Sealer), plain: &[u8]) {
+    let now = viewer_clock();
+    let object = track.1.object(now, plain);
+    let group = track.0.append_group(moq_frame(now, object)).unwrap();
+    group.finish().unwrap();
+}
+
+/// The viewer's own clock, µs.
+fn viewer_clock() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64 + 5_000_000
+}
+
+impl Viewer {
+    async fn connect(url: &str) -> Viewer {
+        let broadcast = format!("streams/{PREVIEW}");
+        let publish = moq_tokio::origin::spawn();
+        let route = publish
+            .route(
+                format!("{broadcast}/v/{VIEWER}").as_str(),
+                moq_net::origin::RouteOptions::default(),
+            )
+            .unwrap();
+        let track = |name: &str| {
+            route
+                .broadcast()
+                .create_track(name, hang::container::track_info(90))
+                .unwrap()
+        };
+        let input_key = input_key(&CONTROL_KEY, VIEWER);
+        let input = (track("input"), Sealer::now(&input_key, VIEWER, "input"));
+        let ping = (track("ping"), Sealer::now(&MEDIA_KEY, VIEWER, "ping"));
+        let feedback = (
+            track("feedback"),
+            Sealer::now(&MEDIA_KEY, VIEWER, "feedback"),
+        );
+
+        let subscribe = moq_tokio::origin::spawn();
+        let prefix = moq_net::path::Prefix::try_from(broadcast.as_str()).unwrap();
+        let subscribed = subscribe
+            .scope(moq_net::Path::empty(), &prefix.into())
+            .unwrap();
+        let mut config = moq_tokio::connect::Config::default();
+        config.version = vec!["moq-transport-18".parse().unwrap()];
+        let client = config
+            .init(Default::default())
+            .unwrap()
+            .with_publisher(&publish)
+            .with_subscriber(subscribed.clone());
+        let connection = client.connect(url::Url::parse(url).unwrap()).await.unwrap();
+        let mut following = subscribed
+            .consume()
+            .follow(broadcast.as_str(), None)
+            .unwrap();
+        let host = tokio::time::timeout(WAIT, following.available())
+            .await
+            .expect("the host broadcast never appeared")
+            .unwrap()
+            .unwrap();
+        Viewer {
+            _connection: connection,
+            host,
+            route,
+            input,
+            ping,
+            feedback,
+            seq: 0,
+        }
+    }
+
+    fn send_input(&mut self, events: Vec<InputEvent>) {
+        let batch = InputBatch {
+            seq: self.seq,
+            viewer_time: viewer_clock(),
+            events,
+        };
+        self.seq += 1;
+        send_one(&mut self.input, &batch.encode());
+    }
+
+    /// Subscribes to a host track from the live edge, every group.
+    async fn subscribe(&self, name: &str) -> moq_net::track::Subscriber {
+        let track = self.host.track(name).unwrap();
+        let subscription =
+            moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+                moq_net::track::Start::Live {
+                    min: Some(Duration::ZERO),
+                    max: None,
+                },
+            )]);
+        tokio::time::timeout(WAIT, track.subscribe(subscription))
+            .await
+            .unwrap_or_else(|_| panic!("no subscription to {name}"))
+            .unwrap()
+    }
+}
+
+/// The next object of a track, as `(container timestamp, plain payload, first of its group)`.
+async fn next_object(
+    subscriber: &mut moq_net::track::Subscriber,
+    group: &mut Option<moq_net::group::Consumer>,
+    opener: &Opener,
+) -> (u64, Vec<u8>, bool) {
+    let mut first = false;
+    loop {
+        if let Some(current) = group.as_mut()
+            && let Some(frame) = tokio::time::timeout(WAIT, current.read_frame())
+                .await
+                .expect("a group stalled")
+                .unwrap()
+        {
+            let (timestamp, _, plain) = opener
+                .open_object(&frame.payload)
+                .expect("a host object does not open with the media key");
+            return (timestamp, plain, first);
+        }
+        *group = Some(
+            tokio::time::timeout(WAIT, subscriber.recv_group())
+                .await
+                .expect("no group")
+                .unwrap()
+                .expect("the track ended"),
+        );
+        first = true;
+    }
+}
+
+fn percentile(values: &mut [f64], q: f64) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[((values.len() - 1) as f64 * q).round() as usize]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_display_streams_to_a_viewer_through_the_relay() {
+    let (Some(xvfb), Some(relay_bin)) = (
+        which("Xvfb"),
+        std::env::var("HAPPY_MOQ_RELAY")
+            .ok()
+            .or_else(|| which("moq-relay")),
+    ) else {
+        eprintln!("skipped: needs Xvfb and moq-relay (HAPPY_MOQ_RELAY)");
+        return;
+    };
+    let display = Display::start(&xvfb).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let animation = animate(display.name.clone(), stop.clone());
+    let relay = Relay::start(&relay_bin).await;
+    let mut node = Node::start().await;
+
+    let info = node.call("node.info", json!({})).await.unwrap();
+    assert_eq!(info["screen"]["capture"], true);
+    assert_eq!(info["screen"]["sources"], json!(["x11"]));
+
+    let start = json!({
+        "streamId": PREVIEW, "source": { "display": display.name }, "maxFps": 60,
+        "relay": { "url": relay.url, "protocols": ["moq-transport-18"], "expiresAt": now_ms() + 600_000 },
+        "broadcast": format!("streams/{PREVIEW}"), "mediaKey": hex_key(&MEDIA_KEY),
+        "controlKey": hex_key(&CONTROL_KEY), "sender": PREVIEW
+    });
+    let started = node.call("screen.start", start.clone()).await;
+    let started = started.unwrap_or_else(|e| panic!("screen.start: {e}; log:\n{}", node.log()));
+    assert_eq!(
+        started,
+        json!({ "width": 1280, "height": 720, "source": { "display": display.name }, "audio": false,
+                "input": { "keyboard": true, "mouse": true, "gamepad": false } })
+    );
+    let again = node.call("screen.start", start).await.unwrap_err();
+    assert_eq!(again.kind, happy_supervisor::ErrorKind::AlreadyExists);
+    node.call(
+        "screen.viewers",
+        json!({ "streamId": PREVIEW, "set": [
+            { "viewerId": VIEWER, "control": true, "expiresAt": now_ms() + 600_000 } ] }),
+    )
+    .await
+    .unwrap();
+
+    let mut viewer = Viewer::connect(&relay.url).await;
+
+    // The catalog: plaintext, H.264 in band, sealed renditions.
+    let catalog = viewer.host.track("catalog.json").unwrap();
+    let mut catalog = tokio::time::timeout(WAIT, catalog.subscribe(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut group = catalog.recv_group().await.unwrap().unwrap();
+    let catalog: Json =
+        serde_json::from_slice(&group.read_frame().await.unwrap().unwrap().payload).unwrap();
+    eprintln!("catalog: {catalog}");
+    assert_eq!(catalog["happyStream"], 1);
+    let renditions = catalog["video"]["renditions"].as_object().unwrap();
+    assert_eq!(
+        renditions.keys().collect::<Vec<_>>(),
+        ["video/0", "video/2"],
+        "1280×720 has no separate 720p layer"
+    );
+    let top = &renditions["video/0"];
+    assert_eq!(top["encryption"], "happy-calls-frame-v1");
+    assert_eq!(
+        (top["codedWidth"].as_u64(), top["codedHeight"].as_u64()),
+        (Some(1280), Some(720))
+    );
+    assert!(
+        top["codec"].as_str().unwrap().starts_with("avc3.42"),
+        "{top}"
+    );
+
+    // Video: subscribe, ask for an IDR, read two seconds of frames.
+    let mut video = viewer.subscribe("video/0").await;
+    send_one(
+        &mut viewer.feedback,
+        &serde_json::to_vec(&Feedback::Idr {
+            layer: 0,
+            reason: IdrReason::Join,
+        })
+        .unwrap(),
+    );
+    let opener = Opener::new(&MEDIA_KEY, PREVIEW, "video/0");
+    let mut decoder = openh264::decoder::Decoder::new().unwrap();
+    let mut group = None;
+    let mut arrivals: Vec<(u64, u64)> = Vec::new();
+    let mut last_ts = 0;
+    let mut decoded = 0;
+    let mut idrs = 0;
+    let started_at = Instant::now();
+    while started_at.elapsed() < Duration::from_secs(4) {
+        let (timestamp, unit, new_group) = next_object(&mut video, &mut group, &opener).await;
+        let arrived = viewer_clock();
+        let types: Vec<u8> = nal_units(&unit).map(|n| n[0] & 0x1f).collect();
+        if new_group {
+            assert_eq!(&types[..2], &[7, 8], "a group starts with SPS, PPS");
+            assert!(types.contains(&5), "a group starts at an IDR: {types:?}");
+            idrs += 1;
+        } else {
+            assert!(
+                types.iter().all(|&t| t == 1),
+                "P slices within a group: {types:?}"
+            );
+        }
+        assert!(timestamp > last_ts, "timestamps go up");
+        last_ts = timestamp;
+        arrivals.push((timestamp, arrived));
+        if let Ok(Some(picture)) = decoder.decode(&unit) {
+            use openh264::formats::YUVSource as _;
+            assert_eq!(picture.dimensions(), (1280, 720));
+            decoded += 1;
+        }
+    }
+    let fps = arrivals.len() as f64 / 4.0;
+    eprintln!(
+        "video/0: {} frames in 4 s ({fps:.1} fps), {decoded} decoded, {idrs} groups",
+        arrivals.len()
+    );
+    // The animation runs at 60 fps; an unoptimized build converts too slowly to keep up.
+    let floor = if cfg!(debug_assertions) { 15.0 } else { 40.0 };
+    assert!(fps > floor, "the animation runs at 60 fps: {fps}");
+    assert!(decoded + 2 >= arrivals.len(), "frames decode");
+
+    // Clock sync: ping, and the pong comes back on the host broadcast.
+    let mut pongs = viewer.subscribe("pong").await;
+    let pong_opener = Opener::new(&MEDIA_KEY, PREVIEW, "pong");
+    let mut offsets = Vec::new();
+    let mut pong_group = None;
+    for _ in 0..10 {
+        let t0 = viewer_clock();
+        send_one(&mut viewer.ping, &t0.to_le_bytes());
+        let (_, plain, _) = next_object(&mut pongs, &mut pong_group, &pong_opener).await;
+        let t1 = viewer_clock();
+        let pong = Pong::decode(&plain).unwrap();
+        assert_eq!(pong.viewer_t0, t0);
+        let rtt = (t1 - t0) - (pong.host_send - pong.host_recv);
+        let offset =
+            ((pong.host_recv as i64 - t0 as i64) + (pong.host_send as i64 - t1 as i64)) / 2;
+        offsets.push((rtt, offset));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (rtt, offset) = *offsets.iter().min_by_key(|(rtt, _)| *rtt).unwrap();
+    eprintln!("clock: rtt {rtt} µs, host − viewer {offset} µs");
+
+    // Capture → viewer, through encode, sealing, the relay and opening.
+    let mut latency: Vec<f64> = arrivals
+        .iter()
+        .map(|(ts, arrived)| (*arrived as i64 + offset - *ts as i64) as f64 / 1000.0)
+        .collect();
+    let (p50, p95) = (
+        percentile(&mut latency, 0.5),
+        percentile(&mut latency, 0.95),
+    );
+    eprintln!("capture→viewer: p50 {p50:.2} ms, p95 {p95:.2} ms");
+
+    // The cursor, its shape, then input: a move lands on the display.
+    let mut cursor = viewer.subscribe("cursor").await;
+    let cursor_opener = Opener::new(&MEDIA_KEY, PREVIEW, "cursor");
+    viewer.send_input(vec![InputEvent::MoveAbs { x: 32768, y: 16384 }]);
+    let (conn, screen) = x11rb::connect(Some(&display.name)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let pointer = conn.query_pointer(root).unwrap().reply().unwrap();
+        if (pointer.root_x, pointer.root_y) == (640, 180) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pointer never moved: at ({}, {}); log:\n{}",
+            pointer.root_x,
+            pointer.root_y,
+            node.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut cursor_group = None;
+    let deadline = Instant::now() + WAIT;
+    let state = loop {
+        let (_, plain, _) = next_object(&mut cursor, &mut cursor_group, &cursor_opener).await;
+        let state = CursorState::decode(&plain).unwrap();
+        // (640, 180) of 1280×720, to the nearest 1/65535.
+        if (state.x, state.y) == (32793, 16407) {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the cursor never followed: {state:?}"
+        );
+    };
+    assert!(state.visible);
+    assert_ne!(state.shape_id, 0);
+    let mut shapes = viewer.subscribe("cursor.shapes").await;
+    let shapes_opener = Opener::new(&MEDIA_KEY, PREVIEW, "cursor.shapes");
+    let mut shapes_group = None;
+    let (_, plain, _) = next_object(&mut shapes, &mut shapes_group, &shapes_opener).await;
+    let shape = CursorShape::decode(&plain).unwrap();
+    assert_eq!(shape.id, state.shape_id, "the shape in use comes first");
+    assert!(shape.width > 0 && shape.height > 0);
+
+    // Stats, from the host each second.
+    let mut stats = viewer.subscribe("stats").await;
+    let stats_opener = Opener::new(&MEDIA_KEY, PREVIEW, "stats");
+    let mut stats_group = None;
+    let (_, plain, _) = next_object(&mut stats, &mut stats_group, &stats_opener).await;
+    let host: HostStats = serde_json::from_slice(&plain).unwrap();
+    eprintln!("host stats: {}", serde_json::to_string(&host).unwrap());
+    assert!(host.layers.iter().any(|l| l.layer == 0 && l.active));
+
+    // screen.stats every 10 s, with capture→publish percentiles.
+    let event = node.event(|e| matches!(e, Event::ScreenStats(_))).await;
+    let Event::ScreenStats(stats) = event else {
+        unreachable!()
+    };
+    eprintln!(
+        "screen.stats: capture {:?} convert {:?} encode {:?} capture→publish {:?}",
+        stats.capture_ms, stats.convert_ms, stats.encode_ms, stats.publish_ms
+    );
+    assert_eq!(stats.viewers, 1);
+    assert!(stats.publish_ms.p50 > 0.0);
+
+    // Leaving the allow-list releases input; stopping ends the stream.
+    node.call("screen.viewers", json!({ "streamId": PREVIEW, "set": [] }))
+        .await
+        .unwrap();
+    node.call("screen.stop", json!({ "streamId": PREVIEW }))
+        .await
+        .unwrap();
+    let ended = node.event(|e| matches!(e, Event::ScreenEnded(_))).await;
+    let Event::ScreenEnded(ended) = ended else {
+        unreachable!()
+    };
+    assert_eq!(ended.reason, ScreenEndReason::Stopped);
+    let gone = node
+        .call("screen.stop", json!({ "streamId": PREVIEW }))
+        .await;
+    assert_eq!(
+        gone.unwrap_err().kind,
+        happy_supervisor::ErrorKind::NotFound
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = animation.join();
+    drop(viewer.route);
+    drop((display.child, relay.child));
+}

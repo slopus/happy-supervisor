@@ -344,7 +344,9 @@ session has been up for 30 s, the stream ends with `relay_failed`.
 * **macOS.** ScreenCaptureKit: an `SCStream` of one app's windows (by bundle ID; never the
   whole desktop), `queueDepth` 3, `minimumFrameInterval` 1/`maxFps`, `showsCursor = false`,
   NV12 straight into VideoToolbox (`RealTime`, no frame reordering, low-latency rate control,
-  IDR forced per frame when asked). The cursor is read from the system and reported like X11's.
+  IDR forced per frame when asked). The cursor's position is read from the system and reported
+  like X11's; its shape is a drawn arrow at the display's scale (the system's cursor images need
+  AppKit), and it is never reported hidden or captured. Every new frame counts as whole damage.
   Input goes through `CGEventPost`, which needs Accessibility; NodeInfo reports whether it is
   granted. The app quitting ends the stream with `app_quit`.
 * **Windows** answers `screen.start` with `not_supported`.

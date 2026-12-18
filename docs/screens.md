@@ -335,8 +335,8 @@ session has been up for 30 s, the stream ends with `relay_failed`.
   from XFIXES (`GetCursorImage` and cursor notify), with an active pointer grab or a hidden
   cursor reported as `captured`. BGRA is converted to I420 and scaled once per layer (box filter
   down, bilinear otherwise). openh264, built from source and linked statically, encodes for
-  now. Audio is not published yet: the PCM path waits for the safe-Rust Opus encoder
-  (`happy-opus`), and the catalog has no `audio` rendition until it lands.
+  now. Audio is encoded by `happy-opus`, a CELT-only Opus encoder in safe Rust
+  (`crates/happy-opus`): one fullband stereo packet per 10 ms, 128 kbit/s constrained VBR.
   Input goes through XTEST: HID usage → keysym → the display's keycode, a spare keycode
   remapped for keysyms with none, buttons 4 to 7 for the wheel. Gamepads are uinput devices when
   `/dev/uinput` is writable; otherwise NodeInfo says gamepads are unavailable. A display that

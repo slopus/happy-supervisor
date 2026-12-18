@@ -189,6 +189,11 @@ fn socket_path() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
+/// Whether a sound server's socket is there to record from; nothing is opened.
+pub fn available() -> bool {
+    socket_path().is_some()
+}
+
 /// The auth cookie, or zeros: a server on the same account accepts the peer's credentials.
 fn cookie() -> [u8; COOKIE_LEN] {
     let mut paths = Vec::new();

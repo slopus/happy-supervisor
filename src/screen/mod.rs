@@ -69,6 +69,7 @@ pub fn info() -> ScreenInfo {
     #[cfg(target_os = "linux")]
     {
         let gamepad = linux::gamepads_available();
+        let audio = pulse::available();
         ScreenInfo {
             capture: true,
             sources: vec![crate::protocol::ScreenSourceKind::X11],
@@ -78,17 +79,18 @@ pub fn info() -> ScreenInfo {
                 mouse: true,
                 gamepad,
             },
-            audio: false,
+            audio,
             reason: Some(
                 [
                     (!gamepad).then_some("gamepads need a writable /dev/uinput"),
-                    Some("audio waits for the Opus encoder"),
+                    (!audio).then_some("no PulseAudio or PipeWire server to record"),
                 ]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("; "),
-            ),
+            )
+            .filter(|reason| !reason.is_empty()),
         }
     }
     #[cfg(target_os = "macos")]
@@ -156,14 +158,31 @@ fn new_encoder(
     }
 }
 
-/// The Opus encoder of a stream's audio (screens.md, Audio), or `None` while there is none:
-/// then no audio is captured and the catalog has no audio rendition. The safe-Rust happy-opus
-/// plugs in here:
-/// `happy_opus::Encoder::new(happy_opus::Config { sample_rate: 48_000, channels: 2, frame_ms: 10,
-/// bitrate: 128_000 })`, its `encode_float` behind [`platform::AudioEncoder`].
+/// The Opus encoder of a stream's audio (screens.md, Audio): happy-opus, 48 kHz stereo, 10 ms
+/// frames, 128 kbit/s constrained VBR. `None` only if it refuses that configuration; then no
+/// audio is captured and the catalog has no audio rendition.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn new_audio_encoder() -> Option<Box<dyn platform::AudioEncoder>> {
-    None
+    match happy_opus::Encoder::new(happy_opus::Config::default()) {
+        Ok(encoder) => Some(Box::new(Opus(encoder))),
+        Err(err) => {
+            tracing::warn!("screen audio is off: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Opus(happy_opus::Encoder);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl platform::AudioEncoder for Opus {
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<()> {
+        self.0
+            .encode_float(pcm, out)
+            .map(drop)
+            .map_err(|e| Error::new(ErrorKind::Io, format!("Opus: {e}")))
+    }
 }
 
 /// The node's screen streams.

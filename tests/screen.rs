@@ -191,7 +191,8 @@ struct Node {
 }
 
 impl Node {
-    async fn start() -> Node {
+    /// A node whose sound server is `pulse`, or none it can reach.
+    async fn start(pulse: Option<&Path>) -> Node {
         let cp = ControlPlane::start().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -210,6 +211,13 @@ impl Node {
             .arg("--state-dir")
             .arg(&state)
             .env_remove("DISPLAY")
+            .env(
+                "PULSE_SERVER",
+                match pulse {
+                    Some(socket) => format!("unix:{}", socket.display()),
+                    None => "unix:/nonexistent/pulse/native".into(),
+                },
+            )
             .env("RUST_LOG", "happy_supervisor=debug")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -432,11 +440,15 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let stop = Arc::new(AtomicBool::new(false));
     let animation = animate(display.name.clone(), stop.clone());
     let relay = Relay::start(&relay_bin).await;
-    let mut node = Node::start().await;
+    // A sound server playing a 1 kHz sine, when pulseaudio is installed.
+    let pulse = which("pulseaudio").map(|binary| Pulse::start(&binary));
+    let audio = pulse.is_some();
+    let mut node = Node::start(pulse.as_ref().map(|p| p.dir.join("native")).as_deref()).await;
 
     let info = node.call("node.info", json!({})).await.unwrap();
     assert_eq!(info["screen"]["capture"], true);
     assert_eq!(info["screen"]["sources"], json!(["x11"]));
+    assert_eq!(info["screen"]["audio"], true, "PULSE_SERVER names a socket");
 
     let start = json!({
         "streamId": PREVIEW, "source": { "display": display.name }, "maxFps": 60,
@@ -448,7 +460,7 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let started = started.unwrap_or_else(|e| panic!("screen.start: {e}; log:\n{}", node.log()));
     assert_eq!(
         started,
-        json!({ "width": 1280, "height": 720, "source": { "display": display.name }, "audio": false,
+        json!({ "width": 1280, "height": 720, "source": { "display": display.name }, "audio": audio,
                 "input": { "keyboard": true, "mouse": true, "gamepad": false } })
     );
     let again = node.call("screen.start", start).await.unwrap_err();
@@ -573,6 +585,45 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
         percentile(&mut latency, 0.95),
     );
     eprintln!("capture→viewer: p50 {p50:.2} ms, p95 {p95:.2} ms");
+
+    // Audio: Opus of the sink's monitor, 10 ms a packet, five to a group.
+    if audio {
+        assert_eq!(
+            catalog["audio"]["renditions"]["audio"],
+            json!({ "codec": "opus", "sampleRate": 48000, "numberOfChannels": 2,
+                    "bitrate": 128000, "container": { "kind": "legacy" },
+                    "encryption": "happy-calls-frame-v1" })
+        );
+        let mut track = viewer.subscribe("audio").await;
+        let opener = Opener::new(&MEDIA_KEY, PREVIEW, "audio");
+        let mut decoder = happy_opus::Decoder::new(2).unwrap();
+        let (mut group, mut stamps, mut firsts, mut left) = (None, Vec::new(), 0, Vec::new());
+        let mut pcm = Vec::new();
+        while stamps.len() < 100 {
+            let (at, packet, first) = next_object(&mut track, &mut group, &opener).await;
+            firsts += usize::from(first);
+            stamps.push(at);
+            pcm.clear();
+            assert_eq!(decoder.decode_float(Some(&packet), &mut pcm).unwrap(), 480);
+            left.extend(pcm.iter().step_by(2).copied());
+        }
+        let tail = &left[left.len() - 24_000..];
+        let crossings = tail
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        eprintln!("audio: {crossings} zero crossings in 0.5 s, {firsts} groups in 1 s");
+        assert!(
+            (990..=1010).contains(&crossings),
+            "a 1 kHz sine: {crossings}"
+        );
+        assert!((19..=22).contains(&firsts), "a group every 50 ms: {firsts}");
+        let gaps: Vec<u64> = stamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().filter(|&&g| g == 10_000).count() >= 90,
+            "10 ms apart: {gaps:?}"
+        );
+    }
 
     // The cursor, its shape, then input: a move lands on the display.
     let mut cursor = viewer.subscribe("cursor").await;

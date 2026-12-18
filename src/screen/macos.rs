@@ -104,9 +104,6 @@ pub fn info() -> ScreenInfo {
         (!capture).then_some("Screen Recording is not granted"),
         (!control).then_some("input needs Accessibility"),
         Some("gamepads are not supported on macOS"),
-        super::new_audio_encoder()
-            .is_none()
-            .then_some("audio waits for the Opus encoder"),
     ];
     ScreenInfo {
         capture,
@@ -117,7 +114,7 @@ pub fn info() -> ScreenInfo {
             mouse: control,
             gamepad: false,
         },
-        audio: super::new_audio_encoder().is_some(),
+        audio: true,
         reason: Some(reasons.into_iter().flatten().collect::<Vec<_>>().join("; ")),
     }
 }

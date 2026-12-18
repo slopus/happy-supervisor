@@ -224,7 +224,7 @@ screens. Its fields travel as text (api.md, Key registry).
 | `sources` | array of `"x11"` \| `"sck"` | What it captures from: X11 displays (Linux) or ScreenCaptureKit apps (macOS). |
 | `encoder` | `"openh264"` \| `"vaapi"` \| `"videotoolbox"` \| null | The H.264 encoder. Absent without capture. |
 | `input` | `{ keyboard, mouse, gamepad }` of booleans | Which input it applies. Linux: keyboard and mouse through XTEST (true when the binary has it; a display without XTEST then fails at `screen.start`), gamepads when `/dev/uinput` is writable. macOS: all three need Accessibility to be granted. |
-| `audio` | boolean | Whether it can capture audio: on Linux a PulseAudio or PipeWire server it reaches, on macOS always (from the captured app). False everywhere until the Opus encoder lands; `reason` then says `"audio waits for the Opus encoder"`. |
+| `audio` | boolean | Whether it can capture audio: on Linux a PulseAudio or PipeWire server it reaches, on macOS always (from the captured app). Audio is Opus from happy-opus (safe Rust). |
 | `reason` | string \| null | Why something above is false, when it is. On Windows: `"screen streaming is not supported on Windows yet"`. |
 
 The probe never opens a display or asks for a permission, so it stays fast and silent: whether a

@@ -207,6 +207,29 @@ signed-in user, linked to several control planes. It is absent on any other node
 as that user, so raw `fs.read` and `exec.start` reach the user's own files and programs. Newer
 than the key registry, so it travels as text.
 
+### `screen`
+
+What screen streaming this node can do (api.md, Screens; screens.md). Absent on a node older than
+screens. Its fields travel as text (api.md, Key registry).
+
+```json
+{ "capture": true, "sources": ["x11"], "encoder": "openh264",
+  "input": { "keyboard": true, "mouse": true, "gamepad": false }, "audio": true,
+  "reason": "gamepads need a writable /dev/uinput" }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `capture` | boolean | Whether `screen.start` can capture anything here. |
+| `sources` | array of `"x11"` \| `"sck"` | What it captures from: X11 displays (Linux) or ScreenCaptureKit apps (macOS). |
+| `encoder` | `"openh264"` \| `"vaapi"` \| `"videotoolbox"` \| null | The H.264 encoder. Absent without capture. |
+| `input` | `{ keyboard, mouse, gamepad }` of booleans | Which input it applies. Linux: keyboard and mouse through XTEST (true when the binary has it; a display without XTEST then fails at `screen.start`), gamepads when `/dev/uinput` is writable. macOS: all three need Accessibility to be granted. |
+| `audio` | boolean | Whether it can capture audio: on Linux a PulseAudio or PipeWire server it reaches, on macOS always (from the captured app). |
+| `reason` | string \| null | Why something above is false, when it is. On Windows: `"screen streaming is not supported on Windows yet"`. |
+
+The probe never opens a display or asks for a permission, so it stays fast and silent: whether a
+display exists is `screen.start`'s question (`not_found`).
+
 ### `collectedAtMs`
 
 Unix epoch milliseconds when the collection finished.

@@ -36,8 +36,8 @@ use crate::protocol::{
     DROPPABLE_QUEUE_BYTES, Event, ExecExit, ExecId, ExecOutput, ExecSummary, ExecTimedOut,
     ExitStatus, Frame, Hello, MAX_MESSAGE_BYTES, MAX_PART_BYTES, MAX_PARTIAL_BYTES, MsgId,
     NetBindDenied, NetDenied, NodeInfo, NodeReady, Outcome, Part, ProxyMessage, REPLY_KIND,
-    RETAINED_QUEUE_BYTES, Reply, SessionId, Stream, TcpMessage, TimeoutAction, True, WatchEvent,
-    WatchEventBody, WatchId, Welcome,
+    RETAINED_QUEUE_BYTES, Reply, ScreenEnded, ScreenStats, SessionId, Stream, TcpMessage,
+    TimeoutAction, True, WatchEvent, WatchEventBody, WatchId, Welcome,
 };
 use crate::wire::{Value, from_cbor, from_value, msg_head, to_cbor, to_value};
 
@@ -142,6 +142,8 @@ pub enum Lane {
     Exec(String),
     Watch(String),
     Stream(Uuid),
+    /// `screen:<streamId>`: every `screen.*` message of one screen stream.
+    Screen(String),
     /// A lane of its own: `msg:<id>` for a command without an entity, `reply:<commandId>` for
     /// its reply.
     Own,
@@ -154,6 +156,7 @@ impl std::fmt::Display for Lane {
             Lane::Exec(id) => write!(f, "exec:{id}"),
             Lane::Watch(id) => write!(f, "watch:{id}"),
             Lane::Stream(id) => write!(f, "stream:{id}"),
+            Lane::Screen(id) => write!(f, "screen:{id}"),
             Lane::Own => f.write_str("own"),
         }
     }
@@ -177,6 +180,10 @@ pub fn lane_of(kind: &str, body: &Value) -> Lane {
         },
         "watch" => match field("watchId") {
             Some(Value::Text(id)) => Lane::Watch(id.clone()),
+            _ => Lane::Own,
+        },
+        "screen" => match field("streamId") {
+            Some(Value::Text(id)) => Lane::Screen(id.clone()),
             _ => Lane::Own,
         },
         "proxy" | "tcp" => match field("streamId") {
@@ -829,6 +836,28 @@ impl Outbox {
         let mut s = self.lock();
         if !s.overflowed.contains(&watch_id) {
             s.overflow(watch_id);
+        }
+    }
+
+    /// Queues a `screen.ended` in its stream's lane, never dropped.
+    pub fn screen_ended(&self, event: ScreenEnded) {
+        let lane = Lane::Screen(event.stream_id.to_string());
+        let body = msg_body("screen.ended", &to_cbor(&event));
+        self.lock().enqueue(lane, body, Class::Retained, None);
+    }
+
+    /// Queues a `screen.stats` in its stream's lane. Droppable: a full budget skips it.
+    pub fn screen_stats(&self, event: ScreenStats) {
+        let mut s = self.lock();
+        let body = to_cbor(&event);
+        if s.fits_droppable("screen.stats", &body) {
+            let lane = Lane::Screen(event.stream_id.to_string());
+            s.enqueue(
+                lane,
+                msg_body("screen.stats", &body),
+                Class::Droppable,
+                None,
+            );
         }
     }
 
@@ -1620,6 +1649,11 @@ mod tests {
                 "stream:0193a3b4-0000-7000-8000-0000000000aa",
             ),
             ("tcp.data", json!({ "streamId": "h'00'" }), "own"),
+            ("screen.start", json!({ "streamId": "pv1" }), "screen:pv1"),
+            ("screen.viewers", json!({ "streamId": "pv1" }), "screen:pv1"),
+            ("screen.ended", json!({ "streamId": "pv1" }), "screen:pv1"),
+            ("screen.stats", json!({ "streamId": "pv1" }), "screen:pv1"),
+            ("screen.stop", json!({}), "own"),
             ("fs.read", json!({ "path": "/a" }), "own"),
             ("fs.write", json!({ "path": "/a" }), "own"),
             ("future.kind", json!({ "execId": "b" }), "own"),

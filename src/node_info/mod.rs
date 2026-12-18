@@ -64,6 +64,7 @@ pub fn collect(
         supervisor_version: crate::VERSION.to_string(),
         boot: crate::boot::status(),
         personal: None,
+        screen: Some(crate::screen::info()),
         os,
         cpu: CpuInfo {
             model: system

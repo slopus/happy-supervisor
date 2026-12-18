@@ -41,6 +41,8 @@ pub mod proxy;
 #[cfg(feature = "node")]
 pub mod sandbox;
 #[cfg(feature = "node")]
+pub mod screen;
+#[cfg(feature = "node")]
 pub mod serve;
 pub mod server;
 #[cfg(feature = "node")]

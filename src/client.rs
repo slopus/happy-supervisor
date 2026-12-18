@@ -321,7 +321,7 @@ async fn serve(node: Arc<Node>, outbox: Outbox, mut messages: mpsc::UnboundedRec
             message = messages.recv() => {
                 let Some(message) = message else { return };
                 let lane = match lane_of(&message.1, &message.2) {
-                    lane @ (Lane::Exec(_) | Lane::Watch(_) | Lane::Stream(_)) => lane,
+                    lane @ (Lane::Exec(_) | Lane::Watch(_) | Lane::Stream(_) | Lane::Screen(_)) => lane,
                     Lane::Control | Lane::Own => {
                         running.push(start(None, message));
                         continue;

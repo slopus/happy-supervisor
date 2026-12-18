@@ -253,6 +253,10 @@ pub enum Event {
     NetBindDenied(NetBindDenied),
     #[serde(rename = "node.boot")]
     NodeBoot(BootStatus),
+    #[serde(rename = "screen.ended")]
+    ScreenEnded(ScreenEnded),
+    #[serde(rename = "screen.stats")]
+    ScreenStats(Box<ScreenStats>),
     /// A `proxy.*` stream message (proxy.md), which carries its own `kind`.
     #[serde(untagged)]
     Proxy(ProxyMessage),
@@ -262,7 +266,7 @@ pub enum Event {
 }
 
 impl Event {
-    pub const KINDS: [&str; 8] = [
+    pub const KINDS: [&str; 10] = [
         "node.ready",
         "node.boot",
         "exec.output",
@@ -271,6 +275,8 @@ impl Event {
         "watch.event",
         "net.denied",
         "net.bindDenied",
+        "screen.ended",
+        "screen.stats",
     ];
 
     /// Parses a received message as an event. `None` for a kind that is not an event.
@@ -326,11 +332,15 @@ pub enum CommandKind {
     FsRename,
     WatchStart,
     WatchStop,
+    ScreenStart,
+    ScreenRelay,
+    ScreenViewers,
+    ScreenStop,
     TcpOpen,
 }
 
 impl CommandKind {
-    pub const ALL: [CommandKind; 20] = [
+    pub const ALL: [CommandKind; 24] = [
         CommandKind::NodeInfo,
         CommandKind::NodeMonitor,
         CommandKind::NodeUpdate,
@@ -350,6 +360,10 @@ impl CommandKind {
         CommandKind::FsRename,
         CommandKind::WatchStart,
         CommandKind::WatchStop,
+        CommandKind::ScreenStart,
+        CommandKind::ScreenRelay,
+        CommandKind::ScreenViewers,
+        CommandKind::ScreenStop,
         CommandKind::TcpOpen,
     ];
 
@@ -374,6 +388,10 @@ impl CommandKind {
             CommandKind::FsRename => "fs.rename",
             CommandKind::WatchStart => "watch.start",
             CommandKind::WatchStop => "watch.stop",
+            CommandKind::ScreenStart => "screen.start",
+            CommandKind::ScreenRelay => "screen.relay",
+            CommandKind::ScreenViewers => "screen.viewers",
+            CommandKind::ScreenStop => "screen.stop",
             CommandKind::TcpOpen => "tcp.open",
         }
     }
@@ -2017,6 +2035,406 @@ pub enum ChangeKind {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Screens (api.md, Screens; screens.md)
+
+id_type!(ScreenId, "streamId");
+
+/// The most screen streams a node runs at once (api.md, Limits).
+pub const MAX_SCREENS: usize = 8;
+/// The most viewers in one `screen.viewers` set.
+pub const MAX_SCREEN_VIEWERS: usize = 256;
+
+/// What a screen stream captures: an X11 display on Linux, one app's windows on macOS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenSource {
+    /// An X11 display name, such as `:99`.
+    Display(String),
+    /// A macOS bundle ID, such as `com.epicgames.UnrealEditor`.
+    App(String),
+}
+
+/// A 32-byte key (`mediaKey`, `controlKey`), a CBOR byte string on the wire. Its `Debug` prints
+/// nothing of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key32(pub [u8; 32]);
+
+impl std::fmt::Debug for Key32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key32(<redacted>)")
+    }
+}
+
+impl Serialize for Key32 {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Key32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let bytes = byte_string(d)?;
+        let len = bytes.len();
+        bytes
+            .try_into()
+            .map(Key32)
+            .map_err(|_| serde::de::Error::custom(format!("a key is 32 bytes, got {len}")))
+    }
+}
+
+/// How to reach the MoQ relay (screens.md, Relay). `url` may hold the token, so `Debug` prints
+/// neither.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayCredentials {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The MoQ versions to offer, in order of preference, such as `moq-transport-18`.
+    pub protocols: Vec<String>,
+    /// When the credentials stop working, Unix milliseconds.
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for RelayCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayCredentials")
+            .field("url", &"<redacted>")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("protocols", &self.protocols)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStartParams {
+    pub stream_id: ScreenId,
+    /// `None` lets the node choose: its own `DISPLAY`, else the lowest-numbered X server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ScreenSource>,
+    /// 1 to 60.
+    pub max_fps: u32,
+    /// Caps `video/0`'s height, 144 to 1440.
+    pub max_height: u32,
+    pub relay: RelayCredentials,
+    /// The host broadcast's path, `streams/<previewId>`.
+    pub broadcast: String,
+    pub media_key: Key32,
+    pub control_key: Key32,
+    /// The sender in each host track's key, the preview ID.
+    pub sender: String,
+}
+
+pub const DEFAULT_SCREEN_FPS: u32 = 60;
+pub const DEFAULT_SCREEN_MAX_HEIGHT: u32 = 1440;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenStartWire {
+    stream_id: ScreenId,
+    #[serde(default)]
+    source: Option<ScreenSource>,
+    #[serde(default)]
+    max_fps: Option<u32>,
+    #[serde(default)]
+    max_height: Option<u32>,
+    relay: RelayCredentials,
+    broadcast: String,
+    media_key: Key32,
+    control_key: Key32,
+    sender: String,
+}
+
+impl<'de> Deserialize<'de> for ScreenStartParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let wire = ScreenStartWire::deserialize(d)?;
+        let bad = |what: String| serde::de::Error::custom(what);
+        let max_fps = wire.max_fps.unwrap_or(DEFAULT_SCREEN_FPS);
+        if !(1..=60).contains(&max_fps) {
+            return Err(bad(format!("maxFps must be 1 to 60, got {max_fps}")));
+        }
+        let max_height = wire.max_height.unwrap_or(DEFAULT_SCREEN_MAX_HEIGHT);
+        if !(144..=1440).contains(&max_height) {
+            return Err(bad(format!(
+                "maxHeight must be 144 to 1440, got {max_height}"
+            )));
+        }
+        match &wire.source {
+            Some(ScreenSource::Display(name)) if !valid_display(name) => {
+                return Err(bad(format!("bad X11 display {name:?}")));
+            }
+            Some(ScreenSource::App(id)) if !valid_bundle_id(id) => {
+                return Err(bad(format!("bad bundle ID {id:?}")));
+            }
+            _ => {}
+        }
+        if !valid_broadcast(&wire.broadcast) {
+            return Err(bad(format!("bad broadcast path {:?}", wire.broadcast)));
+        }
+        if !valid_sender(&wire.sender) {
+            return Err(bad(format!("bad sender {:?}", wire.sender)));
+        }
+        if wire.relay.protocols.is_empty() {
+            return Err(bad("relay.protocols is empty".to_string()));
+        }
+        Ok(ScreenStartParams {
+            stream_id: wire.stream_id,
+            source: wire.source,
+            max_fps,
+            max_height,
+            relay: wire.relay,
+            broadcast: wire.broadcast,
+            media_key: wire.media_key,
+            control_key: wire.control_key,
+            sender: wire.sender,
+        })
+    }
+}
+
+/// `:N` or `:N.S`, with an optional host before the colon.
+fn valid_display(name: &str) -> bool {
+    let Some((host, rest)) = name.rsplit_once(':') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let number = parts.next().unwrap_or_default();
+    let screen = parts.next();
+    name.len() <= 64
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && screen.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_none()
+}
+
+fn valid_bundle_id(id: &str) -> bool {
+    (1..=255).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Slash-separated parts of `[A-Za-z0-9_.-]`, none empty, at most 256 bytes.
+fn valid_broadcast(path: &str) -> bool {
+    (1..=256).contains(&path.len())
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+}
+
+fn valid_sender(sender: &str) -> bool {
+    (1..=128).contains(&sender.len())
+        && sender
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Which input a screen stream applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenInput {
+    pub keyboard: bool,
+    pub mouse: bool,
+    pub gamepad: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStartResult {
+    /// The captured size, before any scaling.
+    pub width: u32,
+    pub height: u32,
+    /// The source captured, as resolved when the params left it to the node.
+    pub source: ScreenSource,
+    pub audio: bool,
+    pub input: ScreenInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRelayParams {
+    pub stream_id: ScreenId,
+    pub relay: RelayCredentials,
+}
+
+/// A viewer ID: 128 random bits as 32 lowercase hex digits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ViewerId(String);
+
+impl ViewerId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The ID's 16 bytes, as a `pong` names its viewer.
+    pub fn bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&self.0[2 * i..2 * i + 2], 16).unwrap_or_default();
+        }
+        out
+    }
+}
+
+impl TryFrom<String> for ViewerId {
+    type Error = Error;
+
+    fn try_from(id: String) -> Result<Self, Error> {
+        if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(ViewerId(id))
+        } else {
+            Err(Error::invalid_params(format!(
+                "viewerId must be 32 lowercase hex digits, got {id:?}"
+            )))
+        }
+    }
+}
+
+impl TryFrom<&str> for ViewerId {
+    type Error = Error;
+
+    fn try_from(id: &str) -> Result<Self, Error> {
+        ViewerId::try_from(id.to_owned())
+    }
+}
+
+impl From<ViewerId> for String {
+    fn from(id: ViewerId) -> String {
+        id.0
+    }
+}
+
+impl std::fmt::Display for ViewerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenViewer {
+    pub viewer_id: ViewerId,
+    /// Whether the viewer may send input.
+    pub control: bool,
+    /// Unix milliseconds. Past it the viewer is dropped.
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenViewersParams {
+    pub stream_id: ScreenId,
+    pub set: Vec<ScreenViewer>,
+}
+
+impl<'de> Deserialize<'de> for ScreenViewersParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            stream_id: ScreenId,
+            set: Vec<ScreenViewer>,
+        }
+        let wire = Wire::deserialize(d)?;
+        if wire.set.len() > MAX_SCREEN_VIEWERS {
+            return Err(serde::de::Error::custom(format!(
+                "at most {MAX_SCREEN_VIEWERS} viewers, got {}",
+                wire.set.len()
+            )));
+        }
+        let mut ids: Vec<&ViewerId> = wire.set.iter().map(|v| &v.viewer_id).collect();
+        ids.sort();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(serde::de::Error::custom("a viewerId appears twice"));
+        }
+        Ok(ScreenViewersParams {
+            stream_id: wire.stream_id,
+            set: wire.set,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStopParams {
+    pub stream_id: ScreenId,
+}
+
+/// Why a screen stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenEndReason {
+    Stopped,
+    DisplayGone,
+    AppQuit,
+    RelayFailed,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenEnded {
+    pub stream_id: ScreenId,
+    pub reason: ScreenEndReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// A p50 and p95 in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Percentiles {
+    pub p50: f32,
+    pub p95: f32,
+}
+
+/// One ladder layer in `screen.stats`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerStats {
+    /// 0, 1 or 2: `video/<layer>`.
+    pub layer: u8,
+    pub width: u32,
+    pub height: u32,
+    /// Whether the relay forwards a subscription for it, so it is encoded.
+    pub active: bool,
+    pub fps: f32,
+    pub kbps: u32,
+    pub target_kbps: u32,
+    /// IDRs made in the interval.
+    pub idrs: u32,
+    /// Allow-listed viewers that reported this layer in the interval.
+    pub viewers: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenStats {
+    pub stream_id: ScreenId,
+    /// The interval the numbers cover, in milliseconds.
+    pub interval_ms: u32,
+    pub capture_ms: Percentiles,
+    pub convert_ms: Percentiles,
+    pub encode_ms: Percentiles,
+    /// From capture to the frame handed to the relay session.
+    pub publish_ms: Percentiles,
+    pub layers: Vec<LayerStats>,
+    /// Allow-listed viewers.
+    pub viewers: u32,
+    /// Viewer broadcasts seen that are not on the allow-list.
+    pub ignored_broadcasts: u32,
+    /// Input and feedback objects dropped: failed AEAD, replayed, or malformed.
+    pub dropped_objects: u32,
+    pub audio: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
 // NodeInfo (docs/node-info.md)
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2043,6 +2461,40 @@ pub struct NodeInfo {
     /// Present only on a node in personal mode (personal.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal: Option<PersonalInfo>,
+    /// What screen streaming this node can do. Absent on a node older than screens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenInfo>,
+}
+
+/// NodeInfo's `screen` (node-info.md).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenInfo {
+    /// Whether `screen.start` can capture anything here.
+    pub capture: bool,
+    pub sources: Vec<ScreenSourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<ScreenEncoder>,
+    pub input: ScreenInput,
+    pub audio: bool,
+    /// Why something above is missing, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenSourceKind {
+    X11,
+    Sck,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenEncoder {
+    Openh264,
+    Vaapi,
+    Videotoolbox,
 }
 
 /// NodeInfo's `personal`: this node is one link of a personal supervisor (personal.md). It has
@@ -2345,6 +2797,52 @@ mod tests {
         "rules",
         // NodeInfo `personal`
         "personal",
+        // Screens
+        "screen",
+        "screens",
+        "display",
+        "source",
+        "url",
+        "app",
+        "maxFps",
+        "maxHeight",
+        "relay",
+        "protocols",
+        "expiresAt",
+        "broadcast",
+        "mediaKey",
+        "controlKey",
+        "sender",
+        "width",
+        "height",
+        "audio",
+        "input",
+        "keyboard",
+        "mouse",
+        "gamepad",
+        "set",
+        "viewerId",
+        "control",
+        "intervalMs",
+        "captureMs",
+        "convertMs",
+        "encodeMs",
+        "publishMs",
+        "p50",
+        "p95",
+        "layers",
+        "layer",
+        "active",
+        "fps",
+        "kbps",
+        "targetKbps",
+        "idrs",
+        "viewers",
+        "ignoredBroadcasts",
+        "droppedObjects",
+        "capture",
+        "sources",
+        "encoder",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -3413,6 +3911,185 @@ mod tests {
         for kind in ["created", "modified", "removed", "renamed"] {
             round_trip::<Change>(json!({ "kind": kind, "path": "/p" }));
         }
+    }
+
+    fn key_hex(byte: u8) -> String {
+        format!("h'{}'", format!("{byte:02x}").repeat(32))
+    }
+
+    #[test]
+    fn screens() {
+        let start: ScreenStartParams = round_trip(json!({
+            "streamId": "pv1", "source": { "display": ":99" }, "maxFps": 60, "maxHeight": 1440,
+            "relay": { "url": "https://relay.example.com/t0k3n", "protocols": ["moq-transport-18"], "expiresAt": 1795918035483u64 },
+            "broadcast": "streams/pv1", "mediaKey": key_hex(1), "controlKey": key_hex(2), "sender": "pv1"
+        }));
+        assert_eq!(start.stream_id.as_str(), "pv1");
+        assert_eq!(start.source, Some(ScreenSource::Display(":99".to_string())));
+        assert_eq!(start.media_key, Key32([1; 32]));
+        assert_eq!(start.relay.expires_at, 1795918035483);
+        assert!(!format!("{start:?}").contains("t0k3n"));
+        assert!(!format!("{:?}", start.media_key).contains('1'));
+
+        // Defaults, an app source, and a relay token apart from the URL.
+        let defaults: ScreenStartParams = from_value(cbor(json!({
+            "streamId": "pv1", "source": { "app": "com.epicgames.UnrealEditor" },
+            "relay": { "url": "https://r", "token": "tok", "protocols": ["moq-transport-18"], "expiresAt": 1 },
+            "broadcast": "streams/pv1", "mediaKey": key_hex(1), "controlKey": key_hex(2), "sender": "pv1"
+        })))
+        .unwrap();
+        assert_eq!((defaults.max_fps, defaults.max_height), (60, 1440));
+        assert_eq!(defaults.relay.token.as_deref(), Some("tok"));
+        assert_eq!(
+            defaults.source,
+            Some(ScreenSource::App("com.epicgames.UnrealEditor".to_string()))
+        );
+        let base = || {
+            json!({
+                "streamId": "pv1",
+                "relay": { "url": "https://r", "protocols": ["moq-transport-18"], "expiresAt": 1 },
+                "broadcast": "streams/pv1", "mediaKey": key_hex(1), "controlKey": key_hex(2), "sender": "pv1"
+            })
+        };
+        assert_eq!(
+            from_value::<ScreenStartParams>(cbor(base()))
+                .unwrap()
+                .source,
+            None
+        );
+        for (field, value, message) in [
+            ("maxFps", json!(0), "maxFps must be 1 to 60, got 0"),
+            ("maxFps", json!(61), "maxFps must be 1 to 60, got 61"),
+            (
+                "maxHeight",
+                json!(2160),
+                "maxHeight must be 144 to 1440, got 2160",
+            ),
+            (
+                "source",
+                json!({ "display": "99" }),
+                "bad X11 display \"99\"",
+            ),
+            (
+                "source",
+                json!({ "display": ":9x" }),
+                "bad X11 display \":9x\"",
+            ),
+            ("source", json!({ "app": "a b" }), "bad bundle ID \"a b\""),
+            (
+                "broadcast",
+                json!("streams//pv1"),
+                "bad broadcast path \"streams//pv1\"",
+            ),
+            ("sender", json!("p v"), "bad sender \"p v\""),
+            ("mediaKey", json!("h'00'"), "a key is 32 bytes, got 1"),
+            (
+                "relay",
+                json!({ "url": "https://r", "protocols": [], "expiresAt": 1 }),
+                "relay.protocols is empty",
+            ),
+        ] {
+            let mut body = base();
+            body[field] = value;
+            assert!(
+                rejects::<ScreenStartParams>(body).contains(message),
+                "{field}: {message}"
+            );
+        }
+        for display in [":0", ":99", ":1.0", "host:3", "localhost:10.1"] {
+            assert!(valid_display(display), "{display}");
+        }
+
+        let result: ScreenStartResult = round_trip(json!({
+            "width": 1920, "height": 1080, "source": { "display": ":99" }, "audio": true,
+            "input": { "keyboard": true, "mouse": true, "gamepad": false }
+        }));
+        assert_eq!(
+            result.input,
+            ScreenInput {
+                keyboard: true,
+                mouse: true,
+                gamepad: false
+            }
+        );
+
+        let relay: ScreenRelayParams = round_trip(json!({
+            "streamId": "pv1",
+            "relay": { "url": "https://relay.example.com/t0k3n", "protocols": ["moq-transport-18"], "expiresAt": 1795918035483u64 }
+        }));
+        assert_eq!(relay.relay.protocols, ["moq-transport-18"]);
+
+        let viewers: ScreenViewersParams = round_trip(json!({
+            "streamId": "pv1",
+            "set": [ { "viewerId": "8f14e45fceea167a5a36dedd4bea2543", "control": true, "expiresAt": 1795918035483u64 } ]
+        }));
+        assert_eq!(viewers.set[0].viewer_id.bytes()[..3], [0x8f, 0x14, 0xe4]);
+        let twice = json!({ "streamId": "pv1", "set": [
+            { "viewerId": "8f14e45fceea167a5a36dedd4bea2543", "control": true, "expiresAt": 1 },
+            { "viewerId": "8f14e45fceea167a5a36dedd4bea2543", "control": false, "expiresAt": 1 }
+        ]});
+        assert!(rejects::<ScreenViewersParams>(twice).contains("a viewerId appears twice"));
+        assert!(
+            rejects::<ScreenViewersParams>(json!({ "streamId": "pv1", "set": [
+                { "viewerId": "8F14E45FCEEA167A5A36DEDD4BEA2543", "control": true, "expiresAt": 1 }
+            ]}))
+            .contains("viewerId must be 32 lowercase hex digits")
+        );
+        let stop: ScreenStopParams = round_trip(json!({ "streamId": "pv1" }));
+        assert_eq!(stop.stream_id.as_str(), "pv1");
+
+        let Event::ScreenEnded(ended) = round_trip(json!({ "kind": "screen.ended", "body": {
+            "streamId": "pv1", "reason": "display_gone", "message": "the X server on :99 closed the connection"
+        }})) else {
+            panic!("not screen.ended");
+        };
+        assert_eq!(ended.reason, ScreenEndReason::DisplayGone);
+        for reason in [
+            "stopped",
+            "display_gone",
+            "app_quit",
+            "relay_failed",
+            "error",
+        ] {
+            round_trip::<ScreenEnded>(json!({ "streamId": "pv1", "reason": reason }));
+        }
+
+        let Event::ScreenStats(stats) = round_trip(json!({ "kind": "screen.stats", "body": {
+            "streamId": "pv1", "intervalMs": 10000,
+            "captureMs": { "p50": 1.25, "p95": 2.5 }, "convertMs": { "p50": 0.75, "p95": 1.125 },
+            "encodeMs": { "p50": 3.875, "p95": 6.0 }, "publishMs": { "p50": 6.125, "p95": 9.375 },
+            "layers": [ { "layer": 0, "width": 1920, "height": 1080, "active": true, "fps": 59.5, "kbps": 15200,
+                          "targetKbps": 18000, "idrs": 2, "viewers": 1 } ],
+            "viewers": 1, "ignoredBroadcasts": 0, "droppedObjects": 0, "audio": true
+        }})) else {
+            panic!("not screen.stats");
+        };
+        assert_eq!(stats.layers[0].target_kbps, 18000);
+        assert_eq!(stats.capture_ms.p95, 2.5);
+    }
+
+    #[test]
+    fn screen_node_info() {
+        let mut json = node_info_json();
+        json["screen"] = json!({
+            "capture": true, "sources": ["x11"], "encoder": "openh264",
+            "input": { "keyboard": true, "mouse": true, "gamepad": false }, "audio": true,
+            "reason": "gamepads need a writable /dev/uinput"
+        });
+        let info: NodeInfo = round_trip(json);
+        let screen = info.screen.unwrap();
+        assert_eq!(screen.sources, [ScreenSourceKind::X11]);
+        assert_eq!(screen.encoder, Some(ScreenEncoder::Openh264));
+        let mut json = node_info_json();
+        json["screen"] = json!({
+            "capture": false, "sources": [], "input": { "keyboard": false, "mouse": false, "gamepad": false },
+            "audio": false, "reason": "screen streaming is not supported on Windows yet"
+        });
+        assert_eq!(round_trip::<NodeInfo>(json).screen.unwrap().encoder, None);
+        for encoder in ["openh264", "vaapi", "videotoolbox"] {
+            round_trip::<ScreenEncoder>(json!(encoder));
+        }
+        round_trip::<ScreenSourceKind>(json!("sck"));
     }
 
     #[test]

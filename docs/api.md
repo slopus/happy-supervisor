@@ -423,6 +423,7 @@ it, each side sends through **lanes** and splits large messages into **parts**.
 | `exec:<execId>` | `exec.start`, `exec.write`, `exec.kill`, `exec.output`, `exec.timedOut`, `exec.exit`, and `exec.log` for that process |
 | `watch:<watchId>` | `watch.start`, `watch.stop`, `watch.event` for that watch |
 | `stream:<streamId>` | every `proxy.*` and `tcp.*` message of that stream |
+| `screen:<streamId>` | every `screen.*` message of that screen stream (Screens) |
 | `msg:<id>` | a command not covered above, alone (for example `fs.write` with 16 MiB) |
 | `reply:<commandId>` | the reply to such a command (for example a large `fs.read` result) |
 | `control` | `node.*` commands, their replies, and `node.ready`. Small: the largest, a `node.monitor` reply, is at most about 64 KiB. |
@@ -566,6 +567,7 @@ A reply's `error.kind` is one of:
 | `io` | Any other OS error. `message` carries it. |
 | `connection_refused` | `tcp.open` found nothing listening (tunnels.md). |
 | `timed_out` | `tcp.open` did not connect within 10 s (tunnels.md). |
+| `not_supported` | This node cannot do it at all, such as `screen.start` on Windows. `message` says why. |
 
 A message of unknown kind is confirmed like any other and replied to with `unknown_kind`. The
 receiver cannot tell an unknown command from an unknown event, so it replies to both, and a
@@ -1161,13 +1163,121 @@ If the watched path itself is removed, the node sends a final event with that `r
 then stops the watch. Moving it away, or replacing it with a new file or directory, counts as
 removing it. The watch's ID is free again after that.
 
+## Screens
+
+A screen stream captures an X11 display (Linux) or one app's windows (macOS), encodes it as
+H.264 and publishes it, sealed, as **one** MoQ broadcast on a relay, which fans it out to every
+viewer. Viewers send input and feedback back through the relay, in broadcasts of their own. The
+media protocol, happy-stream-v1, is screens.md. These commands start, steer and stop a stream.
+Every `screen.*` message travels in the lane `screen:<streamId>`.
+
+`streamId` is chosen by the control plane, with the same rules as `execId` (the cluster uses the
+preview ID). An ID in use is `already_exists`. A node runs at most 8 streams, and a 9th is
+`too_large`. A stream keeps running across lost sessions, like a process. `screen.stop` and
+`screen.ended` are the only ways it ends.
+
+`mediaKey` and `controlKey` are 32-byte CBOR byte strings, like every binary field on the link
+(the cluster's HTTP API carries the same keys as base64). The relay's `url` may hold its token,
+so the node never logs it, nor `token`, nor either key.
+
+### `screen.start`
+
+```json
+{ "streamId": "pv1", "source": { "display": ":99" }, "maxFps": 60, "maxHeight": 1440,
+  "relay": { "url": "https://relay.example.com/t0k3n", "protocols": ["moq-transport-18"], "expiresAt": 1795918035483 },
+  "broadcast": "streams/pv1", "mediaKey": h'…32 bytes…', "controlKey": h'…32 bytes…', "sender": "pv1" }
+```
+
+* `source` is `{"display": ":N"}` on Linux or `{"app": "<bundle ID>"}` on macOS. Without it the
+  node chooses: on Linux its own `DISPLAY`, else the X server with the lowest display number
+  that has a socket in `/tmp/.X11-unix`. macOS needs `app` (a stream never shows the whole
+  desktop there).
+* `maxFps` is 1 to 60 (default 60), the top layer's rate. `maxHeight` is 144 to 1440 (default
+  1440), the top layer's height.
+* `relay` is how to dial the relay: `url` used as is, `token` when the relay takes one apart
+  from the URL (sent as the setup's authorization), the MoQ versions to offer in `protocols`,
+  and `expiresAt` in Unix milliseconds.
+* `broadcast` is the path the node publishes, `streams/<previewId>`. Viewer broadcasts are
+  `<broadcast>/v/<viewerId>`. `sender` is the host's sender in each track key (screens.md,
+  Keys), the preview ID.
+
+The reply comes once the first frame is captured and the relay session is up:
+
+```json
+{ "width": 1920, "height": 1080, "source": { "display": ":99" }, "audio": true,
+  "input": { "keyboard": true, "mouse": true, "gamepad": false } }
+```
+
+`width` and `height` are the captured size. `source` is what was captured. `audio` says whether
+the broadcast has an `audio` track, and `input` which input the node applies. Errors:
+`not_supported` (no capture on this node: Windows, or no X11 or ScreenCaptureKit; NodeInfo
+`screen.reason` says why), `not_found` (no such display, or no running app with that bundle ID),
+`permission_denied` (macOS Screen Recording is not granted), `io` (the relay could not be
+dialed; `message` says why, without the URL).
+
+### `screen.relay`
+
+Params `{ "streamId", "relay": { … } }`. Result `{}`. Fresh relay credentials. The node dials a new
+session with them, moves the broadcast over and closes the old session once the new one is up,
+with a new IDR on every active layer. The control plane sends it about 2 minutes before
+`expiresAt`. An unknown stream is `not_found`.
+
+### `screen.viewers`
+
+```json
+{ "streamId": "pv1", "set": [ { "viewerId": "8f14e45fceea167a5a36dedd4bea2543", "control": true, "expiresAt": 1795918035483 } ] }
+```
+
+Replaces the allow-list: the viewers whose broadcasts the node follows, at most 256. `viewerId`
+is 32 lowercase hex digits, and appears once. `control: true` lets that viewer's `input` track
+drive the display, with its own input key (screens.md, Keys). A viewer that leaves the set, loses
+`control`, or passes `expiresAt` (Unix milliseconds) is dropped, and every key and button it
+held is released. Result `{}`. An unknown stream is `not_found`.
+
+### `screen.stop`
+
+Params `{ "streamId" }`. Result `{}`, once capture has stopped, held input is released and the
+broadcast is closed. Then the node sends `screen.ended` with `stopped`. An unknown stream is
+`not_found`.
+
+### `screen.ended` (event)
+
+```json
+{ "streamId": "pv1", "reason": "display_gone", "message": "the X server on :99 closed the connection" }
+```
+
+The stream is over and its `streamId` is free. `reason` is `stopped` (`screen.stop`),
+`display_gone` (the X server went away), `app_quit` (the captured app quit), `relay_failed` (the
+relay refused the session or stayed unreachable for 30 s) or `error` (anything else; `message`
+says what). `message` is optional and never holds a credential.
+
+### `screen.stats` (event)
+
+Every 10 s while a stream runs, for the control plane's metrics. Every value is a number or a
+closed label:
+
+```json
+{ "streamId": "pv1", "intervalMs": 10000,
+  "captureMs": { "p50": 1.2, "p95": 2.5 }, "convertMs": { "p50": 0.8, "p95": 1.1 },
+  "encodeMs": { "p50": 3.9, "p95": 6.0 }, "publishMs": { "p50": 6.1, "p95": 9.4 },
+  "layers": [ { "layer": 0, "width": 1920, "height": 1080, "active": true, "fps": 59.6, "kbps": 15200,
+                "targetKbps": 18000, "idrs": 2, "viewers": 1 } ],
+  "viewers": 1, "ignoredBroadcasts": 0, "droppedObjects": 0, "audio": true }
+```
+
+`publishMs` runs from capture to the frame handed to the relay session. `layers` lists each
+ladder layer; `active` says whether a viewer subscribes to it, so it is encoded. `viewers` counts
+the allow-list, `ignoredBroadcasts` the viewer broadcasts seen that are not on it, and
+`droppedObjects` the input and feedback objects dropped (failed to open, replayed, malformed).
+`screen.stats` is droppable, like `exec.output`: a full queue skips one.
+
 ## Event delivery
 
 Each side has one outgoing queue per session. A message stays in it from the moment it is sent
 until an `ack` covers it. While the connection is down, or the peer reads slowly, the queue
 grows. The node bounds it in two parts:
 
-* **Droppable** messages, `exec.output` and `watch.event`, may use 16 MiB of the queue. When that
+* **Droppable** messages, `exec.output`, `watch.event` and `screen.stats`, may use 16 MiB of the queue. When that
   is full, a new one is not queued at all, so it never gets an ID. Output and changes are
   never lost for good this way, because the process log keeps output (`exec.log`), and
   `overflow` tells the control plane to rescan.
@@ -1198,6 +1308,7 @@ session, `node.ready` goes first.
 | Memory log | 1 MiB default, 16 MiB max per process, 256 MiB per node |
 | File log | 64 MiB default, 1 GiB max per process |
 | Watches | 64 |
+| Screen streams | 8, with 256 viewers each |
 | `node.monitor` processes | 300 listed, all counted |
 | Outgoing queue, droppable messages | 16 MiB |
 | Outgoing queue, everything else | 64 MiB, then the session is lost |

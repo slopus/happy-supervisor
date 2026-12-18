@@ -24,6 +24,7 @@ use crate::protocol::{
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
+use crate::screen::ScreenManager;
 use crate::state::StateDir;
 use crate::tunnel::TunnelManager;
 use crate::watch::WatchManager;
@@ -43,6 +44,7 @@ pub struct Node {
     watch: WatchManager,
     proxy: ProxyManager,
     tunnels: TunnelManager,
+    screens: ScreenManager,
     monitor: Arc<crate::node_info::Monitor>,
     /// Names the next directory under `private/net` for an isolated exec's proxy sockets.
     net_dirs: AtomicU64,
@@ -105,6 +107,7 @@ impl Node {
             identity: Arc::new(identity),
             watch: WatchManager::new(outbox),
             tunnels: TunnelManager::new(&proxy),
+            screens: ScreenManager::default(),
             proxy,
             monitor: Arc::new(crate::node_info::Monitor::new()),
             net_dirs: AtomicU64::new(0),
@@ -499,6 +502,19 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
         CommandKind::WatchStop => {
             let WatchStopParams { watch_id } = parse(params)?;
             node.watch.stop(&watch_id)?;
+            to_value(Empty {})
+        }
+        CommandKind::ScreenStart => to_value(node.screens.start(parse(params)?).await?),
+        CommandKind::ScreenRelay => {
+            node.screens.relay(parse(params)?)?;
+            to_value(Empty {})
+        }
+        CommandKind::ScreenViewers => {
+            node.screens.viewers(parse(params)?)?;
+            to_value(Empty {})
+        }
+        CommandKind::ScreenStop => {
+            node.screens.stop(parse(params)?).await?;
             to_value(Empty {})
         }
     }

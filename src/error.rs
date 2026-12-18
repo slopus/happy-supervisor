@@ -17,10 +17,11 @@ pub enum ErrorKind {
     Io,
     ConnectionRefused,
     TimedOut,
+    NotSupported,
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 10] = [
+    pub const ALL: [ErrorKind; 11] = [
         ErrorKind::InvalidParams,
         ErrorKind::UnknownKind,
         ErrorKind::NotFound,
@@ -31,6 +32,7 @@ impl ErrorKind {
         ErrorKind::Io,
         ErrorKind::ConnectionRefused,
         ErrorKind::TimedOut,
+        ErrorKind::NotSupported,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -45,6 +47,7 @@ impl ErrorKind {
             ErrorKind::Io => "io",
             ErrorKind::ConnectionRefused => "connection_refused",
             ErrorKind::TimedOut => "timed_out",
+            ErrorKind::NotSupported => "not_supported",
         }
     }
 
@@ -140,6 +143,7 @@ mod tests {
                 "io",
                 "connection_refused",
                 "timed_out",
+                "not_supported",
             ]
         );
     }

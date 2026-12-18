@@ -28,6 +28,7 @@ protocol rule in `client` or `testing`.
 | `fs` (bodies of `perform` and `handle`), `watch` | files track |
 | `proxy/*`, `streams`, `tunnel` | proxy track |
 | `node_info/*` | node-info track |
+| `screen/*` | screen track |
 
 Stay inside your files. A change to a frozen signature, a shared type, or a dependency goes
 through the scaffold owner, not into your track's diff. Every stub is implemented now; a new

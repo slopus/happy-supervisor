@@ -726,6 +726,9 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
         .await
         .unwrap();
     assert!(jpeg["data"].as_str().unwrap().starts_with("h'ffd8ff"));
+    // An act reads its points in the scale of the latest snapshot: this one, at the default
+    // width, which never scales up.
+    let scale = jpeg["scale"].as_f64().unwrap();
     node.call(
         "screen.act",
         json!({ "streamId": PREVIEW, "actions": [

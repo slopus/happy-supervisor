@@ -1,56 +1,314 @@
 //! Screen streams (api.md, Screens; screens.md): capture, encode, seal and publish a display or
 //! an app's windows as one happy-stream-v1 broadcast on a MoQ relay, and apply viewers' input.
+//!
+//! `wire`, `input`, `rate`, `convert` and `keymap` are sans-IO. `stream` runs one stream on any
+//! OS through the traits of `platform`; `linux` (X11, uinput) and `macos` (ScreenCaptureKit,
+//! VideoToolbox, CGEvent) implement them. Windows answers `not_supported`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::link::Outbox;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::protocol::MAX_SCREENS;
 use crate::protocol::{
-    ScreenInfo, ScreenInput, ScreenRelayParams, ScreenStartParams, ScreenStartResult,
+    ScreenId, ScreenInfo, ScreenInput, ScreenRelayParams, ScreenStartParams, ScreenStartResult,
     ScreenStopParams, ScreenViewersParams,
 };
 
-/// What this node can stream (NodeInfo `screen`).
+pub mod convert;
+pub mod input;
+pub mod keymap;
+pub mod rate;
+pub mod wire;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod encode;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod platform;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod seal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod stream;
+#[cfg(target_os = "linux")]
+mod uinput;
+#[cfg(target_os = "linux")]
+pub mod x11;
+
+/// The host clock of every timestamp a stream sends: monotonic microseconds since this process
+/// first asked, plus one second.
+pub fn mono_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+        + 1_000_000
+}
+
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// What this node can stream (NodeInfo `screen`). It never opens a display or asks for a
+/// permission.
 pub fn info() -> ScreenInfo {
-    ScreenInfo {
-        capture: false,
-        sources: Vec::new(),
-        encoder: None,
-        input: ScreenInput::default(),
-        audio: false,
-        reason: Some("screen streaming is not built into this node yet".to_string()),
+    #[cfg(target_os = "linux")]
+    {
+        let gamepad = linux::gamepads_available();
+        ScreenInfo {
+            capture: true,
+            sources: vec![crate::protocol::ScreenSourceKind::X11],
+            encoder: Some(crate::protocol::ScreenEncoder::Openh264),
+            input: ScreenInput {
+                keyboard: true,
+                mouse: true,
+                gamepad,
+            },
+            audio: false,
+            reason: Some(
+                [
+                    (!gamepad).then_some("gamepads need a writable /dev/uinput"),
+                    Some("audio waits for the Opus encoder"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+            ),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::info()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ScreenInfo {
+            capture: false,
+            sources: Vec::new(),
+            encoder: None,
+            input: ScreenInput::default(),
+            audio: false,
+            reason: Some(format!(
+                "screen streaming is not supported on {} yet",
+                if cfg!(windows) {
+                    "Windows"
+                } else {
+                    std::env::consts::OS
+                }
+            )),
+        }
+    }
+}
+
+/// Whether an error means the captured display or app went away.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_source_gone(err: &Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        x11::is_gone(err)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_gone(err)
+    }
+}
+
+/// The video encoder of one layer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn new_encoder(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+) -> Result<Box<dyn encode::VideoEncoder>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(encode::OpenH264::new(
+            width, height, fps, bitrate,
+        )?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::VideoToolbox::new(
+            width, height, fps, bitrate,
+        )?))
     }
 }
 
 /// The node's screen streams.
-#[derive(Default)]
-pub struct ScreenManager {}
+pub struct ScreenManager {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    outbox: Outbox,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    streams: Arc<Mutex<HashMap<ScreenId, Slot>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    connect: stream::DialConfig,
+}
+
+/// A stream starting (its ID taken), or running.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+enum Slot {
+    Starting,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Running(Arc<stream::Handle>),
+}
 
 impl ScreenManager {
+    pub fn new(outbox: Outbox) -> ScreenManager {
+        ScreenManager {
+            outbox,
+            streams: Arc::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            connect: stream::DialConfig::default(),
+        }
+    }
+
+    /// Dials relays as `connect` says (a pinned certificate, for tests).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_connect(mut self, connect: stream::DialConfig) -> ScreenManager {
+        self.connect = connect;
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn handle(&self, id: &ScreenId) -> Result<Arc<stream::Handle>> {
+        match self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            Some(Slot::Running(handle)) => Ok(handle.clone()),
+            _ => Err(Error::not_found(format!("no screen stream {id}"))),
+        }
+    }
+
     pub async fn start(&self, params: ScreenStartParams) -> Result<ScreenStartResult> {
-        let _ = params;
-        Err(unsupported())
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let id = params.stream_id.clone();
+            {
+                let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+                if streams.contains_key(&id) {
+                    return Err(Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("screen stream {id} exists"),
+                    ));
+                }
+                if streams.len() >= MAX_SCREENS {
+                    return Err(Error::too_large(format!(
+                        "a node runs at most {MAX_SCREENS} screen streams"
+                    )));
+                }
+                streams.insert(id.clone(), Slot::Starting);
+            }
+            let source = params.source.clone();
+            let started = async {
+                let platform = tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        linux::open(source)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        macos::open(source)
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    Error::new(ErrorKind::Io, format!("opening the source failed: {e}"))
+                })??;
+                let streams = self.streams.clone();
+                let ended = id.clone();
+                stream::start(
+                    params,
+                    platform,
+                    self.outbox.clone(),
+                    self.connect.clone(),
+                    move || {
+                        streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&ended);
+                    },
+                )
+                .await
+            };
+            let started = started.await;
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            match started {
+                // A stream that already ended has removed itself: it stays out.
+                Ok((result, handle)) => {
+                    if handle.is_running() {
+                        streams.insert(id, Slot::Running(Arc::new(handle)));
+                    }
+                    Ok(result)
+                }
+                Err(err) => {
+                    streams.remove(&id);
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = params;
+            Err(Error::new(
+                ErrorKind::NotSupported,
+                info().reason.unwrap_or_default(),
+            ))
+        }
     }
 
     pub fn relay(&self, params: ScreenRelayParams) -> Result<()> {
-        Err(Error::not_found(format!(
-            "no screen stream {}",
-            params.stream_id
-        )))
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.handle(&params.stream_id)?.relay(params.relay)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Error::not_found(format!(
+                "no screen stream {}",
+                params.stream_id
+            )))
+        }
     }
 
     pub fn viewers(&self, params: ScreenViewersParams) -> Result<()> {
-        Err(Error::not_found(format!(
-            "no screen stream {}",
-            params.stream_id
-        )))
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.handle(&params.stream_id)?.viewers(params.set)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Error::not_found(format!(
+                "no screen stream {}",
+                params.stream_id
+            )))
+        }
     }
 
     pub async fn stop(&self, params: ScreenStopParams) -> Result<()> {
-        Err(Error::not_found(format!(
-            "no screen stream {}",
-            params.stream_id
-        )))
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.handle(&params.stream_id)?.stop().await;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Error::not_found(format!(
+                "no screen stream {}",
+                params.stream_id
+            )))
+        }
     }
-}
-
-fn unsupported() -> Error {
-    Error::new(ErrorKind::NotSupported, info().reason.unwrap_or_default())
 }

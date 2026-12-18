@@ -109,7 +109,8 @@ The exact field spelling of each rendition is hang's (`hang::catalog`, 0.22.3); 
 it with hang and adds `encryption` and `happyStream`. A rendition's `codec` is the real
 `avc3.PPCCLL` of its SPS. It is `avc3`, not `avc1`, because the parameter sets travel in band and
 the catalog has no `description`: that is what hang's `avc3` means, and WebCodecs decodes it as
-Annex B. `audio` is absent when the host has no audio source.
+Annex B. Without an audio source, `audio` has no renditions (hang writes
+`"audio": { "renditions": null }`).
 
 ### Video
 
@@ -123,11 +124,15 @@ Annex B. `audio` is absent when the host has no audio source.
   subscription drives. With nobody watching, nothing is captured.
 * **Codec.** H.264 in Annex B, **SPS and PPS before every IDR**, no `description`. A viewer joins
   at any IDR, and a size change reconfigures in band. openh264 (Linux) makes Constrained
-  Baseline; VideoToolbox (macOS) makes High.
+  Baseline; VideoToolbox (macOS) makes High. openh264 is temporary: a safe-Rust encoder
+  (`happy-h264`) replaces it behind the same encoder seam.
 * **Encoder tuning.** No B-frames, no lookahead, one frame in flight. Rate control is CBR with a
   VBV of about one frame time, so no frame bursts far above the average. Default bitrates:
   `video/0` 20 Mbit/s at 2560×1440×60 fps, scaled by pixels × fps (at least 2 Mbit/s);
   `video/1` 6 Mbit/s; `video/2` 1.5 Mbit/s. Viewer feedback lowers a layer's target (Feedback).
+  openh264 cannot change its target in place without frame skipping, which would drop frames,
+  so on Linux a new target takes effect at that layer's next IDR, made at once (within the
+  250 ms limit below).
 * **IDR on demand.** A safety IDR comes every 10 s. Otherwise an IDR is made when a layer starts,
   when a viewer asks (`feedback` `idr`), or when the relay asks for a fresh group for a new
   subscriber: at most one per layer every 250 ms. Every request inside that window is served by
@@ -229,7 +234,7 @@ key, and holds at most 255 events. Events:
 
 | Byte | Event | Fields |
 |---|---|---|
-| `0x01` | MoveAbs | `x u16, y u16`: 0 to 65535 of the frame |
+| `0x01` | MoveAbs | `x u16, y u16`: 0 to 65535 of the frame, landing on the nearest pixel |
 | `0x02` | MoveRel | `dx i16, dy i16`: device pixels, under pointer lock |
 | `0x03` | Buttons | `mask u8`: the whole state; left 1, right 2, middle 4, back 8, forward 16 |
 | `0x04` | Wheel | `dx i16, dy i16`: 120 is one notch, finer is allowed; positive `dy` scrolls down, positive `dx` right |
@@ -309,11 +314,16 @@ session has been up for 30 s, the stream ends with `relay_failed`.
 ## The host
 
 * **Linux, X11.** One connection to the display with the MIT-SHM, DAMAGE, XFIXES and XTEST
-  extensions. Capture is `ShmGetImage` of the root window into a shared memory segment (a plain
-  `GetImage` where shared memory is unavailable), only after a DAMAGE notify. The cursor comes
+  extensions. Capture is `ShmGetImage` of the root window into a shared memory segment, only
+  after a DAMAGE notify. The segment is an unlinked file in `/dev/shm` handed to the server with
+  `ShmAttachFd` and read back with `pread`, so the host maps no memory and needs no `unsafe`. A
+  build flag switches to a plain `GetImage`, which also serves where shared memory is
+  unavailable. The cursor comes
   from XFIXES (`GetCursorImage` and cursor notify), with an active pointer grab or a hidden
   cursor reported as `captured`. BGRA is converted to I420 and scaled once per layer (box filter
-  down, bilinear otherwise). openh264, built from source and linked statically, encodes.
+  down, bilinear otherwise). openh264, built from source and linked statically, encodes for
+  now. Audio is not published yet: the PCM path waits for the safe-Rust Opus encoder
+  (`happy-opus`), and the catalog has no `audio` rendition until it lands.
   Input goes through XTEST: HID usage → keysym → the display's keycode, a spare keycode
   remapped for keysyms with none, buttons 4 to 7 for the wheel. Gamepads are uinput devices when
   `/dev/uinput` is writable; otherwise NodeInfo says gamepads are unavailable. A display that

@@ -741,13 +741,32 @@ async fn a_control_plane_that_declines_compression_is_refused() {
 
 /// 100 tiny commands while 16 MiB reads keep the link busy, with lanes and through one lane.
 /// Prints the latencies end to end and without the time the control plane spent decoding the
-/// 16 MiB replies while a tiny one waited behind them; the bounds apply to the second: the
-/// median under 50 ms, and the p99 a tenth of one lane's. A p99 bound in milliseconds would
-/// measure the machine: on a Mac mini the p99 is 6-7 ms, on 3-vCPU CI VMs, where the reads,
-/// their compression and both sides of the link share the cores, it ranges 10-80 ms between
-/// runs. It measures time, so it runs alone: CI runs it in a step of its own, in release. The
-/// control plane gets its own threads so that decoding the reads does not delay the tiny
-/// commands on its side.
+/// 16 MiB replies while a tiny one waited behind them. The bounds apply to the second, and to
+/// lanes alone, which is what ships: the median under 50 ms and the p99 under 150 ms.
+///
+/// The p99 bound was a ratio, a tenth of one lane's, until file contents went out uncompressed
+/// and made one lane fast too. Compressing a 16 MiB reply cost the sender some 190 ms of
+/// DEFLATE, and a tiny reply sharing the lane queued behind all of it. Without it one lane's
+/// node-side p99 fell from 546.8 ms to 4.8 ms on an M4 Max and from 666.5 ms to 30.3 ms on a
+/// 3-vCPU CI VM, while lanes fell from 6.0 ms to 0.5 ms and from 11.7 ms to 7.1 ms. Every
+/// number improved, but one lane improved some ten times more, leaving a 2.4-4.3x gap that no
+/// longer clears a tenth. The ratio held only because of a cost this no longer pays, so it is
+/// gone: what a reader cares about is that a tiny command does not queue behind a transfer,
+/// which is a bound on lanes. 150 ms is about five times the worst lanes p99 seen on CI
+/// (30.7 ms), loose enough not to measure the machine.
+///
+/// Be clear about what that bound does not do. It catches queueing of the size one lane used to
+/// show, 512-1431 ms, and still shows on the slowest runner, 272 ms. It would not catch lanes
+/// failing on a fast machine, where one lane's own p99 is 3.5-42 ms and so already inside the
+/// bound. Uncompressed sending is what removed that margin, and no threshold here can recover
+/// it: a gap of 2.4x on the arm runner is runner noise, not evidence. So this pins the
+/// user-visible property on the configuration that ships, and one lane is printed as a control
+/// rather than asserted. Proving lanes are necessary needs a load that saturates the link
+/// without the sender's CPU, which this test does not set up.
+///
+/// It measures time, so it runs alone: CI runs it in a step of its own, in release. The control
+/// plane gets its own threads so that decoding the reads does not delay the tiny commands on
+/// its side.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "timing: run alone with --ignored"]
 async fn tiny_commands_stay_fast_beside_a_16_mib_read() {
@@ -837,7 +856,7 @@ async fn tiny_commands_stay_fast_beside_a_16_mib_read() {
         p99s.push(node_side[98]);
     }
     assert!(p50s[0] < Duration::from_millis(50), "{p50s:?}");
-    assert!(p99s[0] * 10 < p99s[1], "{p99s:?}");
+    assert!(p99s[0] < Duration::from_millis(150), "{p99s:?}");
 }
 
 #[tokio::test]

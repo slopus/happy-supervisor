@@ -193,6 +193,141 @@ pub fn mc_chroma(r: &Plane, x: isize, y: isize, mv: [i32; 2], w: usize, h: usize
     }
 }
 
+/// The reference's half-sample planes, the same shape as its luma plane: at each position
+/// (x, y), `h` holds b at (x + 1/2, y), `v` holds h at (x, y + 1/2), and `c` holds j at
+/// (x + 1/2, y + 1/2). Positions whose filter taps leave the padded plane hold 0 and are never
+/// read: [`mc_luma_planes`] reads only where [`mc_luma`]'s fast path would.
+pub struct HalfPlanes {
+    pub h: Plane,
+    pub v: Plane,
+    pub c: Plane,
+}
+
+impl HalfPlanes {
+    pub fn new(like: &Plane) -> Self {
+        Self {
+            h: like.clone(),
+            v: like.clone(),
+            c: like.clone(),
+        }
+    }
+}
+
+/// The 6-tap filter over six equally long rows, lane by lane.
+#[inline(always)]
+fn tap_rows(out: &mut [i16], r: [&[u8]; 6]) {
+    let n = out.len();
+    let (a, b, c, d, e, f) = (&r[0][..n], &r[1][..n], &r[2][..n], &r[3][..n], &r[4][..n], &r[5][..n]);
+    for i in 0..n {
+        out[i] = i16::from(a[i]) + i16::from(f[i]) - 5 * (i16::from(b[i]) + i16::from(e[i]))
+            + 20 * (i16::from(c[i]) + i16::from(d[i]));
+    }
+}
+
+/// Rounds unrounded 6-tap sums to samples.
+#[inline(always)]
+fn round5(out: &mut [u8], t: &[i16]) {
+    let t = &t[..out.len()];
+    for (o, &v) in out.iter_mut().zip(t) {
+        *o = (((v.max(-16) + 16) as u16) >> 5).min(255) as u8;
+    }
+}
+
+/// Computes rows `y0..y1` (plane rows, counting the padding) of the half-sample planes of `r`
+/// into `h`, `v` and `c`, which hold exactly those rows.
+pub fn half_rows(r: &Plane, h: &mut [u8], v: &mut [u8], c: &mut [u8], y0: usize, y1: usize) {
+    let s = r.stride;
+    let rows = r.height + 2 * r.pad;
+    let cols = r.width + 2 * r.pad;
+    // Columns and rows whose taps stay inside the plane.
+    let (x_lo, x_hi) = (2, cols - 3);
+    let n = x_hi - x_lo;
+    let d = &r.data;
+    // Unrounded horizontal taps (b1) for rows y0 - 2 .. y1 + 3, as the centre plane needs.
+    let b_lo = y0.max(2) - 2;
+    let b_hi = (y1 + 3).min(rows);
+    let mut b1 = vec![0i16; (b_hi - b_lo) * n];
+    for y in b_lo..b_hi {
+        let row = &d[y * s..y * s + cols];
+        let shifted: [&[u8]; 6] = core::array::from_fn(|k| &row[x_lo + k - 2..]);
+        tap_rows(&mut b1[(y - b_lo) * n..(y - b_lo + 1) * n], shifted);
+    }
+    let mut tmp = vec![0i16; n];
+    for y in y0..y1 {
+        let o = (y - y0) * s;
+        let bo = (y - b_lo) * n;
+        round5(&mut h[o + x_lo..o + x_hi], &b1[bo..bo + n]);
+        if y < 2 || y + 3 >= rows {
+            continue;
+        }
+        // Vertical taps: h from the samples, and j from the b1 rows.
+        let col: [&[u8]; 6] = core::array::from_fn(|k| &d[(y + k - 2) * s + x_lo..]);
+        tap_rows(&mut tmp, col);
+        round5(&mut v[o + x_lo..o + x_hi], &tmp);
+        let brow: [&[i16]; 6] = core::array::from_fn(|k| &b1[(y + k - 2 - b_lo) * n..][..n]);
+        let (a, b, cc, dd, e, f) = (brow[0], brow[1], brow[2], brow[3], brow[4], brow[5]);
+        let co = &mut c[o + x_lo..o + x_hi];
+        for i in 0..n {
+            let t = i32::from(a[i]) + i32::from(f[i]) - 5 * (i32::from(b[i]) + i32::from(e[i]))
+                + 20 * (i32::from(cc[i]) + i32::from(dd[i]));
+            co[i] = ((t + 512) >> 10).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Luma prediction of a 16x16 block from the half-sample planes: the same samples as
+/// [`mc_luma`], or `false` when the block is too close to the edge for the planes.
+#[inline]
+pub fn mc_luma_planes(
+    r: &Plane,
+    hp: &HalfPlanes,
+    x: isize,
+    y: isize,
+    mv: [i32; 2],
+    out: &mut [u8; 256],
+) -> bool {
+    let xi = x + (mv[0] >> 2) as isize;
+    let yi = y + (mv[1] >> 2) as isize;
+    if !r.contains(xi - 2, yi - 2, 21, 21) {
+        return false;
+    }
+    let (xf, yf) = (mv[0] & 3, mv[1] & 3);
+    let at = r.at(xi, yi);
+    let s = r.stride;
+    // The one or two planes (with offsets) the position averages, as in Table 8-12.
+    let (p, q): (&[u8], Option<&[u8]>) = match (xf, yf) {
+        (0, 0) => (&r.data[at..], None),
+        (2, 0) => (&hp.h.data[at..], None),
+        (0, 2) => (&hp.v.data[at..], None),
+        (2, 2) => (&hp.c.data[at..], None),
+        (1, 0) => (&r.data[at..], Some(&hp.h.data[at..])),
+        (3, 0) => (&r.data[at + 1..], Some(&hp.h.data[at..])),
+        (0, 1) => (&r.data[at..], Some(&hp.v.data[at..])),
+        (0, 3) => (&r.data[at + s..], Some(&hp.v.data[at..])),
+        (2, 1) => (&hp.h.data[at..], Some(&hp.c.data[at..])),
+        (2, 3) => (&hp.h.data[at + s..], Some(&hp.c.data[at..])),
+        (1, 2) => (&hp.v.data[at..], Some(&hp.c.data[at..])),
+        (3, 2) => (&hp.v.data[at + 1..], Some(&hp.c.data[at..])),
+        (1, 1) => (&hp.h.data[at..], Some(&hp.v.data[at..])),
+        (3, 1) => (&hp.h.data[at..], Some(&hp.v.data[at + 1..])),
+        (1, 3) => (&hp.h.data[at + s..], Some(&hp.v.data[at..])),
+        _ => (&hp.h.data[at + s..], Some(&hp.v.data[at + 1..])),
+    };
+    for (row, o) in out.chunks_exact_mut(16).enumerate() {
+        let a: &[u8; 16] = p[row * s..row * s + 16].try_into().unwrap();
+        match q {
+            None => o.copy_from_slice(a),
+            Some(q) => {
+                let b: &[u8; 16] = q[row * s..row * s + 16].try_into().unwrap();
+                for i in 0..16 {
+                    o[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// SAD of a 16x16 block against `b` (stride `sb`), `a` having stride `sa`.
 #[inline]
 pub fn sad16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
@@ -230,19 +365,67 @@ pub fn sad16_limit(a: &[u8], sa: usize, b: &[u8], sb: usize, limit: u32) -> u32 
     sum
 }
 
-/// SATD of a `w` x `h` block (multiples of 4) of `a` (stride `sa`) against `b` (stride `sb`).
-pub fn satd(a: &[u8], sa: usize, b: &[u8], sb: usize, w: usize, h: usize) -> u32 {
-    let mut sum = 0;
-    for by in (0..h).step_by(4) {
-        for bx in (0..w).step_by(4) {
-            let mut d = [0i32; 16];
-            for y in 0..4 {
-                for x in 0..4 {
-                    d[y * 4 + x] = i32::from(a[(by + y) * sa + bx + x])
-                        - i32::from(b[(by + y) * sb + bx + x]);
-                }
+/// SATD of a 16x16 block of `a` (stride `sa`) against `b` (stride `sb`): the sum over its
+/// 4x4 blocks of [`satd4`](crate::transform::satd4).
+pub fn satd16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
+    satd_rows::<16>(a, sa, b, sb)
+}
+
+/// SATD of an 8x8 block.
+pub fn satd8(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
+    satd_rows::<8>(a, sa, b, sb)
+}
+
+/// Four rows at a time: the vertical Hadamard lane by lane, then the horizontal one per group
+/// of four lanes, where |x + y| + |x - y| = 2 max(|x|, |y|) halves the work.
+#[inline(always)]
+fn satd_rows<const W: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
+    let mut sum = 0u32;
+    for band in 0..W / 4 {
+        let mut d = [[0i16; W]; 4];
+        for (r, row) in d.iter_mut().enumerate() {
+            let y = band * 4 + r;
+            let ra: &[u8; W] = a[y * sa..y * sa + W].try_into().unwrap();
+            let rb: &[u8; W] = b[y * sb..y * sb + W].try_into().unwrap();
+            for i in 0..W {
+                row[i] = i16::from(ra[i]) - i16::from(rb[i]);
             }
-            sum += crate::transform::satd4(&d);
+        }
+        let mut v = [[0i16; W]; 4];
+        for i in 0..W {
+            let s01 = d[0][i] + d[1][i];
+            let d01 = d[0][i] - d[1][i];
+            let s23 = d[2][i] + d[3][i];
+            let d23 = d[2][i] - d[3][i];
+            v[0][i] = s01 + s23;
+            v[1][i] = s01 - s23;
+            v[2][i] = d01 - d23;
+            v[3][i] = d01 + d23;
+        }
+        for row in &v {
+            for g in 0..W / 4 {
+                let x = &row[g * 4..g * 4 + 4];
+                let p = x[0] + x[1];
+                let q = x[2] + x[3];
+                let m = x[0] - x[1];
+                let n = x[2] - x[3];
+                sum += u32::from(p.unsigned_abs().max(q.unsigned_abs()))
+                    + u32::from(m.unsigned_abs().max(n.unsigned_abs()));
+            }
+        }
+    }
+    sum
+}
+
+/// SAD of an 8x8 block.
+#[inline]
+pub fn sad8(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
+    let mut sum = 0u32;
+    for y in 0..8 {
+        let ra: &[u8; 8] = a[y * sa..y * sa + 8].try_into().unwrap();
+        let rb: &[u8; 8] = b[y * sb..y * sb + 8].try_into().unwrap();
+        for i in 0..8 {
+            sum += u32::from(ra[i].abs_diff(rb[i]));
         }
     }
     sum
@@ -325,12 +508,72 @@ mod tests {
     }
 
     #[test]
+    fn half_planes_match_the_direct_interpolation() {
+        let mut rng = Rng(99);
+        let mut p = Plane::new(64, 48, 48);
+        for v in p.data.iter_mut() {
+            *v = rng.next() as u8;
+        }
+        p.extend();
+        let mut hp = HalfPlanes::new(&p);
+        let rows = p.height + 2 * p.pad;
+        // In two bands, as the slices compute them.
+        let split = 37 * p.stride;
+        let (h0, h1) = hp.h.data.split_at_mut(split);
+        let (v0, v1) = hp.v.data.split_at_mut(split);
+        let (c0, c1) = hp.c.data.split_at_mut(split);
+        half_rows(&p, h0, v0, c0, 0, 37);
+        half_rows(&p, h1, v1, c1, 37, rows);
+        let mut checked = 0;
+        for _ in 0..3000 {
+            let x = rng.below(140) as isize - 70;
+            let y = rng.below(130) as isize - 65;
+            let mv = [rng.below(64) as i32 - 32, rng.below(64) as i32 - 32];
+            let mut a = [0u8; 256];
+            let mut b = [0u8; 256];
+            if mc_luma_planes(&p, &hp, x, y, mv, &mut a) {
+                mc_luma(&p, x, y, mv, 16, 16, &mut b);
+                assert_eq!(a, b, "at ({x}, {y}) mv {mv:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 500);
+    }
+
+    #[test]
     fn sad_and_satd() {
         let a = [10u8; 256];
         let mut b = [10u8; 256];
         b[17] = 14;
         assert_eq!(sad16(&a, 16, &b, 16), 4);
-        assert_eq!(satd(&a, 16, &a, 16, 16, 16), 0);
-        assert!(satd(&a, 16, &b, 16, 16, 16) > 0);
+        assert_eq!(satd16(&a, 16, &a, 16), 0);
+        // Against the 4x4 reference on random blocks.
+        let mut rng = Rng(5);
+        for _ in 0..200 {
+            let x: Vec<u8> = (0..256).map(|_| rng.next() as u8).collect();
+            let y: Vec<u8> = (0..256).map(|_| rng.next() as u8).collect();
+            let mut want = 0;
+            for by in 0..4 {
+                for bx in 0..4 {
+                    let d: [i32; 16] = core::array::from_fn(|k| {
+                        let at = (by * 4 + k / 4) * 16 + bx * 4 + k % 4;
+                        i32::from(x[at]) - i32::from(y[at])
+                    });
+                    want += crate::transform::satd4(&d);
+                }
+            }
+            assert_eq!(satd16(&x, 16, &y, 16), want);
+            let mut want8 = 0;
+            for by in 0..2 {
+                for bx in 0..2 {
+                    let d: [i32; 16] = core::array::from_fn(|k| {
+                        let at = (by * 4 + k / 4) * 16 + bx * 4 + k % 4;
+                        i32::from(x[at]) - i32::from(y[at])
+                    });
+                    want8 += crate::transform::satd4(&d);
+                }
+            }
+            assert_eq!(satd8(&x, 16, &y, 16), want8);
+        }
     }
 }

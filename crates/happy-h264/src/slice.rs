@@ -5,7 +5,7 @@
 use crate::bits::{BitWriter, se_len};
 use crate::cavlc::write_block;
 use crate::deblock::BandPlanes;
-use crate::inter::{mc_chroma, mc_luma, sad16, sad16_limit, satd};
+use crate::inter::{mc_chroma, mc_luma, mc_luma_planes, sad8, sad16, sad16_limit, satd16, HalfPlanes};
 use crate::intra::{self, Edges};
 use crate::mb::{MbInfo, MbKind, Neighbour, mvp, skip_mv};
 use crate::params::SliceHeader;
@@ -31,6 +31,8 @@ pub struct FrameCtx<'a> {
     pub src: Source<'a>,
     /// The reference picture; `None` for an IDR.
     pub refp: Option<&'a Picture>,
+    /// The reference's half-sample planes, when this frame computed them.
+    pub half: Option<&'a HalfPlanes>,
     pub header: SliceHeader,
     /// Per macroblock: whether it is coded (damaged), or kept as it was.
     pub code: &'a [bool],
@@ -58,7 +60,6 @@ pub struct Band<'a> {
     pub rows: usize,
     pub planes: BandPlanes<'a>,
     pub info: &'a mut [MbInfo],
-    pub ana: &'a mut [Analysis],
 }
 
 /// What coding a slice produced.
@@ -72,6 +73,8 @@ pub struct SliceStats {
     pub coded: usize,
     pub skipped: usize,
     pub intra: usize,
+    /// Time spent analysing, coding and filtering, without waiting.
+    pub micros: f64,
 }
 
 /// A macroblock's coded syntax, filled before it is written.
@@ -140,153 +143,51 @@ fn mv_bits(mv: [i32; 2], pred: [i32; 2]) -> u32 {
     se_len(mv[0] - pred[0]) + se_len(mv[1] - pred[1])
 }
 
-pub struct SliceCoder<'f, 'b, 'p> {
-    f: &'f FrameCtx<'f>,
-    band: &'b mut Band<'p>,
-    w: BitWriter,
-    qp_prev: u8,
-    skip_run: u32,
-    stats: SliceStats,
-    c: Coded,
+/// The analysis of macroblock rows: motion search and complexity.
+pub struct Analyser<'f> {
+    pub f: &'f FrameCtx<'f>,
 }
 
-impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
-    pub fn new(f: &'f FrameCtx<'f>, band: &'b mut Band<'p>) -> Self {
-        Self {
-            f,
-            band,
-            w: BitWriter::with_capacity(4096),
-            qp_prev: 0,
-            skip_run: 0,
-            stats: SliceStats::default(),
-            c: Coded::new(),
-        }
-    }
-
-    // ---- Geometry -------------------------------------------------------------------------
-
-    #[inline]
-    fn mb_index(&self, mx: usize, my: usize) -> usize {
-        (my - self.band.row0) * self.f.mb_w + mx
-    }
-
-    /// The offset of luma sample (x, y) in the band (y absolute, inside the band).
-    #[inline]
-    fn yo(&self, x: usize, y: usize) -> usize {
-        (y - self.band.row0 * 16) * self.band.planes.ys + self.band.planes.ypad + x
-    }
-
-    #[inline]
-    fn co(&self, x: usize, y: usize) -> usize {
-        (y - self.band.row0 * 8) * self.band.planes.cs + self.band.planes.cpad + x
-    }
-
-    /// Whether the macroblocks to the left, above, above-right and above-left are available.
-    #[inline]
-    fn avail(&self, mx: usize, my: usize) -> (bool, bool, bool, bool) {
-        let top = my > self.band.row0;
-        (
-            mx > 0,
-            top,
-            top && mx + 1 < self.f.mb_w,
-            top && mx > 0,
-        )
-    }
-
-    /// Neighbours A, B, C (or D) of a 16x16 partition from the macroblock records.
-    fn neighbours(&self, mx: usize, my: usize) -> (Neighbour, Neighbour, Neighbour) {
-        let (l, t, tr, tl) = self.avail(mx, my);
-        let info = &*self.band.info;
-        let at = |x: usize, y: usize| &info[(y - self.band.row0) * self.f.mb_w + x];
-        let a = if l {
-            Neighbour::of(at(mx - 1, my), 3)
-        } else {
-            Neighbour::NONE
-        };
-        let b = if t {
-            Neighbour::of(at(mx, my - 1), 12)
-        } else {
-            Neighbour::NONE
-        };
-        let c = if tr {
-            Neighbour::of(at(mx + 1, my - 1), 12)
-        } else if tl {
-            Neighbour::of(at(mx - 1, my - 1), 15)
-        } else {
-            Neighbour::NONE
-        };
-        (a, b, c)
-    }
-
-    /// The same neighbours from this frame's analyses, for the motion search.
-    fn ana_pred(&self, mx: usize, my: usize) -> ([i32; 2], [[i32; 2]; 3]) {
-        let (l, t, tr, tl) = self.avail(mx, my);
-        let ana = &*self.band.ana;
-        let n = |ok: bool, x: usize, y: usize| -> Neighbour {
-            if !ok {
-                return Neighbour::NONE;
-            }
-            let i = (y - self.band.row0) * self.f.mb_w + x;
-            Neighbour {
-                available: true,
-                ref_idx: 0,
-                mv: ana[i].mv,
-            }
-        };
-        let a = n(l, mx.wrapping_sub(1), my);
-        let b = n(t, mx, my.wrapping_sub(1));
-        let c = if tr {
-            n(true, mx + 1, my - 1)
-        } else {
-            n(tl, mx.wrapping_sub(1), my.wrapping_sub(1))
-        };
-        (mvp(a, b, c), [a.mv, b.mv, c.mv])
-    }
-
-    // ---- Analysis -------------------------------------------------------------------------
-
-    /// Analyses every macroblock of the band and returns their total complexity.
-    pub fn analyse(&mut self, qp: u8) -> u64 {
+impl Analyser<'_> {
+    /// Analyses macroblock row `my` into `row` (which holds the previous frame's analyses,
+    /// whose vectors seed the search) and returns its total complexity. Rows are independent,
+    /// so any thread may take any row: the left neighbour and the previous frame predict.
+    pub fn analyse_row(&self, my: usize, row: &mut [Analysis], qp: u8) -> u64 {
         let lam = lambda(qp);
         let mut total = 0u64;
-        for my in self.band.row0..self.band.row0 + self.band.rows {
-            for mx in 0..self.f.mb_w {
-                let i = self.mb_index(mx, my);
-                let gi = my * self.f.mb_w + mx;
-                let a = if !self.f.code[gi] {
-                    Analysis::default()
-                } else if self.f.refp.is_none() {
-                    let cplx = self.intra_estimate(mx, my);
-                    Analysis {
-                        mv: [0, 0],
-                        sad: 0,
-                        cplx,
-                    }
-                } else {
-                    let (pred, near) = self.ana_pred(mx, my);
-                    let colocated = self.band.info[i].mvs[0];
-                    let (mv, sad, cost) = self.search(
-                        mx,
-                        my,
-                        pred,
-                        &near,
-                        [i32::from(colocated[0]), i32::from(colocated[1])],
-                        lam,
-                    );
-                    let mut cplx = cost;
-                    if sad > 16 * 16 * 6 {
-                        cplx = cplx.min(self.intra_estimate(mx, my) + 4 * lam);
-                    }
-                    Analysis { mv, sad, cplx }
-                };
-                self.band.ana[i] = a;
-                total += u64::from(a.cplx);
-            }
+        let mut left: Option<[i32; 2]> = None;
+        for mx in 0..self.f.mb_w {
+            let a = if !self.f.code[my * self.f.mb_w + mx] {
+                left = None;
+                Analysis::default()
+            } else if self.f.refp.is_none() {
+                Analysis {
+                    mv: [0, 0],
+                    sad: 0,
+                    cplx: self.intra_estimate(mx, my),
+                }
+            } else {
+                let pred = left.unwrap_or([0, 0]);
+                let near = [
+                    left.unwrap_or([0, 0]),
+                    row[mx].mv,
+                    row.get(mx + 1).map_or([0, 0], |r| r.mv),
+                ];
+                let (mv, sad, cost) = self.search(mx, my, pred, &near, lam);
+                let mut cplx = cost;
+                if sad > 16 * 16 * 6 {
+                    cplx = cplx.min(self.intra_estimate(mx, my) + 4 * lam);
+                }
+                left = Some(mv);
+                Analysis { mv, sad, cplx }
+            };
+            row[mx] = a;
+            total += u64::from(a.cplx);
         }
         total
     }
 
-    /// The best Intra_16x16 SATD of DC, vertical and horizontal predicted from the source
+    /// The best Intra_16x16 SAD of DC, vertical and horizontal predicted from the source
     /// itself: the intra complexity estimate.
     fn intra_estimate(&self, mx: usize, my: usize) -> u32 {
         let s = self.f.src;
@@ -295,7 +196,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         let org = y0 * s.ys + x0;
         let mut top = [0u8; 16];
         let mut left = [0u8; 16];
-        let has_top = my > self.band.row0;
+        let has_top = my > 0;
         let has_left = mx > 0;
         if has_top {
             top.copy_from_slice(&s.y[org - s.ys..org - s.ys + 16]);
@@ -315,7 +216,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         for mode in [intra::I16_DC, intra::I16_V, intra::I16_H] {
             if intra::i16_available(mode, &e) {
                 intra::pred16(mode, &e, &mut pred);
-                best = best.min(satd(&s.y[org..], s.ys, &pred, 16, 16, 16));
+                best = best.min(sad16(&s.y[org..], s.ys, &pred, 16));
             }
         }
         best
@@ -346,7 +247,6 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         my: usize,
         pred: [i32; 2],
         near: &[[i32; 2]; 3],
-        colocated: [i32; 2],
         lam: u32,
     ) -> ([i32; 2], u32, u32) {
         let r = self.f.refp.unwrap();
@@ -373,7 +273,6 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         for v in near {
             push(round(*v));
         }
-        push(round(colocated));
         if let Some(g) = self.f.global {
             push(round(g));
         }
@@ -439,7 +338,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                     if c[0].abs() > self.f.mv_max[0] || c[1].abs() > self.f.mv_max[1] {
                         continue;
                     }
-                    mc_luma(&r.y, x0, y0, c, 16, 16, &mut buf);
+                    mc16(self.f, mx, my, c, &mut buf);
                     let sad = sad16(src, s.ys, &buf, 16);
                     let cost = sad + lam * mv_bits(c, pred);
                     if cost < best_cost {
@@ -451,6 +350,101 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
             }
         }
         (mv, best_sad, best_cost)
+    }
+}
+
+/// The 16x16 luma prediction of macroblock (mx, my) with `mv`.
+#[inline]
+fn mc16(f: &FrameCtx, mx: usize, my: usize, mv: [i32; 2], out: &mut [u8; 256]) {
+    let r = f.refp.unwrap();
+    let (x, y) = ((mx * 16) as isize, (my * 16) as isize);
+    if let Some(hp) = f.half
+        && mc_luma_planes(&r.y, hp, x, y, mv, out)
+    {
+        return;
+    }
+    mc_luma(&r.y, x, y, mv, 16, 16, out);
+}
+
+pub struct SliceCoder<'f, 'b, 'p> {
+    f: &'f FrameCtx<'f>,
+    band: &'b mut Band<'p>,
+    /// The band's analyses.
+    ana: &'b [Analysis],
+    w: BitWriter,
+    qp_prev: u8,
+    skip_run: u32,
+    stats: SliceStats,
+    c: Coded,
+}
+
+impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
+    pub fn new(f: &'f FrameCtx<'f>, band: &'b mut Band<'p>, ana: &'b [Analysis]) -> Self {
+        Self {
+            f,
+            band,
+            ana,
+            w: BitWriter::with_capacity(4096),
+            qp_prev: 0,
+            skip_run: 0,
+            stats: SliceStats::default(),
+            c: Coded::new(),
+        }
+    }
+
+    // ---- Geometry -------------------------------------------------------------------------
+
+    #[inline]
+    fn mb_index(&self, mx: usize, my: usize) -> usize {
+        (my - self.band.row0) * self.f.mb_w + mx
+    }
+
+    /// The offset of luma sample (x, y) in the band (y absolute, inside the band).
+    #[inline]
+    fn yo(&self, x: usize, y: usize) -> usize {
+        (y - self.band.row0 * 16) * self.band.planes.ys + self.band.planes.ypad + x
+    }
+
+    #[inline]
+    fn co(&self, x: usize, y: usize) -> usize {
+        (y - self.band.row0 * 8) * self.band.planes.cs + self.band.planes.cpad + x
+    }
+
+    /// Whether the macroblocks to the left, above, above-right and above-left are available.
+    #[inline]
+    fn avail(&self, mx: usize, my: usize) -> (bool, bool, bool, bool) {
+        let top = my > self.band.row0;
+        (
+            mx > 0,
+            top,
+            top && mx + 1 < self.f.mb_w,
+            top && mx > 0,
+        )
+    }
+
+    /// Neighbours A, B, C (or D) of a 16x16 partition from the macroblock records.
+    fn neighbours(&self, mx: usize, my: usize) -> (Neighbour, Neighbour, Neighbour) {
+        let (l, t, tr, tl) = self.avail(mx, my);
+        let info = &*self.band.info;
+        let at = |x: usize, y: usize| &info[(y - self.band.row0) * self.f.mb_w + x];
+        let a = if l {
+            Neighbour::of(at(mx - 1, my), 3)
+        } else {
+            Neighbour::NONE
+        };
+        let b = if t {
+            Neighbour::of(at(mx, my - 1), 12)
+        } else {
+            Neighbour::NONE
+        };
+        let c = if tr {
+            Neighbour::of(at(mx + 1, my - 1), 12)
+        } else if tl {
+            Neighbour::of(at(mx - 1, my - 1), 15)
+        } else {
+            Neighbour::NONE
+        };
+        (a, b, c)
     }
 
     // ---- Coding ---------------------------------------------------------------------------
@@ -470,7 +464,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         let mut row_cplx = vec![0f64; self.band.rows];
         for (r, rc) in row_cplx.iter_mut().enumerate() {
             let base = r * f.mb_w;
-            *rc = self.band.ana[base..base + f.mb_w]
+            *rc = self.ana[base..base + f.mb_w]
                 .iter()
                 .map(|a| f64::from(a.cplx))
                 .sum();
@@ -495,13 +489,13 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                     qp
                 };
                 if idr {
-                    self.code_intra_mb(mx, my, if over { 51 } else { mb_qp }, true);
+                    self.code_intra_mb(mx, my, if over { 51 } else { mb_qp }, true, None);
                 } else if !f.code[gi] || over {
                     self.keep_mb(mx, my);
                 } else {
                     self.code_p_mb(mx, my, mb_qp);
                 }
-                let cplx = f64::from(self.band.ana[i].cplx);
+                let cplx = f64::from(self.ana[i].cplx);
                 if cplx > 0.0 && (idr || f.code[gi]) {
                     let used = self.band.info[i].qp;
                     predicted += cplx / qstep(used);
@@ -596,18 +590,18 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         let (a, b, c) = self.neighbours(mx, my);
         let pred = mvp(a, b, c);
         let smv = skip_mv(a, b, c);
-        let ana = self.band.ana[i];
+        let ana = self.ana[i];
         let s = f.src;
         let sorg = my * 16 * s.ys + mx * 16;
         let (x0, y0) = ((mx * 16) as isize, (my * 16) as isize);
 
         let mut py = [0u8; 256];
         let mut mv = ana.mv;
-        mc_luma(&r.y, x0, y0, mv, 16, 16, &mut py);
+        mc16(f, mx, my, mv, &mut py);
         let mut cost = ana.sad + lam * (mv_bits(mv, pred) + 1);
         if smv != mv {
             let mut ps = [0u8; 256];
-            mc_luma(&r.y, x0, y0, smv, 16, 16, &mut ps);
+            mc16(f, mx, my, smv, &mut ps);
             let sad = sad16(&s.y[sorg..], s.ys, &ps, 16);
             if sad <= cost {
                 mv = smv;
@@ -619,10 +613,10 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         // Intra when the prediction is poor.
         if cost > 16 * 16 * 4 + 8 * lam {
             let inter_satd =
-                satd(&s.y[sorg..], s.ys, &py, 16, 16, 16) + lam * (mv_bits(mv, pred) + 1);
-            let (_, i16_cost) = self.best_i16(mx, my);
-            if i16_cost + 6 * lam < inter_satd {
-                self.code_intra_mb(mx, my, qp, false);
+                satd16(&s.y[sorg..], s.ys, &py, 16) + lam * (mv_bits(mv, pred) + 1);
+            let best = self.best_i16(mx, my);
+            if best.1 + 6 * lam < inter_satd {
+                self.code_intra_mb(mx, my, qp, false, Some(best));
                 return;
             }
         }
@@ -674,7 +668,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                 continue;
             }
             intra::pred16(mode, &e, &mut pred);
-            let cost = satd(&s.y[sorg..], s.ys, &pred, 16, 16, 16);
+            let cost = satd16(&s.y[sorg..], s.ys, &pred, 16);
             if cost < best.1 {
                 best = (mode, cost);
             }
@@ -719,11 +713,11 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
     }
 
     /// Codes an intra macroblock, choosing between Intra_16x16 and Intra_4x4.
-    fn code_intra_mb(&mut self, mx: usize, my: usize, qp: u8, i_slice: bool) {
+    fn code_intra_mb(&mut self, mx: usize, my: usize, qp: u8, i_slice: bool, i16: Option<(u8, u32)>) {
         let lam = lambda(qp);
         let q = Quant::new(qp, true);
         let qc = Quant::new(chroma_qp(qp), true);
-        let (mode16, cost16) = self.best_i16(mx, my);
+        let (mode16, cost16) = i16.unwrap_or_else(|| self.best_i16(mx, my));
 
         // Intra_4x4 when 16x16 does not already predict well.
         let mut use_i4 = false;
@@ -771,7 +765,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
             }
             intra::pred_chroma(mode, &eu, &mut pu);
             intra::pred_chroma(mode, &ev, &mut pv);
-            let cost = satd(&s.u[corg..], s.cs, &pu, 8, 8, 8) + satd(&s.v[corg..], s.cs, &pv, 8, 8, 8);
+            let cost = sad8(&s.u[corg..], s.cs, &pu, 8) + sad8(&s.v[corg..], s.cs, &pv, 8);
             if cost < best.1 {
                 best = (mode, cost);
             }
@@ -920,19 +914,34 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                     &s.y[sorg + (by * 4 + yy) * s.ys + bx * 4..][..4],
                 );
             }
+            // Fast decision: vertical, horizontal, DC and the predicted mode, then the two
+            // directions beside the best of those.
             let mut best = (2u8, u32::MAX, [0u8; 16]);
             let mut pred = [0u8; 16];
-            for mode in 0..9u8 {
-                if !intra::i4_available(mode, &e) {
-                    continue;
+            let mut tried = 0u16;
+            let mut try_mode = |mode: u8, best: &mut (u8, u32, [u8; 16])| {
+                if tried & (1 << mode) != 0 || !intra::i4_available(mode, &e) {
+                    return;
                 }
+                tried |= 1 << mode;
                 intra::pred4(mode, &e, &mut pred);
                 let diff: [i32; 16] = core::array::from_fn(|k| i32::from(src[k]) - i32::from(pred[k]));
                 let bits = if mode == predicted { 1 } else { 4 };
                 let cost = satd4(&diff) + lam * bits;
                 if cost < best.1 {
-                    best = (mode, cost, pred);
+                    *best = (mode, cost, pred);
                 }
+            };
+            for mode in [intra::I4_V, intra::I4_H, intra::I4_DC, predicted] {
+                try_mode(mode, &mut best);
+            }
+            let around: [u8; 2] = match best.0 {
+                intra::I4_V => [intra::I4_VL, intra::I4_VR],
+                intra::I4_H => [intra::I4_HD, intra::I4_HU],
+                _ => [intra::I4_DDL, intra::I4_DDR],
+            };
+            for mode in around {
+                try_mode(mode, &mut best);
             }
             let (mode, cost, pred) = best;
             modes[rb] = mode;

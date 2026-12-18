@@ -41,17 +41,19 @@ mod slice;
 mod tables;
 mod transform;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::time::Instant;
 
 use bits::{NalType, write_nal};
 use deblock::{BandPlanes, deblock_band};
+use inter::HalfPlanes;
 use mb::MbInfo;
 pub use params::Color;
 use params::{SliceHeader, Sps, level_for, max_mv_y, pps_rbsp};
 use picture::{Picture, Plane};
 use rc::{FramePlan, RateControl, SlicePlan};
-use slice::{Analysis, Band, FrameCtx, SliceCoder, SliceStats, Source};
+use slice::{Analyser, Analysis, Band, FrameCtx, SliceCoder, SliceStats, Source};
 
 /// How the deblocking filter runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -331,6 +333,13 @@ pub struct Encoder {
     prev_valid: bool,
     /// Where the next refresh scan starts.
     refresh_cursor: usize,
+    /// Threads available, and each macroblock row's time per coded macroblock (µs) for
+    /// balancing the slices.
+    threads: usize,
+    row_cost: Vec<f64>,
+    /// The reference's half-sample planes, and whether they are the current reference's.
+    half: HalfPlanes,
+    half_valid: bool,
 }
 
 impl Encoder {
@@ -403,6 +412,10 @@ impl Encoder {
             prev_luma: vec![0; mb_w * 16 * mb_h * 16],
             prev_valid: false,
             refresh_cursor: 0,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            row_cost: vec![1.0; mb_h],
+            half: HalfPlanes::new(&Picture::new(mb_w, mb_h).y),
+            half_valid: false,
             cfg,
         })
     }
@@ -470,21 +483,62 @@ impl Encoder {
         )
     }
 
+    /// The slices' rows: `n` bands whose expected coding time is about equal, from the time
+    /// each row's coded macroblocks took in the previous frames.
     fn slice_rows(&self) -> Vec<(usize, usize)> {
         let n = if self.cfg.slices == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+            self.threads.min(8)
         } else {
             self.cfg.slices
         }
         .clamp(1, self.mb_h);
+        let weights: Vec<f64> = (0..self.mb_h)
+            .map(|my| {
+                let coded = self.code[my * self.mb_w..(my + 1) * self.mb_w]
+                    .iter()
+                    .filter(|&&c| c)
+                    .count() as f64;
+                // Kept macroblocks cost a little too.
+                (coded + 0.05 * self.mb_w as f64) * self.row_cost[my]
+            })
+            .collect();
+        let total: f64 = weights.iter().sum();
         let mut rows = Vec::with_capacity(n);
         let mut row0 = 0;
+        let mut acc = 0.0;
         for i in 0..n {
-            let r = self.mb_h / n + usize::from(i < self.mb_h % n);
-            rows.push((row0, r));
-            row0 += r;
+            let left_slices = n - i - 1;
+            let goal = total * (i + 1) as f64 / n as f64;
+            let mut end = row0 + 1;
+            acc += weights[row0];
+            while end < self.mb_h - left_slices && acc + weights[end] / 2.0 <= goal {
+                acc += weights[end];
+                end += 1;
+            }
+            if i == n - 1 {
+                end = self.mb_h;
+            }
+            rows.push((row0, end - row0));
+            row0 = end;
         }
         rows
+    }
+
+    /// Learns each row's time per coded macroblock from the slices' times.
+    fn learn_row_cost(&mut self, slices: &[(usize, usize)], micros: &[f64]) {
+        for (&(row0, rows), &t) in slices.iter().zip(micros) {
+            let coded = self.code[row0 * self.mb_w..(row0 + rows) * self.mb_w]
+                .iter()
+                .filter(|&&c| c)
+                .count();
+            if coded < rows {
+                continue;
+            }
+            let per = t / (coded as f64 + 0.05 * (rows * self.mb_w) as f64);
+            for c in &mut self.row_cost[row0..row0 + rows] {
+                *c = 0.5 * *c + 0.5 * per;
+            }
+        }
     }
 
     /// Encodes one frame and appends its access unit (Annex B) to `out`. `damage` says which
@@ -526,6 +580,9 @@ impl Encoder {
             }
         }
         let damaged = self.code.iter().filter(|&&c| c).count();
+        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+            eprintln!("code map {:?}", start.elapsed());
+        }
         if idr {
             self.frame_num = 0;
             self.rc.reset_buffer();
@@ -534,23 +591,50 @@ impl Encoder {
 
         // Everything below borrows the encoder's parts separately.
         let mut source_bufs = std::mem::take(&mut self.padded);
-        let src = Encoder::source_with(&mut source_bufs, mb_w, mb_h, frame);
+        let src = Encoder::source_with(&mut source_bufs, mb_w, mb_h, frame, self.threads);
         if !idr && self.cfg.refresh && damaged * 4 < mb_w * mb_h {
             self.select_refresh(src);
         }
         let coded = self.code.iter().filter(|&&c| c).count();
+        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+            eprintln!("refresh {:?}", start.elapsed());
+        }
 
         let mv_max = [8188, max_mv_y(self.level)];
-        let global = if !idr && self.cfg.scroll_detection && self.prev_valid && damaged > 0 {
-            self.detect_scroll(src).map(|g| {
-                [
-                    (g[0] * 4).clamp(-mv_max[0], mv_max[0]),
-                    (g[1] * 4).clamp(-mv_max[1], mv_max[1]),
-                ]
-            })
-        } else {
-            None
+        let slices = self.slice_rows();
+        let scrolling = !idr && self.cfg.scroll_detection && self.prev_valid && damaged > 0;
+        let scroll = || {
+            scrolling
+                .then(|| detect_scroll(&self.code, mb_w, mb_h, self.level, &self.prev_luma, src))
+                .flatten()
         };
+        // Half-sample planes pay off once enough of the picture moves; scroll detection runs
+        // while they are computed.
+        let tq = Instant::now();
+        let global = if !idr && !self.half_valid && coded * 8 >= mb_w * mb_h {
+            let scroll = || {
+                let t = Instant::now();
+                let g = scroll();
+                if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+                    eprintln!("scroll {:?}", t.elapsed());
+                }
+                g
+            };
+            let g = Encoder::compute_half(&self.refp, &mut self.half, self.threads.clamp(1, 16), scroll);
+            self.half_valid = true;
+            if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+                eprintln!("half+scroll {:?} before {:?}", tq.elapsed(), tq - start);
+            }
+            g
+        } else {
+            scroll()
+        };
+        let global = global.map(|g| {
+            [
+                (g[0] * 4).clamp(-mv_max[0], mv_max[0]),
+                (g[1] * 4).clamp(-mv_max[1], mv_max[1]),
+            ]
+        });
 
         let header = SliceHeader {
             first_mb: 0,
@@ -560,7 +644,6 @@ impl Encoder {
             qp: 26,
             deblock: self.cfg.deblocking.idc(),
         };
-        let slices = self.slice_rows();
         let n = slices.len();
         let post_deblock = self.cfg.deblocking == Deblocking::Full && n > 1;
         let in_slice_deblock = match self.cfg.deblocking {
@@ -576,6 +659,7 @@ impl Encoder {
             mb_h,
             src,
             refp: if idr { None } else { Some(&self.refp) },
+            half: (!idr && self.half_valid).then_some(&self.half),
             header,
             code: &self.code,
             global,
@@ -595,18 +679,15 @@ impl Encoder {
             let mut u_rest = &mut cur.u.data[cpad * cs..(cpad + mb_h * 8) * cs];
             let mut v_rest = &mut cur.v.data[cpad * cs..(cpad + mb_h * 8) * cs];
             let mut info_rest = &mut self.info[..];
-            let mut ana_rest = &mut self.ana[..];
             for &(row0, rows) in &slices {
                 let (y, yr) = y_rest.split_at_mut(rows * 16 * ys);
                 let (u, ur) = u_rest.split_at_mut(rows * 8 * cs);
                 let (v, vr) = v_rest.split_at_mut(rows * 8 * cs);
                 let (info, ir) = info_rest.split_at_mut(rows * mb_w);
-                let (ana, ar) = ana_rest.split_at_mut(rows * mb_w);
                 y_rest = yr;
                 u_rest = ur;
                 v_rest = vr;
                 info_rest = ir;
-                ana_rest = ar;
                 bands.push(Band {
                     row0,
                     rows,
@@ -620,33 +701,48 @@ impl Encoder {
                         cpad,
                     },
                     info,
-                    ana,
                 });
             }
         }
 
-        let shared = Mutex::new((vec![0u64; n], None::<FramePlan>));
+        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+            eprintln!("setup {:?}", start.elapsed());
+        }
+        // Analysis goes row by row to whichever thread is free; coding goes slice by slice.
+        let rows_ana: Vec<Mutex<&mut [Analysis]>> = self.ana.chunks_mut(mb_w).map(Mutex::new).collect();
+        let next_row = AtomicUsize::new(0);
+        let planned = Mutex::new(None::<(FramePlan, u64)>);
         let barrier = Barrier::new(n);
         let (ywidth, cwidth) = (mb_w * 16, mb_w * 8);
         let run = |i: usize, band: &mut Band| -> SliceStats {
-            let mut coder = SliceCoder::new(&ctx, band);
-            let cplx = coder.analyse(analysis_qp);
-            shared.lock().unwrap().0[i] = cplx;
+            let t0 = Instant::now();
+            let analyser = Analyser { f: &ctx };
+            loop {
+                let my = next_row.fetch_add(1, Ordering::Relaxed);
+                if my >= mb_h {
+                    break;
+                }
+                analyser.analyse_row(my, &mut rows_ana[my].lock().unwrap(), analysis_qp);
+            }
+            let t1 = Instant::now();
             if barrier.wait().is_leader() {
-                let mut s = shared.lock().unwrap();
-                let total: u64 = s.0.iter().sum();
-                s.1 = Some(rc.plan(idr, total as f64, total_coded));
+                let total: u64 = rows_ana
+                    .iter()
+                    .map(|r| r.lock().unwrap().iter().map(|a| u64::from(a.cplx)).sum::<u64>())
+                    .sum();
+                *planned.lock().unwrap() = Some((rc.plan(idr, total as f64, total_coded), total));
             }
             barrier.wait();
-            let (plan, share) = {
-                let s = shared.lock().unwrap();
-                let total: u64 = s.0.iter().sum();
-                let share = if total > 0 {
-                    s.0[i] as f64 / total as f64
-                } else {
-                    1.0 / n as f64
-                };
-                (s.1.unwrap(), share)
+            let (plan, total) = planned.lock().unwrap().unwrap();
+            let mut ana = Vec::with_capacity(band.rows * mb_w);
+            for row in &rows_ana[band.row0..band.row0 + band.rows] {
+                ana.extend_from_slice(&row.lock().unwrap());
+            }
+            let cplx: u64 = ana.iter().map(|a| u64::from(a.cplx)).sum();
+            let share = if total > 0 {
+                cplx as f64 / total as f64
+            } else {
+                1.0 / n as f64
             };
             let slice_plan = SlicePlan {
                 frame_qp: plan.qp,
@@ -665,11 +761,25 @@ impl Encoder {
                 k: plan.k,
                 complexity: cplx as f64,
             };
-            let coder = SliceCoder::new(&ctx, band);
+            let t2 = Instant::now();
+            let coder = SliceCoder::new(&ctx, band, &ana);
             let stats = coder.encode(slice_plan);
+            let t3 = Instant::now();
             if in_slice_deblock {
                 deblock_band(&mut band.planes, band.info, mb_w, 0, None);
             }
+            if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+                eprintln!(
+                    "slice {i} rows {}: analyse {:?} wait {:?} code {:?} deblock {:?}",
+                    band.rows,
+                    t1 - t0,
+                    t2 - t1,
+                    t3 - t2,
+                    t3.elapsed()
+                );
+            }
+            let mut stats = stats;
+            stats.micros = t2.elapsed().as_secs_f64() * 1e6;
             if !post_deblock {
                 let p = &mut band.planes;
                 Plane::extend_rows(p.y, p.ys, ywidth, p.ypad);
@@ -694,7 +804,8 @@ impl Encoder {
             })
         };
         drop(bands);
-        let frame_qp = shared.lock().unwrap().1.map_or(26, |p| p.qp);
+        let frame_qp = planned.lock().unwrap().map_or(26, |p| p.0.qp);
+        drop(rows_ana);
         drop(ctx);
 
         if post_deblock {
@@ -718,6 +829,9 @@ impl Encoder {
             self.cur.v.extend_top_bottom();
         }
 
+        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
+            eprintln!("slices done {:?}", start.elapsed());
+        }
         // The access unit.
         let before = out.len();
         if idr {
@@ -729,6 +843,10 @@ impl Encoder {
         let mut qp_sum = 0;
         let mut qp_n = 0;
         let (mut skipped, mut intra) = (0, 0);
+        if !idr {
+            let micros: Vec<f64> = results.iter().map(|r| r.micros).collect();
+            self.learn_row_cost(&slices, &micros);
+        }
         for s in &results {
             write_nal(out, if idr { 3 } else { 2 }, kind, &s.rbsp);
             predicted += s.predicted;
@@ -766,6 +884,7 @@ impl Encoder {
 
         std::mem::swap(&mut self.cur, &mut self.refp);
         self.have_ref = true;
+        self.half_valid = false;
         if idr {
             self.force_idr = false;
             self.idr_pic_id = (self.idr_pic_id + 1) % 65536;
@@ -784,11 +903,14 @@ impl Encoder {
         })
     }
 
+    /// The source in coded size: the frame itself when it is, else a copy padded by repeating
+    /// its last column and row, made on `threads` threads.
     fn source_with<'a>(
         bufs: &'a mut [Vec<u8>; 3],
         mb_w: usize,
         mb_h: usize,
         frame: &I420Frame<'a>,
+        threads: usize,
     ) -> Source<'a> {
         let (cw, ch) = (mb_w * 16, mb_h * 16);
         let (fw, fh) = (frame.width as usize, frame.height as usize);
@@ -801,21 +923,35 @@ impl Encoder {
                 cs: frame.u_stride,
             };
         }
-        fn pad(dst: &mut Vec<u8>, src: &[u8], stride: usize, w: usize, h: usize, cw: usize, ch: usize) {
-            dst.resize(cw * ch, 0);
-            for y in 0..ch {
-                let sy = y.min(h - 1);
+        /// Rows `y0..` of the padded plane into `dst`.
+        fn pad(dst: &mut [u8], y0: usize, src: &[u8], stride: usize, w: usize, h: usize, cw: usize) {
+            for (i, out) in dst.chunks_exact_mut(cw).enumerate() {
+                let sy = (y0 + i).min(h - 1);
                 let row = &src[sy * stride..sy * stride + w];
-                let out = &mut dst[y * cw..y * cw + cw];
                 out[..w].copy_from_slice(row);
                 let last = row[w - 1];
                 out[w..].fill(last);
             }
         }
         let [py, pu, pv] = bufs;
-        pad(py, frame.y, frame.y_stride, fw, fh, cw, ch);
-        pad(pu, frame.u, frame.u_stride, fw / 2, fh / 2, cw / 2, ch / 2);
-        pad(pv, frame.v, frame.v_stride, fw / 2, fh / 2, cw / 2, ch / 2);
+        py.resize(cw * ch, 0);
+        pu.resize(cw * ch / 4, 0);
+        pv.resize(cw * ch / 4, 0);
+        let n = threads.clamp(1, 8);
+        let band = (ch / 2).div_ceil(n);
+        std::thread::scope(|scope| {
+            for (i, (y, (u, v))) in py
+                .chunks_mut(2 * band * cw)
+                .zip(pu.chunks_mut(band * cw / 2).zip(pv.chunks_mut(band * cw / 2)))
+                .enumerate()
+            {
+                scope.spawn(move || {
+                    pad(y, 2 * band * i, frame.y, frame.y_stride, fw, fh, cw);
+                    pad(u, band * i, frame.u, frame.u_stride, fw / 2, fh / 2, cw / 2);
+                    pad(v, band * i, frame.v, frame.v_stride, fw / 2, fh / 2, cw / 2);
+                });
+            }
+        });
         Source {
             y: py,
             ys: cw,
@@ -823,6 +959,35 @@ impl Encoder {
             v: pv,
             cs: cw / 2,
         }
+    }
+
+    /// Computes the reference's half-sample planes on `n` threads, a band of rows each, while
+    /// this thread runs `meanwhile`.
+    fn compute_half<T: Send>(
+        refp: &Picture,
+        half: &mut HalfPlanes,
+        n: usize,
+        meanwhile: impl FnOnce() -> T + Send,
+    ) -> T {
+        let r = &refp.y;
+        let rows = r.height + 2 * r.pad;
+        let s = r.stride;
+        let per = rows.div_ceil(n);
+        let HalfPlanes { h, v, c } = half;
+        let bands = h
+            .data
+            .chunks_mut(per * s)
+            .zip(v.data.chunks_mut(per * s))
+            .zip(c.data.chunks_mut(per * s))
+            .enumerate();
+        std::thread::scope(|scope| {
+            for (i, ((h, v), c)) in bands {
+                let y0 = i * per;
+                let y1 = (y0 + per).min(rows);
+                scope.spawn(move || inter::half_rows(r, h, v, c, y0, y1));
+            }
+            meanwhile()
+        })
     }
 
     /// Marks static macroblocks for re-coding, while their estimated cost fits half a frame's
@@ -862,37 +1027,44 @@ impl Encoder {
         self.refresh_cursor = 0;
     }
 
-    /// The scroll or move of the damaged region's bounding box, in whole samples.
-    fn detect_scroll(&self, src: Source) -> Option<[i32; 2]> {
-        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
-        for my in 0..self.mb_h {
-            for mx in 0..self.mb_w {
-                if self.code[my * self.mb_w + mx] {
-                    x0 = x0.min(mx);
-                    x1 = x1.max(mx + 1);
-                    y0 = y0.min(my);
-                    y1 = y1.max(my + 1);
-                }
-            }
-        }
-        if x1 == 0 {
-            return None;
-        }
-        let (cw, ch) = (self.mb_w * 16, self.mb_h * 16);
-        let cur = scroll::Luma {
-            data: src.y,
-            stride: src.ys,
-            width: cw,
-            height: ch,
-        };
-        let prev = scroll::Luma {
-            data: &self.prev_luma,
-            stride: cw,
-            width: cw,
-            height: ch,
-        };
-        let max_shift = (ch / 2).min(max_mv_y(self.level) as usize / 4);
-        scroll::detect(cur, prev, (x0 * 16, x1 * 16, y0 * 16, y1 * 16), max_shift)
-    }
 }
 
+/// The scroll or move of the coded region's bounding box, in whole samples.
+fn detect_scroll(
+    code: &[bool],
+    mb_w: usize,
+    mb_h: usize,
+    level: u8,
+    prev_luma: &[u8],
+    src: Source,
+) -> Option<[i32; 2]> {
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+    for my in 0..mb_h {
+        for mx in 0..mb_w {
+            if code[my * mb_w + mx] {
+                x0 = x0.min(mx);
+                x1 = x1.max(mx + 1);
+                y0 = y0.min(my);
+                y1 = y1.max(my + 1);
+            }
+        }
+    }
+    if x1 == 0 {
+        return None;
+    }
+    let (cw, ch) = (mb_w * 16, mb_h * 16);
+    let cur = scroll::Luma {
+        data: src.y,
+        stride: src.ys,
+        width: cw,
+        height: ch,
+    };
+    let prev = scroll::Luma {
+        data: prev_luma,
+        stride: cw,
+        width: cw,
+        height: ch,
+    };
+    let max_shift = (ch / 2).min(max_mv_y(level) as usize / 4);
+    scroll::detect(cur, prev, (x0 * 16, x1 * 16, y0 * 16, y1 * 16), max_shift)
+}

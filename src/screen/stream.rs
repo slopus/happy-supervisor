@@ -790,11 +790,10 @@ fn encode_loop(shared: &Shared, layer: &Layer) {
             &scaled
         };
         let damage = scale_damage(&frame.damage, frame.frame.width, frame.frame.height, w, h);
-        let idr = lock(&layer.keyframes).next_is_idr(super::mono_us() / 1000);
-        if idr {
-            encoder.force_idr();
+        if let Some(why) = lock(&layer.keyframes).next_idr(super::mono_us() / 1000) {
+            encoder.force_idr(why);
         }
-        let unit = match encoder.encode(picture, &damage) {
+        let unit = match encoder.encode(picture, &damage, frame.timestamp_us) {
             Ok(Some(unit)) => unit,
             Ok(None) => continue,
             Err(err) => {

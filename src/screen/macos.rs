@@ -50,7 +50,7 @@ use crate::protocol::{ScreenEncoder, ScreenInfo, ScreenInput, ScreenSource, Scre
 
 use super::audio::PcmRing;
 use super::convert::{I420, fit, i420_to_nv12, nv12_to_i420};
-use super::encode::{AccessUnit, Damage, VideoEncoder, avcc_to_annex_b};
+use super::encode::{AccessUnit, Damage, Idr, VideoEncoder, avcc_to_annex_b};
 use super::input::InputSink;
 use super::keymap::mac_key;
 use super::platform::{AudioSource, Captured, Controls, Platform, Pointer, PointerSample, Source};
@@ -966,6 +966,8 @@ impl Controls for MacControls {
 pub struct VideoToolbox {
     session: CFRetained<VTCompressionSession>,
     size: (usize, usize),
+    fps: u32,
+    bitrate: u32,
     force: bool,
     output: Arc<Mutex<Vec<Result<Option<AccessUnit>>>>>,
 }
@@ -1029,6 +1031,8 @@ impl VideoToolbox {
         let encoder = Self {
             session,
             size: (width as usize, height as usize),
+            fps,
+            bitrate,
             force: false,
             output: Arc::default(),
         };
@@ -1068,7 +1072,12 @@ impl VideoToolbox {
 }
 
 impl VideoEncoder for VideoToolbox {
-    fn encode(&mut self, frame: &I420, _damage: &[Damage]) -> Result<Option<AccessUnit>> {
+    fn encode(
+        &mut self,
+        frame: &I420,
+        _damage: &[Damage],
+        timestamp_us: u64,
+    ) -> Result<Option<AccessUnit>> {
         if (frame.width, frame.height) != self.size {
             return Err(Error::new(
                 ErrorKind::Io,
@@ -1132,7 +1141,7 @@ impl VideoEncoder for VideoToolbox {
             },
         );
         // SAFETY: CMTimeMake has no preconditions.
-        let pts = unsafe { CMTime::new(super::mono_us() as i64, 1_000_000) };
+        let pts = unsafe { CMTime::new(timestamp_us as i64, 1_000_000) };
         // SAFETY: a buffer of the session's pool, valid frame properties, and a handler block
         // VideoToolbox keeps until it ran. CompleteFrames returns once it has.
         unsafe {
@@ -1155,11 +1164,19 @@ impl VideoEncoder for VideoToolbox {
         lock(&self.output).pop().unwrap_or(Ok(None))
     }
 
-    fn force_idr(&mut self) {
+    fn force_idr(&mut self, _why: Idr) {
         self.force = true;
     }
 
+    fn reconfigure(&mut self, width: u32, height: u32) -> Result<()> {
+        let fps = self.fps;
+        let bitrate = self.bitrate;
+        *self = VideoToolbox::new(width, height, fps, bitrate)?;
+        Ok(())
+    }
+
     fn set_bitrate(&mut self, bps: u32) {
+        self.bitrate = bps;
         // SAFETY: VideoToolbox's own constant.
         let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
         if let Err(err) = self.set(key, &number(i64::from(bps))) {
@@ -1240,9 +1257,10 @@ mod tests {
                 *y = (p as u8).wrapping_add(i.wrapping_mul(7));
             });
             if i == 6 {
-                encoder.force_idr();
+                encoder.force_idr(Idr::Entry);
             }
-            if let Some(unit) = encoder.encode(&frame, &[]).unwrap() {
+            let at = 1_000_000 + u64::from(i) * 33_333;
+            if let Some(unit) = encoder.encode(&frame, &[], at).unwrap() {
                 units.push((i, unit));
             }
             std::thread::sleep(Duration::from_millis(33));
@@ -1267,7 +1285,11 @@ mod tests {
             "High profile"
         );
         encoder.set_bitrate(500_000);
-        assert!(encoder.encode(&frame, &[]).unwrap().is_some());
+        assert!(encoder.encode(&frame, &[], 1_400_000).unwrap().is_some());
+        encoder.reconfigure(320, 180).unwrap();
+        let small = I420::new(320, 180);
+        let unit = encoder.encode(&small, &[], 1_433_333).unwrap().unwrap();
+        assert!(unit.idr, "a new size starts with an IDR");
     }
 
     #[test]

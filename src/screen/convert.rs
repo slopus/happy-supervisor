@@ -45,30 +45,6 @@ impl I420 {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl openh264::formats::YUVSource for I420 {
-    fn dimensions(&self) -> (usize, usize) {
-        (self.width, self.height)
-    }
-
-    fn strides(&self) -> (usize, usize, usize) {
-        let cw = self.chroma_width();
-        (self.width, cw, cw)
-    }
-
-    fn y(&self) -> &[u8] {
-        &self.y
-    }
-
-    fn u(&self) -> &[u8] {
-        &self.u
-    }
-
-    fn v(&self) -> &[u8] {
-        &self.v
-    }
-}
-
 /// Converts BGRX/BGRA rows (`stride` bytes apart; alpha ignored) into `out`, resized to
 /// `width × height`. Chroma is the average of each 2×2 block.
 pub fn bgra_to_i420(src: &[u8], stride: usize, width: usize, height: usize, out: &mut I420) {

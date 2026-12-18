@@ -123,16 +123,17 @@ Annex B. Without an audio source, `audio` has no renditions (hang writes
   host watches each track's demand (moq-net `track::Demand`), which the relay's upstream
   subscription drives. With nobody watching, nothing is captured.
 * **Codec.** H.264 in Annex B, **SPS and PPS before every IDR**, no `description`. A viewer joins
-  at any IDR, and a size change reconfigures in band. openh264 (Linux) makes Constrained
-  Baseline; VideoToolbox (macOS) makes High. openh264 is temporary: a safe-Rust encoder
-  (`happy-h264`) replaces it behind the same encoder seam.
+  at any IDR, and a size change reconfigures in band. happy-h264 (Linux, safe Rust,
+  `crates/happy-h264`) makes Constrained Baseline; VideoToolbox (macOS) makes High.
 * **Encoder tuning.** No B-frames, no lookahead, one frame in flight. Rate control is CBR with a
   VBV of about one frame time, so no frame bursts far above the average. Default bitrates:
   `video/0` 20 Mbit/s at 2560×1440×60 fps, scaled by pixels × fps (at least 2 Mbit/s);
   `video/1` 6 Mbit/s; `video/2` 1.5 Mbit/s. Viewer feedback lowers a layer's target (Feedback).
-  openh264 cannot change its target in place without frame skipping, which would drop frames,
-  so on Linux a new target takes effect at that layer's next IDR, made at once (within the
-  250 ms limit below).
+  A new target takes effect at the next frame. On Linux every frame also has a hard cap of
+  one frame-time at the target bitrate, except an IDR made for someone to enter the layer (its
+  start, a join, a recovery), which may take about four, so the first picture is not starved;
+  the periodic safety IDR keeps the one-frame cap. happy-h264 encodes in up to 8 slices (one
+  per core), codes macroblocks outside the damage as skipped, and refines static areas.
 * **IDR on demand.** A safety IDR comes every 10 s. Otherwise an IDR is made when a layer starts,
   when a viewer asks (`feedback` `idr`), or when the relay asks for a fresh group for a new
   subscriber: at most one per layer every 250 ms. Every request inside that window is served by
@@ -334,8 +335,7 @@ session has been up for 30 s, the stream ends with `relay_failed`.
   unavailable. The cursor comes
   from XFIXES (`GetCursorImage` and cursor notify), with an active pointer grab or a hidden
   cursor reported as `captured`. BGRA is converted to I420 and scaled once per layer (box filter
-  down, bilinear otherwise). openh264, built from source and linked statically, encodes for
-  now. Audio is encoded by `happy-opus`, a CELT-only Opus encoder in safe Rust
+  down, bilinear otherwise). happy-h264 encodes. Audio is encoded by `happy-opus`, a CELT-only Opus encoder in safe Rust
   (`crates/happy-opus`): one fullband stereo packet per 10 ms, 128 kbit/s constrained VBR.
   Input goes through XTEST: HID usage → keysym → the display's keycode, a spare keycode
   remapped for keysyms with none, buttons 4 to 7 for the wheel. Gamepads are uinput devices when

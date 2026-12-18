@@ -73,7 +73,7 @@ pub fn info() -> ScreenInfo {
         ScreenInfo {
             capture: true,
             sources: vec![crate::protocol::ScreenSourceKind::X11],
-            encoder: Some(crate::protocol::ScreenEncoder::Openh264),
+            encoder: Some(crate::protocol::ScreenEncoder::HappyH264),
             input: ScreenInput {
                 keyboard: true,
                 mouse: true,
@@ -146,7 +146,7 @@ fn new_encoder(
 ) -> Result<Box<dyn encode::VideoEncoder>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(encode::OpenH264::new(
+        Ok(Box::new(encode::HappyH264::new(
             width, height, fps, bitrate,
         )?))
     }

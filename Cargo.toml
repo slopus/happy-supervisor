@@ -79,7 +79,7 @@ node = [
     "dep:moq-tokio",
     "dep:ring",
     "dep:x11rb",
-    "dep:openh264",
+    "dep:happy-h264",
     "dep:objc2",
     "dep:block2",
     "dep:dispatch2",
@@ -130,8 +130,8 @@ landlock = { version = "0.4", optional = true }
 seccompiler = { version = "0.5", optional = true }
 # Screen capture and input (screens.md, The host): X11 with MIT-SHM, DAMAGE, XFIXES and XTEST.
 x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "xfixes", "xtest"], optional = true }
-# H.264 for screen streams, built from openh264's source and linked statically.
-openh264 = { version = "0.9", optional = true }
+# H.264 for screen streams: safe Rust, no C (crates/happy-h264).
+happy-h264 = { path = "crates/happy-h264", optional = true }
 
 # Screen streams (screens.md): the MoQ relay client (the versions happy-cluster's
 # hc-calls-recorder pins: their APIs change between minor versions) and the frame sealing.
@@ -186,6 +186,8 @@ windows-sys = { version = "0.61", optional = true, features = [
 [dev-dependencies]
 tempfile = "3"
 happy-opus = { path = "crates/happy-opus", features = ["decoder"] }
+# A pure-Rust H.264 decoder: the screen test's viewer decodes what it receives.
+kodecs-h264 = "0.4"
 axum = "0.8"
 
 # Release builds are what the installers and apps download, so they are small: one codegen

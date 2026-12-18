@@ -1,6 +1,5 @@
 //! The video encoder seam (screens.md, Video): an I420 frame and what changed in, an Annex-B
-//! access unit out. openh264 (Linux) and VideoToolbox (macOS) sit behind it, so a pure-Rust
-//! encoder can replace either.
+//! access unit out. happy-h264 (Linux, safe Rust) and VideoToolbox (macOS) sit behind it.
 
 use crate::error::Result;
 
@@ -22,16 +21,25 @@ pub struct AccessUnit {
     pub idr: bool,
 }
 
+pub use super::rate::Idr;
+
 /// What a layer encodes with: no B-frames, no lookahead, one frame in flight, CBR.
 pub trait VideoEncoder: Send {
-    /// Encodes `frame`. `damage` lists what changed since the previous frame given (empty for
-    /// a repeat of it); an encoder may use it to skip unchanged blocks. `None` when the encoder
-    /// produced nothing for this frame.
-    fn encode(&mut self, frame: &I420, damage: &[Damage]) -> Result<Option<AccessUnit>>;
+    /// Encodes `frame`, captured at `timestamp_us` ([`super::mono_us`]). `damage` lists what
+    /// changed since the previous frame given (empty for a repeat of it); an encoder may skip
+    /// the blocks outside it. `None` when the encoder produced nothing for this frame.
+    fn encode(
+        &mut self,
+        frame: &I420,
+        damage: &[Damage],
+        timestamp_us: u64,
+    ) -> Result<Option<AccessUnit>>;
     /// Makes the next frame an IDR.
-    fn force_idr(&mut self);
+    fn force_idr(&mut self, why: Idr);
     /// The target bitrate, from the next frame on.
     fn set_bitrate(&mut self, bps: u32);
+    /// A new frame size: the next frame is an IDR with a new SPS.
+    fn reconfigure(&mut self, width: u32, height: u32) -> Result<()>;
 }
 
 /// The `avc3.PPCCLL` codec string of an access unit's SPS, when it has one.
@@ -98,111 +106,123 @@ pub fn level_for(width: u32, height: u32, fps: u32) -> u8 {
 }
 
 #[cfg(target_os = "linux")]
-pub use openh264_encoder::OpenH264;
+pub use happy::HappyH264;
 
 #[cfg(target_os = "linux")]
-mod openh264_encoder {
-    use openh264::OpenH264API;
-    use openh264::encoder::{
-        BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level,
-        Profile, RateControlMode, UsageType, VuiConfig,
-    };
+mod happy {
+    use happy_h264::{Config, DamageMap, Encoder, I420Frame};
 
-    use super::{AccessUnit, Damage, VideoEncoder};
+    use super::{AccessUnit, Damage, Idr, VideoEncoder};
     use crate::error::{Error, ErrorKind, Result};
     use crate::screen::convert::I420;
 
-    /// openh264, built from source: Constrained Baseline, CBR, IDRs only when asked. A new
-    /// bitrate takes effect at the next IDR, where the encoder is made again with it: the
-    /// wrapper changes it only through openh264's raw C API.
-    pub struct OpenH264 {
+    /// A frame's hard cap, in frame-times at the target bitrate.
+    const FRAME_CAP: f64 = 1.0;
+    /// An entry IDR's cap (Idr::Entry).
+    const ENTRY_CAP: f64 = 4.0;
+    /// Slices encode in parallel: one per core, at most this many.
+    const MAX_SLICES: usize = 8;
+
+    /// happy-h264: Constrained Baseline, CBR with a one-frame VBV and a one-frame hard cap,
+    /// sliced across cores, with damage as its macroblock map and the static-area refinement
+    /// on.
+    pub struct HappyH264 {
         encoder: Encoder,
-        size: (u32, u32, u32),
+        fps: u32,
         bitrate: u32,
-        pending: Option<u32>,
-        force: bool,
+        damage: DamageMap,
+        out: Vec<u8>,
+        /// The cap goes back to one frame after this frame.
+        entry: bool,
     }
 
-    fn level(idc: u8) -> Level {
-        match idc {
-            ..=30 => Level::Level_3_0,
-            31 => Level::Level_3_1,
-            32 => Level::Level_3_2,
-            40 => Level::Level_4_0,
-            41 => Level::Level_4_1,
-            42 => Level::Level_4_2,
-            50 => Level::Level_5_0,
-            51 => Level::Level_5_1,
-            _ => Level::Level_5_2,
-        }
+    fn io(err: happy_h264::Error) -> Error {
+        Error::new(ErrorKind::Io, format!("happy-h264: {err}"))
     }
 
-    impl OpenH264 {
-        pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<OpenH264> {
-            Ok(OpenH264 {
-                encoder: Self::encoder(width, height, fps, bitrate)?,
-                size: (width, height, fps),
+    fn cap_bytes(bitrate: u32, fps: u32, frames: f64) -> usize {
+        (f64::from(bitrate) / 8.0 / f64::from(fps.max(1)) * frames) as usize
+    }
+
+    impl HappyH264 {
+        pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<HappyH264> {
+            let mut config = Config::new(width, height, f64::from(fps), u64::from(bitrate));
+            config.slices = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(MAX_SLICES);
+            // The first frame is an entry IDR.
+            config.max_frame_bytes = Some(cap_bytes(bitrate, fps, ENTRY_CAP));
+            // An IDR may use nearly all of its cap: 3.6 of the 4 frames of an entry, and the
+            // one-frame cap bounds the periodic ones.
+            config.idr_size_factor = 3.6;
+            config.refresh = true;
+            Ok(HappyH264 {
+                encoder: Encoder::new(config).map_err(io)?,
+                fps,
                 bitrate,
-                pending: None,
-                force: false,
+                damage: DamageMap::new(width, height),
+                out: Vec::new(),
+                entry: true,
             })
         }
 
-        fn encoder(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
-            let threads = ((width * height) / (1280 * 720)).clamp(1, 4) as u16;
-            let config = EncoderConfig::new()
-                .usage_type(UsageType::CameraVideoRealTime)
-                .profile(Profile::Baseline)
-                .level(level(super::level_for(width, height, fps)))
-                .rate_control_mode(RateControlMode::Bitrate)
-                .bitrate(BitRate::from_bps(bitrate))
-                .max_frame_rate(FrameRate::from_hz(fps as f32))
-                .skip_frames(false)
-                .scene_change_detect(false)
-                .background_detection(false)
-                .adaptive_quantization(false)
-                .complexity(Complexity::Low)
-                .intra_frame_period(IntraFramePeriod::from_num_frames(0))
-                .num_threads(threads)
-                .vui(VuiConfig::bt709());
-            Encoder::with_api_config(OpenH264API::from_source(), config)
-                .map_err(|e| Error::new(ErrorKind::Io, format!("openh264: {e}")))
+        fn cap(&mut self, frames: f64) {
+            self.encoder
+                .set_max_frame_bytes(Some(cap_bytes(self.bitrate, self.fps, frames)));
         }
     }
 
-    impl VideoEncoder for OpenH264 {
-        fn encode(&mut self, frame: &I420, _damage: &[Damage]) -> Result<Option<AccessUnit>> {
-            if std::mem::take(&mut self.force) {
-                match self.pending.take() {
-                    // A fresh encoder starts with an IDR.
-                    Some(bitrate) => {
-                        let (w, h, fps) = self.size;
-                        self.encoder = Self::encoder(w, h, fps, bitrate)?;
-                        self.bitrate = bitrate;
-                    }
-                    None => self.encoder.force_intra_frame(),
-                }
+    impl VideoEncoder for HappyH264 {
+        fn encode(
+            &mut self,
+            frame: &I420,
+            damage: &[Damage],
+            timestamp_us: u64,
+        ) -> Result<Option<AccessUnit>> {
+            let (w, h) = (frame.width as u32, frame.height as u32);
+            let cw = frame.chroma_width();
+            let mut picture =
+                I420Frame::new(w, h, &frame.y, frame.width, &frame.u, cw, &frame.v, cw);
+            picture.timestamp_us = Some(timestamp_us);
+            self.damage.clear();
+            for d in damage {
+                self.damage.add_rect(d.x, d.y, d.width, d.height);
             }
-            let stream = self
+            self.out.clear();
+            let info = self
                 .encoder
-                .encode(frame)
-                .map_err(|e| Error::new(ErrorKind::Io, format!("openh264: {e}")))?;
-            let idr = matches!(stream.frame_type(), FrameType::IDR);
-            if matches!(stream.frame_type(), FrameType::Skip | FrameType::Invalid) {
-                return Ok(None);
+                .encode(&picture, Some(&self.damage), &mut self.out)
+                .map_err(io)?;
+            if std::mem::take(&mut self.entry) {
+                self.cap(FRAME_CAP);
             }
             Ok(Some(AccessUnit {
-                data: stream.to_vec(),
-                idr,
+                data: self.out.clone(),
+                idr: info.idr,
             }))
         }
 
-        fn force_idr(&mut self) {
-            self.force = true;
+        fn force_idr(&mut self, why: Idr) {
+            if why == Idr::Entry {
+                self.entry = true;
+                self.cap(ENTRY_CAP);
+            }
+            self.encoder.force_idr();
         }
 
         fn set_bitrate(&mut self, bps: u32) {
-            self.pending = (bps != self.bitrate).then_some(bps);
+            self.bitrate = bps;
+            self.encoder.set_bitrate(u64::from(bps));
+            self.cap(if self.entry { ENTRY_CAP } else { FRAME_CAP });
+        }
+
+        fn reconfigure(&mut self, width: u32, height: u32) -> Result<()> {
+            self.encoder.reconfigure(width, height).map_err(io)?;
+            self.damage = DamageMap::new(width, height);
+            // Whoever watches sees the new size first: an entry.
+            self.entry = true;
+            self.cap(ENTRY_CAP);
+            Ok(())
         }
     }
 }
@@ -287,10 +307,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn openh264_makes_annex_b_idrs_on_demand() {
-        let mut encoder = OpenH264::new(320, 240, 30, 500_000).unwrap();
+    fn happy_h264_makes_annex_b_idrs_on_demand() {
+        let mut encoder = HappyH264::new(320, 240, 30, 500_000).unwrap();
         let mut frame = I420::new(320, 240);
-        let first = encoder.encode(&frame, &[]).unwrap().unwrap();
+        let first = encoder.encode(&frame, &[], 1_000_000).unwrap().unwrap();
         assert!(first.idr);
         let types: Vec<u8> = nal_units(&first.data).map(|n| n[0] & 0x1f).collect();
         assert_eq!(&types[..2], &[7, 8], "SPS and PPS lead the IDR");
@@ -298,13 +318,80 @@ mod tests {
         let codec = codec_string(&first.data).unwrap();
         assert!(codec.starts_with("avc3.42"), "{codec}");
         frame.y[0] = 200;
-        let second = encoder.encode(&frame, &[]).unwrap().unwrap();
+        let damage = [Damage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }];
+        let second = encoder.encode(&frame, &damage, 1_033_333).unwrap().unwrap();
         assert!(!second.idr);
         assert!(nal_units(&second.data).all(|n| n[0] & 0x1f == 1));
         encoder.set_bitrate(250_000);
-        encoder.force_idr();
-        let third = encoder.encode(&frame, &[]).unwrap().unwrap();
+        encoder.force_idr(Idr::Entry);
+        let third = encoder.encode(&frame, &[], 1_066_666).unwrap().unwrap();
         assert!(third.idr);
         assert_eq!(nal_units(&third.data).next().map(|n| n[0] & 0x1f), Some(7));
+        encoder.reconfigure(160, 120).unwrap();
+        let small = I420::new(160, 120);
+        let fourth = encoder.encode(&small, &[], 1_100_000).unwrap().unwrap();
+        assert!(fourth.idr, "a new size starts with an IDR");
+    }
+
+    /// An entry IDR gets about four frames; the periodic one is held to one (happy-h264 lets an
+    /// IDR run a little past its cap: past it, macroblocks are flat DC without residual).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entry_idrs_get_a_larger_budget() {
+        let (w, h, fps, bitrate) = (640usize, 360usize, 30u32, 1_000_000u32);
+        let frame_bytes = bitrate as usize / 8 / fps as usize;
+        let mut frame = I420::new(w, h);
+        // Detailed content (text-like stripes and a gradient), so an IDR wants far more than
+        // one frame's bits.
+        for (i, y) in frame.y.iter_mut().enumerate() {
+            let (px, py) = (i % w, i / w);
+            *y = if (px / 3 + py / 5) % 4 == 0 {
+                235
+            } else {
+                (16 + (px * 3 + py) % 200) as u8
+            };
+        }
+        let mut encoder = HappyH264::new(w as u32, h as u32, fps, bitrate).unwrap();
+        let mut at = 1_000_000;
+        let mut next = |encoder: &mut HappyH264| {
+            at += 1_000_000 / u64::from(fps);
+            encoder.encode(&frame, &[], at).unwrap().unwrap()
+        };
+        let entry = next(&mut encoder);
+        assert!(entry.idr);
+        for _ in 0..5 {
+            assert!(!next(&mut encoder).idr);
+        }
+        encoder.force_idr(Idr::Periodic);
+        let periodic = next(&mut encoder);
+        encoder.force_idr(Idr::Entry);
+        let rejoin = next(&mut encoder);
+        let after = next(&mut encoder);
+        eprintln!(
+            "one frame {frame_bytes} B: entry IDR {}, periodic {}, rejoin {}",
+            entry.data.len(),
+            periodic.data.len(),
+            rejoin.data.len()
+        );
+        assert!(periodic.idr && rejoin.idr && !after.idr);
+        assert!(
+            periodic.data.len() < 2 * frame_bytes,
+            "a periodic IDR stays small"
+        );
+        for idr in [&entry, &rejoin] {
+            assert!(
+                idr.data.len() > 2 * periodic.data.len(),
+                "an entry IDR gets more"
+            );
+            assert!(
+                idr.data.len() < 5 * frame_bytes,
+                "and stays near four frames"
+            );
+        }
     }
 }

@@ -213,7 +213,7 @@ What screen streaming this node can do (api.md, Screens; screens.md). Absent on 
 screens. Its fields travel as text (api.md, Key registry).
 
 ```json
-{ "capture": true, "sources": ["x11"], "encoder": "openh264",
+{ "capture": true, "sources": ["x11"], "encoder": "happy-h264",
   "input": { "keyboard": true, "mouse": true, "gamepad": false }, "audio": true,
   "reason": "gamepads need a writable /dev/uinput" }
 ```
@@ -222,7 +222,7 @@ screens. Its fields travel as text (api.md, Key registry).
 |---|---|---|
 | `capture` | boolean | Whether `screen.start` can capture anything here. |
 | `sources` | array of `"x11"` \| `"sck"` | What it captures from: X11 displays (Linux) or ScreenCaptureKit apps (macOS). |
-| `encoder` | `"openh264"` \| `"vaapi"` \| `"videotoolbox"` \| null | The H.264 encoder. Absent without capture. |
+| `encoder` | `"happy-h264"` \| `"videotoolbox"` \| `"openh264"` \| `"vaapi"` \| null | The H.264 encoder: happy-h264 on Linux, VideoToolbox on macOS (`openh264` was reported by earlier nodes; `vaapi` is reserved). Absent without capture. |
 | `input` | `{ keyboard, mouse, gamepad }` of booleans | Which input it applies. Linux: keyboard and mouse through XTEST (true when the binary has it; a display without XTEST then fails at `screen.start`), gamepads when `/dev/uinput` is writable. macOS: all three need Accessibility to be granted. |
 | `audio` | boolean | Whether it can capture audio: on Linux a PulseAudio or PipeWire server it reaches, on macOS always (from the captured app). Audio is Opus from happy-opus (safe Rust). |
 | `reason` | string \| null | Why something above is false, when it is. On Windows: `"screen streaming is not supported on Windows yet"`. |

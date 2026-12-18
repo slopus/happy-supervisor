@@ -2492,6 +2492,10 @@ pub enum ScreenSourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScreenEncoder {
+    /// happy-h264, the safe-Rust encoder (Linux).
+    #[serde(rename = "happy-h264")]
+    HappyH264,
+    /// What nodes before happy-h264 report.
     Openh264,
     Vaapi,
     Videotoolbox,
@@ -4072,21 +4076,21 @@ mod tests {
     fn screen_node_info() {
         let mut json = node_info_json();
         json["screen"] = json!({
-            "capture": true, "sources": ["x11"], "encoder": "openh264",
+            "capture": true, "sources": ["x11"], "encoder": "happy-h264",
             "input": { "keyboard": true, "mouse": true, "gamepad": false }, "audio": true,
             "reason": "gamepads need a writable /dev/uinput"
         });
         let info: NodeInfo = round_trip(json);
         let screen = info.screen.unwrap();
         assert_eq!(screen.sources, [ScreenSourceKind::X11]);
-        assert_eq!(screen.encoder, Some(ScreenEncoder::Openh264));
+        assert_eq!(screen.encoder, Some(ScreenEncoder::HappyH264));
         let mut json = node_info_json();
         json["screen"] = json!({
             "capture": false, "sources": [], "input": { "keyboard": false, "mouse": false, "gamepad": false },
             "audio": false, "reason": "screen streaming is not supported on Windows yet"
         });
         assert_eq!(round_trip::<NodeInfo>(json).screen.unwrap().encoder, None);
-        for encoder in ["openh264", "vaapi", "videotoolbox"] {
+        for encoder in ["happy-h264", "openh264", "vaapi", "videotoolbox"] {
             round_trip::<ScreenEncoder>(json!(encoder));
         }
         round_trip::<ScreenSourceKind>(json!("sck"));

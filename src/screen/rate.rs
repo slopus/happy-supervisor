@@ -12,6 +12,16 @@ pub const IDR_GAP_MS: u64 = 250;
 /// A safety IDR comes at least this often.
 pub const IDR_SAFETY_MS: u64 = 10_000;
 
+/// Why a frame is an IDR, which decides how large it may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idr {
+    /// A layer starts, a viewer joins, or one recovers: the first picture someone sees, given
+    /// about four frame-times so it is not starved.
+    Entry,
+    /// The periodic safety IDR, held to the usual one-frame cap.
+    Periodic,
+}
+
 /// One layer's IDR decisions: the first frame, one per 250 ms when asked, one per 10 s anyway.
 /// Every request inside the window is served by the same IDR.
 #[derive(Debug, Default)]
@@ -33,21 +43,28 @@ impl Keyframes {
         self.last = None;
     }
 
-    /// Whether the frame encoded now must be an IDR. Counts it when it is.
-    pub fn next_is_idr(&mut self, now_ms: u64) -> bool {
-        let due = match self.last {
-            None => true,
+    /// Whether the frame encoded now must be an IDR, and why: a layer's first frame or one
+    /// asked for (a join, a recovery) is an entry, the 10 s one is periodic. Counts it.
+    pub fn next_idr(&mut self, now_ms: u64) -> Option<Idr> {
+        let why = match self.last {
+            None => Some(Idr::Entry),
             Some(last) => {
                 let since = now_ms.saturating_sub(last);
-                (self.pending && since >= IDR_GAP_MS) || since >= IDR_SAFETY_MS
+                if self.pending && since >= IDR_GAP_MS {
+                    Some(Idr::Entry)
+                } else if since >= IDR_SAFETY_MS {
+                    Some(Idr::Periodic)
+                } else {
+                    None
+                }
             }
         };
-        if due {
+        if why.is_some() {
             self.last = Some(now_ms);
             self.pending = false;
             self.count += 1;
         }
-        due
+        why
     }
 
     pub fn take_count(&mut self) -> u32 {
@@ -186,16 +203,20 @@ mod tests {
     #[test]
     fn idrs_come_first_on_request_and_on_a_timer() {
         let mut keys = Keyframes::default();
-        assert!(keys.next_is_idr(1_000), "the first frame");
-        assert!(!keys.next_is_idr(1_016));
+        assert_eq!(keys.next_idr(1_000), Some(Idr::Entry), "the first frame");
+        assert_eq!(keys.next_idr(1_016), None);
         keys.request();
-        assert!(!keys.next_is_idr(1_100), "inside 250 ms");
+        assert_eq!(keys.next_idr(1_100), None, "inside 250 ms");
         keys.request();
-        assert!(keys.next_is_idr(1_250), "both requests, one IDR");
-        assert!(!keys.next_is_idr(1_600), "nothing pending");
-        assert!(keys.next_is_idr(11_250), "the safety IDR");
+        assert_eq!(
+            keys.next_idr(1_250),
+            Some(Idr::Entry),
+            "both requests, one IDR"
+        );
+        assert_eq!(keys.next_idr(1_600), None, "nothing pending");
+        assert_eq!(keys.next_idr(11_250), Some(Idr::Periodic), "the safety IDR");
         keys.reset();
-        assert!(keys.next_is_idr(11_260));
+        assert_eq!(keys.next_idr(11_260), Some(Idr::Entry), "a restarted layer");
         assert_eq!(keys.take_count(), 4);
         assert_eq!(keys.take_count(), 0);
     }

@@ -54,7 +54,25 @@ fn free_port() -> u16 {
     panic!("no port free for both TCP and UDP");
 }
 
-/// `Xvfb` on a free display, 1280×720.
+/// The display's size: `HAPPY_SCREEN_SIZE` (`WxH`), 1280×720 by default.
+fn screen_size() -> (u32, u32) {
+    std::env::var("HAPPY_SCREEN_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1280, 720))
+}
+
+/// The pixel a MoveAbs of `v` lands on, and the cursor track's value for that pixel.
+fn abs_pixel(v: u16, size: u32) -> (i16, u16) {
+    let span = size - 1;
+    let pixel = (u32::from(v) * span + 32767) / 65535;
+    (pixel as i16, ((pixel * 65535 + span / 2) / span) as u16)
+}
+
+/// `Xvfb` on a free display, [`screen_size`].
 struct Display {
     child: Child,
     name: String,
@@ -71,7 +89,7 @@ impl Display {
                 name.as_str(),
                 "-screen",
                 "0",
-                "1280x720x24",
+                &format!("{}x{}x24", screen_size().0, screen_size().1),
                 "-nolisten",
                 "tcp",
             ])
@@ -118,7 +136,7 @@ fn animate(display: String, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()
             .unwrap();
         let mut frame = 0u32;
         while !stop.load(Ordering::Relaxed) {
-            let x = (frame * 8 % 1100) as i16;
+            let x = (frame * 8 % u32::from(screen.width_in_pixels - 180)) as i16;
             let color = 0x00ff_0000u32.rotate_right(frame % 24);
             let _ = conn.change_gc(gc, &xproto::ChangeGCAux::new().foreground(0x203040));
             let _ = conn.poly_fill_rectangle(
@@ -436,6 +454,7 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
         eprintln!("skipped: needs Xvfb and moq-relay (HAPPY_MOQ_RELAY)");
         return;
     };
+    let (width, height) = screen_size();
     let display = Display::start(&xvfb).await;
     let stop = Arc::new(AtomicBool::new(false));
     let animation = animate(display.name.clone(), stop.clone());
@@ -460,7 +479,7 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let started = started.unwrap_or_else(|e| panic!("screen.start: {e}; log:\n{}", node.log()));
     assert_eq!(
         started,
-        json!({ "width": 1280, "height": 720, "source": { "display": display.name }, "audio": audio,
+        json!({ "width": width, "height": height, "source": { "display": display.name }, "audio": audio,
                 "input": { "keyboard": true, "mouse": true, "gamepad": false } })
     );
     let again = node.call("screen.start", start).await.unwrap_err();
@@ -487,16 +506,21 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     eprintln!("catalog: {catalog}");
     assert_eq!(catalog["happyStream"], 1);
     let renditions = catalog["video"]["renditions"].as_object().unwrap();
+    let layers: &[&str] = if height > 720 {
+        &["video/0", "video/1", "video/2"]
+    } else {
+        &["video/0", "video/2"]
+    };
     assert_eq!(
         renditions.keys().collect::<Vec<_>>(),
-        ["video/0", "video/2"],
-        "1280×720 has no separate 720p layer"
+        layers,
+        "720p and below have no separate 720p layer"
     );
     let top = &renditions["video/0"];
     assert_eq!(top["encryption"], "happy-calls-frame-v1");
     assert_eq!(
         (top["codedWidth"].as_u64(), top["codedHeight"].as_u64()),
-        (Some(1280), Some(720))
+        (Some(u64::from(width)), Some(u64::from(height)))
     );
     assert!(
         top["codec"].as_str().unwrap().starts_with("avc3.42"),
@@ -514,7 +538,8 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
         .unwrap(),
     );
     let opener = Opener::new(&MEDIA_KEY, PREVIEW, "video/0");
-    let mut decoder = openh264::decoder::Decoder::new().unwrap();
+    let mut decoder = kodecs_h264::Decoder::new();
+    let mut unit_index = 0u64;
     let mut group = None;
     let mut arrivals: Vec<(u64, u64)> = Vec::new();
     let mut last_ts = 0;
@@ -538,9 +563,16 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
         assert!(timestamp > last_ts, "timestamps go up");
         last_ts = timestamp;
         arrivals.push((timestamp, arrived));
-        if let Ok(Some(picture)) = decoder.decode(&unit) {
-            use openh264::formats::YUVSource as _;
-            assert_eq!(picture.dimensions(), (1280, 720));
+        // kodecs-h264 decodes it strictly: any error fails the test.
+        for nal in nal_units(&unit) {
+            let mut d = decoder.unit(unit_index);
+            unit_index += 1;
+            d.push(nal).unwrap_or_else(|e| panic!("kodecs: {e:?}"));
+            d.finish().unwrap_or_else(|e| panic!("kodecs: {e:?}"));
+        }
+        while let Some(picture) = decoder.next_picture() {
+            let luma = picture.plane(0);
+            assert_eq!((luma.width, luma.height), (width as usize, height as usize));
             decoded += 1;
         }
     }
@@ -629,12 +661,13 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let mut cursor = viewer.subscribe("cursor").await;
     let cursor_opener = Opener::new(&MEDIA_KEY, PREVIEW, "cursor");
     viewer.send_input(vec![InputEvent::MoveAbs { x: 32768, y: 16384 }]);
+    let ((px, cx), (py, cy)) = (abs_pixel(32768, width), abs_pixel(16384, height));
     let (conn, screen) = x11rb::connect(Some(&display.name)).unwrap();
     let root = conn.setup().roots[screen].root;
     let deadline = Instant::now() + WAIT;
     loop {
         let pointer = conn.query_pointer(root).unwrap().reply().unwrap();
-        if (pointer.root_x, pointer.root_y) == (640, 180) {
+        if (pointer.root_x, pointer.root_y) == (px, py) {
             break;
         }
         assert!(
@@ -651,8 +684,8 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let state = loop {
         let (_, plain, _) = next_object(&mut cursor, &mut cursor_group, &cursor_opener).await;
         let state = CursorState::decode(&plain).unwrap();
-        // (640, 180) of 1280×720, to the nearest 1/65535.
-        if (state.x, state.y) == (32793, 16407) {
+        // That pixel, to the nearest 1/65535.
+        if (state.x, state.y) == (cx, cy) {
             break state;
         }
         assert!(

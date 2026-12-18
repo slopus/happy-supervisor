@@ -277,3 +277,12 @@ triggers and `release.yml` do.
   not the page that asked: a credential host listed on another command has no effect on a browser
   command (docs/proxy.md). 0.2.20 was never published: a test of this change failed on Windows and
   macOS x86_64, where curl gives no status for a bracketed IPv6 target.
+* **0.2.22.** File contents and tunnelled bytes cross the link uncompressed: the reply to
+  `fs.read`, and `fs.write`, `proxy.body` and `tcp.data`, in both directions and in each of their
+  `part` frames, with RSV1 clear as RFC 7692 lets a sender choose per message. Compressing bytes
+  that rarely shrink only cost the sender's CPU, holding a connection to about 85 MB/s on a fast
+  core against about 800 MB/s without it, so large reads, writes, proxied bodies and tunnelled
+  streams move faster and leave more CPU to everything else sharing the link. Every other message
+  stays compressed in the same DEFLATE stream, so commands and process output keep their shared
+  context. A control plane needs no change: a receiver inflates only what has RSV1 set (api.md,
+  Compression).

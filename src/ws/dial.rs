@@ -169,6 +169,8 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
                     native.errors
                 ));
             }
+            // Deprecated in rustls 0.23.48 for lacking post-quantum key exchange (proxy/mod.rs).
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let mut config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

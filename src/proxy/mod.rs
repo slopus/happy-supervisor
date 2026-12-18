@@ -97,6 +97,9 @@ impl ProxyManager {
     }
 }
 
+// rustls 0.23.48 deprecates ring's provider for lacking post-quantum key exchange; the screen
+// streams' MoQ crates need that rustls, and this crate stays on ring.
+#[allow(deprecated)]
 fn crypto_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER

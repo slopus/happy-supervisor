@@ -1,7 +1,9 @@
 //! Rate control: CBR with a VBV of about one frame. Each frame's QP comes from a target size and
-//! a model `bits ≈ k · complexity / qstep(QP)` whose `k` adapts per frame type; inside a frame,
+//! a model `bits ≈ k · complexity · qstep(QP)^-α` whose `k` adapts per frame type; inside a frame,
 //! each slice re-plans its QP at every macroblock row from the bits it has spent, and a hard cap
 //! stops a frame from growing past the buffer.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The quantiser step size for `qp` (it doubles every 6).
 #[inline]
@@ -9,15 +11,22 @@ pub fn qstep(qp: u8) -> f64 {
     0.625 * f64::powf(2.0, f64::from(qp) / 6.0)
 }
 
-/// The QP whose step is closest to `step`.
-pub fn qp_for_step(step: f64) -> f64 {
-    6.0 * (step.max(1e-3) / 0.625).log2()
+/// How the bits of a macroblock scale with its QP: `qstep^-ALPHA`. Bits fall faster than the
+/// step grows, as more coefficients quantise to zero.
+pub const ALPHA: f64 = 1.5;
+
+/// The model's bits per unit of complexity at `qp`, without `k`.
+#[inline]
+pub fn rate(qp: u8) -> f64 {
+    qstep(qp).powf(-ALPHA)
 }
 
 /// The Lagrange multiplier for SAD and SATD costs at `qp`, as x264 tabulates it.
 #[inline]
 pub fn lambda(qp: u8) -> u32 {
-    (f64::powf(2.0, (f64::from(qp) - 12.0) / 6.0)).round().max(1.0) as u32
+    (f64::powf(2.0, (f64::from(qp) - 12.0) / 6.0))
+        .round()
+        .max(1.0) as u32
 }
 
 #[derive(Clone, Debug)]
@@ -45,7 +54,6 @@ pub struct FramePlan {
     pub qp: u8,
     pub target_bits: f64,
     pub cap_bits: f64,
-    pub k: f64,
 }
 
 impl RateControl {
@@ -108,34 +116,33 @@ impl RateControl {
                 qp,
                 target_bits: f64::MAX,
                 cap_bits: f64::MAX,
-                k,
             };
         }
         let header = if idr { 12.0 } else { 6.0 } * count as f64;
-        let mut qp = self.qp_max;
-        for q in self.qp_min..=self.qp_max {
-            if k * complexity / qstep(q) + header <= target {
-                qp = q;
-                break;
-            }
-        }
-        // Avoid big swings between consecutive P frames that the model alone would allow.
+        let predict = |q: u8| k * complexity * rate(q) + header;
+        let mut qp = (self.qp_min..=self.qp_max)
+            .find(|&q| predict(q) <= target)
+            .unwrap_or(self.qp_max);
         if !idr && complexity > 0.0 {
-            let last = self.last_qp[t];
-            qp = (f64::from(qp)).clamp(last - 8.0, last + 12.0).round() as u8;
+            // Constant quality beats chasing the model's noise: move a few steps from the last P
+            // frame, and further only to keep the frame well clear of the cap.
+            let last = self.last_qp[t].round() as u8;
+            qp = qp.clamp(last.saturating_sub(3), last.saturating_add(3));
             qp = qp.clamp(self.qp_min, self.qp_max);
+            while qp < self.qp_max && predict(qp) > cap * 0.7 {
+                qp += 1;
+            }
         }
         FramePlan {
             qp,
             target_bits: target,
             cap_bits: cap,
-            k,
         }
     }
 
-    /// Learns from a coded frame: `bits` it took and `predicted`, the model's `complexity /
-    /// qstep` summed over its macroblocks at the QPs they used.
-    pub fn update(&mut self, idr: bool, bits: f64, predicted: f64, count: usize, qp_avg: f64) {
+    /// Learns from a coded frame: `bits` it took, `predicted`, the model's `complexity · rate`
+    /// summed over its macroblocks at the QPs they used, and `qp`, the frame's planned QP.
+    pub fn update(&mut self, idr: bool, bits: f64, predicted: f64, count: usize, qp: u8) {
         let t = usize::from(idr);
         self.fullness += bits;
         let header = if idr { 12.0 } else { 6.0 } * count as f64;
@@ -144,10 +151,10 @@ impl RateControl {
             // Learn fast: content on a screen changes abruptly.
             self.k[t] = self.k[t] * 0.4 + observed * 0.6;
             if idr {
-                // A P frame of new content behaves like intra coding.
-                self.k[0] = self.k[0].max(observed * 0.5);
+                // The P frames after it start near its quality.
+                self.last_qp[0] = f64::from(qp) + 2.0;
             }
-            self.last_qp[t] = qp_avg;
+            self.last_qp[t] = f64::from(qp);
         }
     }
 
@@ -185,41 +192,72 @@ impl RateControl {
     }
 }
 
-/// Re-plans the QP of a slice at a macroblock row from what it spent so far.
+/// What the slices of a frame have coded so far. Slices run in parallel and report each row,
+/// so every slice re-plans against the whole frame's spending rather than a guessed share.
+#[derive(Debug, Default)]
+pub struct Progress {
+    bits: AtomicU64,
+    done: AtomicU64,
+}
+
+impl Progress {
+    /// Adds a row's `bits` and the analysis complexity it covered.
+    pub fn report(&self, bits: u64, complexity: u64) {
+        self.bits.fetch_add(bits, Ordering::Relaxed);
+        self.done.fetch_add(complexity, Ordering::Relaxed);
+    }
+
+    pub fn bits(&self) -> u64 {
+        self.bits.load(Ordering::Relaxed)
+    }
+}
+
+/// Re-plans a slice's QP at each macroblock row from what the whole frame has spent.
 #[derive(Clone, Copy, Debug)]
-pub struct SlicePlan {
+pub struct SlicePlan<'a> {
     pub frame_qp: u8,
     pub qp_min: u8,
     pub qp_max: u8,
-    pub budget: f64,
+    /// The frame's target and cap in bits, `f64::MAX` at a fixed QP.
+    pub target: f64,
     pub cap: f64,
-    pub k: f64,
+    /// The frame's total analysis complexity.
     pub complexity: f64,
+    pub progress: &'a Progress,
 }
 
-impl SlicePlan {
-    /// The QP for the rest of the slice: `spent` bits so far, `predicted_done` the model's
-    /// prediction (without k) for the rows done, `done` their complexity.
-    pub fn row_qp(&self, spent: f64, predicted_done: f64, done: f64) -> u8 {
-        if self.budget == f64::MAX {
+impl SlicePlan<'_> {
+    /// The QP for the next row. The frame QP holds while the frame heads for its target: a
+    /// constant QP gives the best quality for its size. It rises when the frame heads well
+    /// past the target, and steeply near the cap, and falls a little when the frame is
+    /// clearly cheaper than planned.
+    pub fn row_qp(&self) -> u8 {
+        if self.target == f64::MAX {
             return self.frame_qp;
         }
-        let remaining = self.complexity - done;
-        if remaining <= 0.0 {
-            return self.frame_qp;
+        let spent = self.progress.bits() as f64;
+        let done = self.progress.done.load(Ordering::Relaxed) as f64;
+        let mut dq = 0.0;
+        if done > self.complexity * 0.1 {
+            let ratio = spent * self.complexity / done / self.target;
+            if ratio > 1.25 {
+                dq = (6.0 * (ratio / 1.25).log2()).min(6.0);
+            } else if ratio < 0.6 {
+                dq = -(6.0 * (0.6 / ratio.max(1e-3)).log2()).min(2.0);
+            }
         }
-        // How far the model is off in this slice, trusted more as the slice goes on.
-        let prior = 0.15 * self.budget;
-        let rho = (spent + prior) / (self.k * predicted_done + prior);
-        let left = self.budget - spent;
-        let qp = if left <= self.budget * 0.02 {
-            f64::from(self.frame_qp) + 10.0
-        } else {
-            qp_for_step(rho * self.k * remaining / left)
-        };
-        let lo = f64::from(self.frame_qp) - 4.0;
-        let hi = f64::from(self.frame_qp) + 10.0;
-        (qp.clamp(lo, hi).round() as u8).clamp(self.qp_min, self.qp_max)
+        if spent > self.cap * 0.7 {
+            dq = dq.max(8.0);
+        }
+        (f64::from(self.frame_qp) + dq)
+            .round()
+            .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8
+    }
+
+    /// Whether the frame, with `own` bits this slice has not reported yet, passed `share` of
+    /// its cap.
+    pub fn past_cap(&self, own: u64, share: f64) -> bool {
+        (self.progress.bits() + own) as f64 > self.cap * share
     }
 }
 
@@ -231,7 +269,6 @@ mod tests {
     fn steps_and_lambdas() {
         assert!((qstep(4) - 1.0).abs() < 0.01);
         assert!((qstep(28) - 16.0).abs() < 0.2);
-        assert!((qp_for_step(qstep(33)) - 33.0).abs() < 1e-9);
         assert_eq!(lambda(12), 1);
         assert_eq!(lambda(30), 8);
         assert_eq!(lambda(51), 91);
@@ -249,17 +286,35 @@ mod tests {
 
     #[test]
     fn overspending_raises_the_row_qp() {
+        let progress = Progress::default();
         let plan = SlicePlan {
             frame_qp: 30,
             qp_min: 10,
             qp_max: 51,
-            budget: 100_000.0,
+            target: 100_000.0,
             cap: 200_000.0,
-            k: 3.0,
             complexity: 1_000_000.0,
+            progress: &progress,
         };
-        let on_track = plan.row_qp(50_000.0, 50_000.0 / 3.0, 500_000.0);
-        let over = plan.row_qp(90_000.0, 50_000.0 / 3.0, 500_000.0);
-        assert!(over > on_track + 3, "{on_track} {over}");
+        assert_eq!(plan.row_qp(), 30);
+        progress.report(50_000, 500_000);
+        assert_eq!(plan.row_qp(), 30);
+        progress.report(20_000, 0);
+        // Heading for 140 000 bits: 6·log2(1.4 / 1.25) ≈ 1 step up.
+        assert_eq!(plan.row_qp(), 31);
+        progress.report(80_000, 0);
+        assert_eq!(plan.row_qp(), 38);
+        assert!(plan.past_cap(30_000, 0.8));
+        assert!(!plan.past_cap(0, 0.8));
+        let cheap = Progress::default();
+        cheap.report(10_000, 500_000);
+        assert_eq!(
+            SlicePlan {
+                progress: &cheap,
+                ..plan
+            }
+            .row_qp(),
+            28
+        );
     }
 }

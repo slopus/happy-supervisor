@@ -52,7 +52,7 @@ use mb::MbInfo;
 pub use params::Color;
 use params::{SliceHeader, Sps, level_for, max_mv_y, pps_rbsp};
 use picture::{Picture, Plane};
-use rc::{FramePlan, RateControl, SlicePlan};
+use rc::{FramePlan, Progress, RateControl, SlicePlan};
 use slice::{Analyser, Analysis, Band, FrameCtx, SliceCoder, SliceStats, Source};
 
 /// How the deblocking filter runs.
@@ -360,7 +360,9 @@ impl Encoder {
             return Err(Error::Config("the bitrate is below 10 kbit/s".into()));
         }
         if cfg.qp_min > cfg.qp_max || cfg.qp_max > 51 {
-            return Err(Error::Config("QPs must satisfy qp_min <= qp_max <= 51".into()));
+            return Err(Error::Config(
+                "QPs must satisfy qp_min <= qp_max <= 51".into(),
+            ));
         }
         if cfg.fixed_qp.is_some_and(|q| q > 51) {
             return Err(Error::Config("the fixed QP is above 51".into()));
@@ -580,9 +582,6 @@ impl Encoder {
             }
         }
         let damaged = self.code.iter().filter(|&&c| c).count();
-        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-            eprintln!("code map {:?}", start.elapsed());
-        }
         if idr {
             self.frame_num = 0;
             self.rc.reset_buffer();
@@ -596,9 +595,6 @@ impl Encoder {
             self.select_refresh(src);
         }
         let coded = self.code.iter().filter(|&&c| c).count();
-        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-            eprintln!("refresh {:?}", start.elapsed());
-        }
 
         let mv_max = [8188, max_mv_y(self.level)];
         let slices = self.slice_rows();
@@ -610,21 +606,14 @@ impl Encoder {
         };
         // Half-sample planes pay off once enough of the picture moves; scroll detection runs
         // while they are computed.
-        let tq = Instant::now();
         let global = if !idr && !self.half_valid && coded * 8 >= mb_w * mb_h {
-            let scroll = || {
-                let t = Instant::now();
-                let g = scroll();
-                if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-                    eprintln!("scroll {:?}", t.elapsed());
-                }
-                g
-            };
-            let g = Encoder::compute_half(&self.refp, &mut self.half, self.threads.clamp(1, 16), scroll);
+            let g = Encoder::compute_half(
+                &self.refp,
+                &mut self.half,
+                self.threads.clamp(1, 16),
+                scroll,
+            );
             self.half_valid = true;
-            if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-                eprintln!("half+scroll {:?} before {:?}", tq.elapsed(), tq - start);
-            }
             g
         } else {
             scroll()
@@ -656,7 +645,6 @@ impl Encoder {
 
         let ctx = FrameCtx {
             mb_w,
-            mb_h,
             src,
             refp: if idr { None } else { Some(&self.refp) },
             half: (!idr && self.half_valid).then_some(&self.half),
@@ -705,17 +693,15 @@ impl Encoder {
             }
         }
 
-        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-            eprintln!("setup {:?}", start.elapsed());
-        }
         // Analysis goes row by row to whichever thread is free; coding goes slice by slice.
-        let rows_ana: Vec<Mutex<&mut [Analysis]>> = self.ana.chunks_mut(mb_w).map(Mutex::new).collect();
+        let rows_ana: Vec<Mutex<&mut [Analysis]>> =
+            self.ana.chunks_mut(mb_w).map(Mutex::new).collect();
         let next_row = AtomicUsize::new(0);
         let planned = Mutex::new(None::<(FramePlan, u64)>);
+        let progress = Progress::default();
         let barrier = Barrier::new(n);
         let (ywidth, cwidth) = (mb_w * 16, mb_w * 8);
-        let run = |i: usize, band: &mut Band| -> SliceStats {
-            let t0 = Instant::now();
+        let run = |band: &mut Band| -> SliceStats {
             let analyser = Analyser { f: &ctx };
             loop {
                 let my = next_row.fetch_add(1, Ordering::Relaxed);
@@ -724,11 +710,16 @@ impl Encoder {
                 }
                 analyser.analyse_row(my, &mut rows_ana[my].lock().unwrap(), analysis_qp);
             }
-            let t1 = Instant::now();
             if barrier.wait().is_leader() {
                 let total: u64 = rows_ana
                     .iter()
-                    .map(|r| r.lock().unwrap().iter().map(|a| u64::from(a.cplx)).sum::<u64>())
+                    .map(|r| {
+                        r.lock()
+                            .unwrap()
+                            .iter()
+                            .map(|a| u64::from(a.cplx))
+                            .sum::<u64>()
+                    })
                     .sum();
                 *planned.lock().unwrap() = Some((rc.plan(idr, total as f64, total_coded), total));
             }
@@ -738,45 +729,20 @@ impl Encoder {
             for row in &rows_ana[band.row0..band.row0 + band.rows] {
                 ana.extend_from_slice(&row.lock().unwrap());
             }
-            let cplx: u64 = ana.iter().map(|a| u64::from(a.cplx)).sum();
-            let share = if total > 0 {
-                cplx as f64 / total as f64
-            } else {
-                1.0 / n as f64
-            };
             let slice_plan = SlicePlan {
                 frame_qp: plan.qp,
                 qp_min: rc.qp_min,
                 qp_max: rc.qp_max,
-                budget: if plan.target_bits == f64::MAX {
-                    f64::MAX
-                } else {
-                    plan.target_bits * share
-                },
-                cap: if plan.cap_bits == f64::MAX {
-                    f64::MAX
-                } else {
-                    plan.cap_bits * (share * 0.8 + 0.2 / n as f64)
-                },
-                k: plan.k,
-                complexity: cplx as f64,
+                target: plan.target_bits,
+                cap: plan.cap_bits,
+                complexity: total as f64,
+                progress: &progress,
             };
             let t2 = Instant::now();
             let coder = SliceCoder::new(&ctx, band, &ana);
             let stats = coder.encode(slice_plan);
-            let t3 = Instant::now();
             if in_slice_deblock {
                 deblock_band(&mut band.planes, band.info, mb_w, 0, None);
-            }
-            if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-                eprintln!(
-                    "slice {i} rows {}: analyse {:?} wait {:?} code {:?} deblock {:?}",
-                    band.rows,
-                    t1 - t0,
-                    t2 - t1,
-                    t3 - t2,
-                    t3.elapsed()
-                );
             }
             let mut stats = stats;
             stats.micros = t2.elapsed().as_secs_f64() * 1e6;
@@ -789,13 +755,12 @@ impl Encoder {
             stats
         };
         let results: Vec<SliceStats> = if n == 1 {
-            vec![run(0, &mut bands[0])]
+            vec![run(&mut bands[0])]
         } else {
             std::thread::scope(|s| {
                 let handles: Vec<_> = bands
                     .iter_mut()
-                    .enumerate()
-                    .map(|(i, band)| s.spawn(move || run(i, band)))
+                    .map(|band| s.spawn(move || run(band)))
                     .collect();
                 handles
                     .into_iter()
@@ -829,9 +794,6 @@ impl Encoder {
             self.cur.v.extend_top_bottom();
         }
 
-        if std::env::var_os("HAPPY_H264_TRACE").is_some() {
-            eprintln!("slices done {:?}", start.elapsed());
-        }
         // The access unit.
         let before = out.len();
         if idr {
@@ -861,7 +823,8 @@ impl Encoder {
             f64::from(frame_qp)
         };
         let bytes = out.len() - before;
-        self.rc.update(idr, (bytes * 8) as f64, predicted, qp_n, qp_avg);
+        self.rc
+            .update(idr, (bytes * 8) as f64, predicted, qp_n, frame_qp);
 
         // The previous source luma for the next scroll detection.
         if self.cfg.scroll_detection {
@@ -924,7 +887,15 @@ impl Encoder {
             };
         }
         /// Rows `y0..` of the padded plane into `dst`.
-        fn pad(dst: &mut [u8], y0: usize, src: &[u8], stride: usize, w: usize, h: usize, cw: usize) {
+        fn pad(
+            dst: &mut [u8],
+            y0: usize,
+            src: &[u8],
+            stride: usize,
+            w: usize,
+            h: usize,
+            cw: usize,
+        ) {
             for (i, out) in dst.chunks_exact_mut(cw).enumerate() {
                 let sy = (y0 + i).min(h - 1);
                 let row = &src[sy * stride..sy * stride + w];
@@ -942,7 +913,10 @@ impl Encoder {
         std::thread::scope(|scope| {
             for (i, (y, (u, v))) in py
                 .chunks_mut(2 * band * cw)
-                .zip(pu.chunks_mut(band * cw / 2).zip(pv.chunks_mut(band * cw / 2)))
+                .zip(
+                    pu.chunks_mut(band * cw / 2)
+                        .zip(pv.chunks_mut(band * cw / 2)),
+                )
                 .enumerate()
             {
                 scope.spawn(move || {
@@ -1000,7 +974,7 @@ impl Encoder {
             return;
         }
         let k = self.rc.k_p();
-        let step = rc::qstep(goal);
+        let rate = rc::rate(goal);
         let n = self.mb_w * self.mb_h;
         let mut spent = 0.0;
         for visited in 0..n {
@@ -1011,13 +985,18 @@ impl Encoder {
             let (mx, my) = (i % self.mb_w, i / self.mb_w);
             let so = my * 16 * src.ys + mx * 16;
             let ro = self.refp.y.row(my * 16) + mx * 16;
-            let sad = inter::sad16(&src.y[so..], src.ys, &self.refp.y.data[ro..], self.refp.y.stride);
+            let sad = inter::sad16(
+                &src.y[so..],
+                src.ys,
+                &self.refp.y.data[ro..],
+                self.refp.y.stride,
+            );
             if sad < 256 {
                 // Already as good as the goal would make it.
                 self.info[i].quant_qp = goal;
                 continue;
             }
-            spent += k * f64::from(sad) / step + 24.0;
+            spent += k * f64::from(sad) * rate + 24.0;
             self.code[i] = true;
             if spent > budget {
                 self.refresh_cursor = (i + 1) % n;
@@ -1026,7 +1005,6 @@ impl Encoder {
         }
         self.refresh_cursor = 0;
     }
-
 }
 
 /// The scroll or move of the coded region's bounding box, in whole samples.

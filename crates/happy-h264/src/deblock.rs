@@ -99,7 +99,11 @@ fn filter_mb(
         if (edge == 0 && left.is_none()) || bs == &[0; 4] {
             continue;
         }
-        let qpav = if edge == 0 { avg(left.unwrap().qp, qp) } else { qp };
+        let qpav = if edge == 0 {
+            avg(left.unwrap().qp, qp)
+        } else {
+            qp
+        };
         let lanes_bs: [u8; 16] = core::array::from_fn(|r| bs[r / 4]);
         let base = yorg + edge * 4 - 4;
         let mut lanes = [[0u8; 16]; 8];
@@ -121,7 +125,11 @@ fn filter_mb(
         if (edge == 0 && top.is_none()) || bs == &[0; 4] {
             continue;
         }
-        let qpav = if edge == 0 { avg(top.unwrap().qp, qp) } else { qp };
+        let qpav = if edge == 0 {
+            avg(top.unwrap().qp, qp)
+        } else {
+            qp
+        };
         let lanes_bs: [u8; 16] = core::array::from_fn(|i| bs[i / 4]);
         let base = yorg + edge * 4 * ys - 4 * ys;
         let mut lanes = [[0u8; 16]; 8];
@@ -202,30 +210,62 @@ fn filter_lanes<const N: usize, const CHROMA: bool>(px: &mut [[u8; N]; 8], bs: &
     let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
     let mut o = [[0i16; N]; 6];
     for i in 0..N {
-        let (p3, p2, p1, p0, q0, q1, q2, q3) = (p3[i], p2[i], p1[i], p0[i], q0[i], q1[i], q2[i], q3[i]);
+        let (p3, p2, p1, p0, q0, q1, q2, q3) =
+            (p3[i], p2[i], p1[i], p0[i], q0[i], q1[i], q2[i], q3[i]);
         let b = i16::from(bs[i]);
         let tc0 = tc0v[i];
-        let filter = (b != 0) & ((p0 - q0).abs() < alpha) & ((p1 - p0).abs() < beta) & ((q1 - q0).abs() < beta);
+        let filter = (b != 0)
+            & ((p0 - q0).abs() < alpha)
+            & ((p1 - p0).abs() < beta)
+            & ((q1 - q0).abs() < beta);
         let ap = (p2 - p0).abs() < beta;
         let aq = (q2 - q0).abs() < beta;
         // bS 1 to 3.
-        let tc = if CHROMA { tc0 + 1 } else { tc0 + i16::from(ap) + i16::from(aq) };
+        let tc = if CHROMA {
+            tc0 + 1
+        } else {
+            tc0 + i16::from(ap) + i16::from(aq)
+        };
         let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).max(-tc).min(tc);
         let w_p0 = (p0 + delta).clamp(0, 255);
         let w_q0 = (q0 - delta).clamp(0, 255);
         let avg = (p0 + q0 + 1) >> 1;
-        let w_p1 = if !CHROMA & ap { p1 + ((p2 + avg - (p1 << 1)) >> 1).max(-tc0).min(tc0) } else { p1 };
-        let w_q1 = if !CHROMA & aq { q1 + ((q2 + avg - (q1 << 1)) >> 1).max(-tc0).min(tc0) } else { q1 };
+        let w_p1 = if !CHROMA & ap {
+            p1 + ((p2 + avg - (p1 << 1)) >> 1).max(-tc0).min(tc0)
+        } else {
+            p1
+        };
+        let w_q1 = if !CHROMA & aq {
+            q1 + ((q2 + avg - (q1 << 1)) >> 1).max(-tc0).min(tc0)
+        } else {
+            q1
+        };
         // bS 4.
         let strong = !CHROMA & ((p0 - q0).abs() < ((alpha >> 2) + 2));
         let sp = strong & ap;
         let sq = strong & aq;
-        let s_p0 = if sp { (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3 } else { (2 * p1 + p0 + q1 + 2) >> 2 };
+        let s_p0 = if sp {
+            (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
+        } else {
+            (2 * p1 + p0 + q1 + 2) >> 2
+        };
         let s_p1 = if sp { (p2 + p1 + p0 + q0 + 2) >> 2 } else { p1 };
-        let s_p2 = if sp { (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3 } else { p2 };
-        let s_q0 = if sq { (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3 } else { (2 * q1 + q0 + p1 + 2) >> 2 };
+        let s_p2 = if sp {
+            (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3
+        } else {
+            p2
+        };
+        let s_q0 = if sq {
+            (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3
+        } else {
+            (2 * q1 + q0 + p1 + 2) >> 2
+        };
         let s_q1 = if sq { (p0 + q0 + q1 + q2 + 2) >> 2 } else { q1 };
-        let s_q2 = if sq { (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3 } else { q2 };
+        let s_q2 = if sq {
+            (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3
+        } else {
+            q2
+        };
         let four = b == 4;
         let n = [
             if four { s_p2 } else { p2 },
@@ -263,7 +303,7 @@ mod tests {
     mod scalar {
         use crate::tables::{ALPHA, BETA, TC0};
 
-    /// Filters one line of luma samples across an edge: `at` is q0, and `step` goes from p0 to q0.
+        /// Filters one line of luma samples across an edge: `at` is q0, and `step` goes from p0 to q0.
         #[inline]
         pub fn filter_luma(s: &mut [u8], at: usize, step: usize, bs: u8, qpav: u8) {
             let index_a = usize::from(qpav);
@@ -285,10 +325,16 @@ mod tests {
                 s[at - step] = (p0 + delta).clamp(0, 255) as u8;
                 s[at] = (q0 - delta).clamp(0, 255) as u8;
                 if ap < beta {
-                    s[at - 2 * step] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).max(-tc0).min(tc0)) as u8;
+                    s[at - 2 * step] = (p1
+                        + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1)
+                            .max(-tc0)
+                            .min(tc0)) as u8;
                 }
                 if aq < beta {
-                    s[at + step] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).max(-tc0).min(tc0)) as u8;
+                    s[at + step] = (q1
+                        + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1)
+                            .max(-tc0)
+                            .min(tc0)) as u8;
                 }
             } else {
                 let strong = (p0 - q0).abs() < ((alpha >> 2) + 2);
@@ -309,7 +355,7 @@ mod tests {
                 }
             }
         }
-    
+
         /// Filters one line of chroma samples across an edge (chromaStyleFilteringFlag).
         #[inline]
         pub fn filter_chroma(s: &mut [u8], at: usize, step: usize, bs: u8, qpav: u8) {
@@ -333,7 +379,6 @@ mod tests {
                 s[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
             }
         }
-    
     }
 
     #[test]
@@ -373,7 +418,11 @@ mod tests {
                     }
                 }
                 for k in 0..8 {
-                    assert_eq!(lanes[k][i], line[k], "qp {qp} bs {} chroma {chroma} line {line:?}", bs[i]);
+                    assert_eq!(
+                        lanes[k][i], line[k],
+                        "qp {qp} bs {} chroma {chroma} line {line:?}",
+                        bs[i]
+                    );
                 }
             }
         }

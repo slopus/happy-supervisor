@@ -133,6 +133,12 @@ impl Quant {
         }
     }
 
+    /// This quantiser with every level forced to zero.
+    pub fn starved(mut self) -> Self {
+        self.mf = [0; 16];
+        self
+    }
+
     /// Quantises `coef` in place (from position `start`), returning whether any level is
     /// non-zero. Levels are clamped to what Baseline CAVLC codes.
     #[inline]

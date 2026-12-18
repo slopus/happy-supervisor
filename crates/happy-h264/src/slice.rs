@@ -5,14 +5,19 @@
 use crate::bits::{BitWriter, se_len};
 use crate::cavlc::write_block;
 use crate::deblock::BandPlanes;
-use crate::inter::{mc_chroma, mc_luma, mc_luma_planes, sad8, sad16, sad16_limit, satd16, HalfPlanes};
+use crate::inter::{
+    HalfPlanes, mc_chroma, mc_luma, mc_luma_planes, sad8, sad16, sad16_limit, satd16,
+};
 use crate::intra::{self, Edges};
 use crate::mb::{MbInfo, MbKind, Neighbour, mvp, skip_mv};
 use crate::params::SliceHeader;
 use crate::picture::{PAD, Picture};
-use crate::rc::{SlicePlan, lambda, qstep};
+use crate::rc::{SlicePlan, lambda, rate};
 use crate::tables::{BLK_XY, CBP_INTER_CODE, CBP_INTRA_CODE, RASTER_BLK, ZIGZAG, chroma_qp};
 use crate::transform::{Quant, fdct4, hadamard2, hadamard4, idct4, satd4};
+
+/// How many bits a slice codes before it reports them to the other slices.
+const REPORT_BITS: usize = 4096;
 
 /// The source picture in the coded size (whole macroblocks).
 #[derive(Clone, Copy)]
@@ -27,7 +32,6 @@ pub struct Source<'a> {
 /// What every slice of a frame shares.
 pub struct FrameCtx<'a> {
     pub mb_w: usize,
-    pub mb_h: usize,
     pub src: Source<'a>,
     /// The reference picture; `None` for an IDR.
     pub refp: Option<&'a Picture>,
@@ -67,7 +71,7 @@ pub struct Band<'a> {
 pub struct SliceStats {
     pub rbsp: Vec<u8>,
     pub bits: usize,
-    /// Σ complexity / qstep(QP) over coded macroblocks.
+    /// Σ complexity · rate(QP) over coded macroblocks.
     pub predicted: f64,
     pub qp_sum: u64,
     pub coded: usize,
@@ -324,16 +328,8 @@ impl Analyser<'_> {
             let mut buf = [0u8; 256];
             for step in [2, 1] {
                 let center = mv;
-                for d in [
-                    [-1, -1],
-                    [0, -1],
-                    [1, -1],
-                    [-1, 0],
-                    [1, 0],
-                    [-1, 1],
-                    [0, 1],
-                    [1, 1],
-                ] {
+                // A small diamond: the diagonals rarely win, and cost as much again.
+                for d in [[0, -1], [-1, 0], [1, 0], [0, 1]] {
                     let c = [center[0] + d[0] * step, center[1] + d[1] * step];
                     if c[0].abs() > self.f.mv_max[0] || c[1].abs() > self.f.mv_max[1] {
                         continue;
@@ -414,12 +410,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
     #[inline]
     fn avail(&self, mx: usize, my: usize) -> (bool, bool, bool, bool) {
         let top = my > self.band.row0;
-        (
-            mx > 0,
-            top,
-            top && mx + 1 < self.f.mb_w,
-            top && mx > 0,
-        )
+        (mx > 0, top, top && mx + 1 < self.f.mb_w, top && mx > 0)
     }
 
     /// Neighbours A, B, C (or D) of a 16x16 partition from the macroblock records.
@@ -450,7 +441,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
     // ---- Coding ---------------------------------------------------------------------------
 
     /// Codes the band: the slice header, every macroblock, and the trailing bits.
-    pub fn encode(mut self, plan: SlicePlan) -> SliceStats {
+    pub fn encode(mut self, plan: SlicePlan<'_>) -> SliceStats {
         let f = self.f;
         let mut header = f.header;
         header.first_mb = (self.band.row0 * f.mb_w) as u32;
@@ -460,50 +451,54 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         let idr = f.refp.is_none();
         let start_bits = self.w.bit_len();
 
-        // Complexity per row, for the row-level re-planning.
-        let mut row_cplx = vec![0f64; self.band.rows];
-        for (r, rc) in row_cplx.iter_mut().enumerate() {
-            let base = r * f.mb_w;
-            *rc = self.ana[base..base + f.mb_w]
-                .iter()
-                .map(|a| f64::from(a.cplx))
-                .sum();
-        }
-        let mut done = 0.0;
         let mut predicted = 0.0;
+        let mut reported = start_bits;
+        let mut pending = 0;
         let mut qp = plan.frame_qp;
-        for (r, &rc) in row_cplx.iter().enumerate() {
+        for r in 0..self.band.rows {
             let my = self.band.row0 + r;
-            let spent = (self.w.bit_len() - start_bits) as f64;
             if r > 0 {
-                qp = plan.row_qp(spent, predicted, done);
+                qp = plan.row_qp();
             }
             for mx in 0..f.mb_w {
                 let i = self.mb_index(mx, my);
                 let gi = my * f.mb_w + mx;
-                let spent = (self.w.bit_len() - start_bits) as f64;
-                let over = spent > plan.cap;
-                let mb_qp = if spent > plan.cap * 0.8 {
+                let own = (self.w.bit_len() - reported) as u64;
+                // Near the cap the rest of the frame is coarse, and past it, skipped.
+                let over = plan.past_cap(own, 1.0);
+                let mb_qp = if plan.past_cap(own, 0.8) {
                     qp.max(plan.frame_qp.saturating_add(8)).min(plan.qp_max)
                 } else {
                     qp
                 };
                 if idr {
-                    self.code_intra_mb(mx, my, if over { 51 } else { mb_qp }, true, None);
+                    if over {
+                        self.code_intra_flat(mx, my);
+                    } else {
+                        self.code_intra_mb(mx, my, mb_qp, true, None);
+                    }
                 } else if !f.code[gi] || over {
                     self.keep_mb(mx, my);
                 } else {
                     self.code_p_mb(mx, my, mb_qp);
                 }
-                let cplx = f64::from(self.ana[i].cplx);
-                if cplx > 0.0 && (idr || f.code[gi]) {
+                let cplx = self.ana[i].cplx;
+                pending += u64::from(cplx);
+                if cplx > 0 && (idr || f.code[gi]) {
                     let used = self.band.info[i].qp;
-                    predicted += cplx / qstep(used);
+                    predicted += f64::from(cplx) * rate(used);
                     self.stats.qp_sum += u64::from(used);
                     self.stats.coded += 1;
                 }
+                // Other slices see this one's spending often enough that, together, they cannot
+                // run far past the cap.
+                let now = self.w.bit_len();
+                if now - reported >= REPORT_BITS || mx + 1 == f.mb_w {
+                    plan.progress.report((now - reported) as u64, pending);
+                    reported = now;
+                    pending = 0;
+                }
             }
-            done += rc;
         }
         if self.skip_run > 0 {
             self.w.ue(self.skip_run);
@@ -610,10 +605,10 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
             }
         }
 
-        // Intra when the prediction is poor.
-        if cost > 16 * 16 * 4 + 8 * lam {
-            let inter_satd =
-                satd16(&s.y[sorg..], s.ys, &py, 16) + lam * (mv_bits(mv, pred) + 1);
+        // Intra competes unless the prediction is nearly exact: smooth game scenery often
+        // predicts better from its neighbours than from the last frame.
+        if cost > 16 * 4 + 8 * lam {
+            let inter_satd = satd16(&s.y[sorg..], s.ys, &py, 16) + lam * (mv_bits(mv, pred) + 1);
             let best = self.best_i16(mx, my);
             if best.1 + 6 * lam < inter_satd {
                 self.code_intra_mb(mx, my, qp, false, Some(best));
@@ -678,7 +673,11 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
 
     /// The reconstructed row above, column to the left and corner of a macroblock, where
     /// available (same slice).
-    fn luma_edges16(&self, mx: usize, my: usize) -> (Option<[u8; 16]>, Option<[u8; 16]>, Option<u8>) {
+    fn luma_edges16(
+        &self,
+        mx: usize,
+        my: usize,
+    ) -> (Option<[u8; 16]>, Option<[u8; 16]>, Option<u8>) {
         let (l, t, _, tl) = self.avail(mx, my);
         let ys = self.band.planes.ys;
         let y = &self.band.planes.y;
@@ -713,7 +712,14 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
     }
 
     /// Codes an intra macroblock, choosing between Intra_16x16 and Intra_4x4.
-    fn code_intra_mb(&mut self, mx: usize, my: usize, qp: u8, i_slice: bool, i16: Option<(u8, u32)>) {
+    fn code_intra_mb(
+        &mut self,
+        mx: usize,
+        my: usize,
+        qp: u8,
+        i_slice: bool,
+        i16: Option<(u8, u32)>,
+    ) {
         let lam = lambda(qp);
         let q = Quant::new(qp, true);
         let qc = Quant::new(chroma_qp(qp), true);
@@ -738,6 +744,22 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         info.i4 = if use_i4 { self.c.i4 } else { [2; 16] };
         self.stats.intra += 1;
         self.write_mb(mx, my, qp, i_slice);
+    }
+
+    /// An intra macroblock with DC prediction and no residual, for an IDR past its cap, which
+    /// cannot skip: about ten bits.
+    fn code_intra_flat(&mut self, mx: usize, my: usize) {
+        let q = Quant::new(51, true).starved();
+        self.code_i16(mx, my, intra::I16_DC, &q);
+        self.chroma_intra(mx, my, &Quant::new(chroma_qp(51), true).starved());
+        let i = self.mb_index(mx, my);
+        let info = &mut self.band.info[i];
+        info.kind = MbKind::I16;
+        info.mvs = [[0; 2]; 4];
+        info.quant_qp = 51;
+        info.i4 = [2; 16];
+        self.stats.intra += 1;
+        self.write_mb(mx, my, 51, true);
     }
 
     /// Chooses the chroma mode and codes the chroma residual of an intra macroblock.
@@ -884,7 +906,8 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                     top[4..].fill(last);
                 }
             }
-            let left: [u8; 4] = core::array::from_fn(|k| if has_left { y[bo + k * ys - 1] } else { 0 });
+            let left: [u8; 4] =
+                core::array::from_fn(|k| if has_left { y[bo + k * ys - 1] } else { 0 });
             let corner = (has_top && has_left).then(|| y[bo - ys - 1]);
             let e = Edges {
                 top: has_top.then_some(&top[..]),
@@ -910,9 +933,8 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
 
             let mut src = [0u8; 16];
             for yy in 0..4 {
-                src[yy * 4..yy * 4 + 4].copy_from_slice(
-                    &s.y[sorg + (by * 4 + yy) * s.ys + bx * 4..][..4],
-                );
+                src[yy * 4..yy * 4 + 4]
+                    .copy_from_slice(&s.y[sorg + (by * 4 + yy) * s.ys + bx * 4..][..4]);
             }
             // Fast decision: vertical, horizontal, DC and the predicted mode, then the two
             // directions beside the best of those.
@@ -925,7 +947,8 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                 }
                 tried |= 1 << mode;
                 intra::pred4(mode, &e, &mut pred);
-                let diff: [i32; 16] = core::array::from_fn(|k| i32::from(src[k]) - i32::from(pred[k]));
+                let diff: [i32; 16] =
+                    core::array::from_fn(|k| i32::from(src[k]) - i32::from(pred[k]));
                 let bits = if mode == predicted { 1 } else { 4 };
                 let cost = satd4(&diff) + lam * bits;
                 if cost < best.1 {
@@ -947,7 +970,8 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
             modes[rb] = mode;
             total += cost;
 
-            let mut coef: [i32; 16] = core::array::from_fn(|k| i32::from(src[k]) - i32::from(pred[k]));
+            let mut coef: [i32; 16] =
+                core::array::from_fn(|k| i32::from(src[k]) - i32::from(pred[k]));
             fdct4(&mut coef);
             let nz = q.quant4(&mut coef, 0);
             for k in 0..16 {
@@ -961,9 +985,9 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
             let y = &mut self.band.planes.y;
             for yy in 0..4 {
                 for xx in 0..4 {
-                    y[bo + yy * ys + xx] =
-                        (i32::from(pred[yy * 4 + xx]) + if nz { coef[yy * 4 + xx] } else { 0 })
-                            .clamp(0, 255) as u8;
+                    y[bo + yy * ys + xx] = (i32::from(pred[yy * 4 + xx])
+                        + if nz { coef[yy * 4 + xx] } else { 0 })
+                    .clamp(0, 255) as u8;
                 }
             }
         }
@@ -1143,7 +1167,15 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         combine(a, b)
     }
 
-    fn nc_chroma(&self, mx: usize, my: usize, comp: usize, cur: &[u8; 4], bx: usize, by: usize) -> i32 {
+    fn nc_chroma(
+        &self,
+        mx: usize,
+        my: usize,
+        comp: usize,
+        cur: &[u8; 4],
+        bx: usize,
+        by: usize,
+    ) -> i32 {
         let (l, t, _, _) = self.avail(mx, my);
         let i = self.mb_index(mx, my);
         let a = if bx > 0 {
@@ -1185,7 +1217,8 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
                         self.w.flag(true);
                     } else {
                         self.w.flag(false);
-                        self.w.put(3, u32::from(if mode < predicted { mode } else { mode - 1 }));
+                        self.w
+                            .put(3, u32::from(if mode < predicted { mode } else { mode - 1 }));
                     }
                 }
                 self.w.ue(u32::from(c.chroma_mode));
@@ -1307,8 +1340,14 @@ mod tests {
     #[test]
     fn decimation_scores() {
         assert_eq!(decimate_score(&[0; 16]), 0);
-        assert_eq!(decimate_score(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 3);
-        assert_eq!(decimate_score(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 9);
+        assert_eq!(
+            decimate_score(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            decimate_score(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            9
+        );
         let mut v = [0; 16];
         v[15] = -1;
         assert_eq!(decimate_score(&v), 0);

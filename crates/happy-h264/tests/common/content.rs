@@ -131,7 +131,8 @@ impl Generator {
                     vv = 128.0 + (tex.2 - 128.0) * fog;
                 } else {
                     let sky = py as f64 / horizon;
-                    let cloud = value_noise(px as f64 / 40.0 + t * 0.05 + yaw * 8.0, py as f64 / 20.0);
+                    let cloud =
+                        value_noise(px as f64 / 40.0 + t * 0.05 + yaw * 8.0, py as f64 / 20.0);
                     yv = 120.0 + 60.0 * sky + 50.0 * (cloud - 0.5).max(0.0) * 2.0;
                     uv = 160.0 - 20.0 * sky;
                     vv = 110.0;
@@ -160,13 +161,26 @@ impl Generator {
         fill_rect(&mut f, w, 0, h as i32 - bar_h, w as i32, bar_h, BAR);
         // A clock in the taskbar that changes every 60 frames.
         let clock = (self.t / 60) as u32;
-        draw_text(&mut f, w, w as i32 - 60, h as i32 - bar_h + 2, &format!("{:02}:{:02}", clock / 60, clock % 60), WHITE, BAR);
+        draw_text(
+            &mut f,
+            w,
+            w as i32 - 60,
+            h as i32 - bar_h + 2,
+            &format!("{:02}:{:02}", clock / 60, clock % 60),
+            WHITE,
+            BAR,
+        );
         if self.t % 60 == 0 {
             damage.push((w as u32 - 64, h as u32 - bar_h as u32, 64, bar_h as u32));
         }
 
         // An editor window whose text scrolls in bursts: 30 frames scrolling, 30 still.
-        let (ex, ey, ew, eh) = (w as i32 / 20, h as i32 / 20, w as i32 * 11 / 20, h as i32 * 16 / 20);
+        let (ex, ey, ew, eh) = (
+            w as i32 / 20,
+            h as i32 / 20,
+            w as i32 * 11 / 20,
+            h as i32 * 16 / 20,
+        );
         let scrolling = (self.t / 30) % 2 == 1;
         if scrolling {
             self.scroll += 3;
@@ -181,7 +195,16 @@ impl Generator {
         let mut yy = ey + 16 - offset;
         while yy < ey + eh {
             let text = line_text(line);
-            draw_text_clipped(&mut f, w, ex + 4, yy, &text, BLACK, WHITE, (ex, ex + ew, ey + 14, ey + eh));
+            draw_text_clipped(
+                &mut f,
+                w,
+                ex + 4,
+                yy,
+                &text,
+                BLACK,
+                WHITE,
+                (ex, ex + ew, ey + 14, ey + eh),
+            );
             line += 1;
             yy += line_h as i32;
         }
@@ -214,11 +237,25 @@ impl Generator {
         draw_text(&mut f, w, wx + 4, wy + 2, "chat", WHITE, RED);
         fill_rect(&mut f, w, wx, wy + 14, ww, wh - 14, WHITE);
         for i in 0..(wh / 12 - 2).max(0) {
-            draw_text_clipped(&mut f, w, wx + 4, wy + 18 + i * 12, &line_text(1000 + i as usize), BLACK, WHITE, (wx, wx + ww, wy + 14, wy + wh));
+            draw_text_clipped(
+                &mut f,
+                w,
+                wx + 4,
+                wy + 18 + i * 12,
+                &line_text(1000 + i as usize),
+                BLACK,
+                WHITE,
+                (wx, wx + ww, wy + 14, wy + wh),
+            );
         }
         if self.win != self.prev_win || self.t == 0 {
             for (x, y) in [self.win, self.prev_win] {
-                damage.push((x.max(0) as u32, y.max(0) as u32, ww as u32 + 1, wh as u32 + 1));
+                damage.push((
+                    x.max(0) as u32,
+                    y.max(0) as u32,
+                    ww as u32 + 1,
+                    wh as u32 + 1,
+                ));
             }
             // What the window uncovered shows the editor or the desktop again.
         }
@@ -229,7 +266,8 @@ impl Generator {
 
 fn line_text(n: usize) -> String {
     const WORDS: [&str; 16] = [
-        "fn", "let", "mut", "encode", "frame", "slice", "self", "return", "match", "Some", "None", "if", "else", "for", "in", "qp",
+        "fn", "let", "mut", "encode", "frame", "slice", "self", "return", "match", "Some", "None",
+        "if", "else", "for", "in", "qp",
     ];
     let mut s = String::new();
     let mut x = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -272,11 +310,29 @@ fn glyph(c: char) -> u64 {
 }
 
 fn draw_text(f: &mut Frame, w: usize, x: i32, y: i32, s: &str, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
-    draw_text_clipped(f, w, x, y, s, fg, bg, (i32::MIN, i32::MAX, i32::MIN, i32::MAX));
+    draw_text_clipped(
+        f,
+        w,
+        x,
+        y,
+        s,
+        fg,
+        bg,
+        (i32::MIN, i32::MAX, i32::MIN, i32::MAX),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_clipped(f: &mut Frame, w: usize, x: i32, y: i32, s: &str, fg: (u8, u8, u8), bg: (u8, u8, u8), clip: (i32, i32, i32, i32)) {
+fn draw_text_clipped(
+    f: &mut Frame,
+    w: usize,
+    x: i32,
+    y: i32,
+    s: &str,
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    clip: (i32, i32, i32, i32),
+) {
     let (left, right, top, bottom) = clip;
     let h = (f.y.len() / w) as i32;
     for (i, c) in s.chars().enumerate() {
@@ -286,7 +342,11 @@ fn draw_text_clipped(f: &mut Frame, w: usize, x: i32, y: i32, s: &str, fg: (u8, 
                 let on = g >> (gy * 5 + gx) & 1 == 1;
                 let px = x + i as i32 * 6 + gx;
                 let py = y + gy + 1;
-                if px < left.max(0) || px >= right.min(w as i32) || py < top.max(0) || py >= bottom.min(h) {
+                if px < left.max(0)
+                    || px >= right.min(w as i32)
+                    || py < top.max(0)
+                    || py >= bottom.min(h)
+                {
                     continue;
                 }
                 let col = if on { fg } else { bg };
@@ -297,7 +357,8 @@ fn draw_text_clipped(f: &mut Frame, w: usize, x: i32, y: i32, s: &str, fg: (u8, 
 }
 
 fn hash2(x: i64, y: i64) -> f64 {
-    let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
     h ^= h >> 31;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 29;
@@ -325,6 +386,10 @@ fn texture(x: f64, z: f64) -> (f64, f64, f64) {
         (90.0 + n * 40.0, 128.0, 128.0)
     } else {
         let tile = ((x.floor() as i64 + z.floor() as i64) & 1) as f64;
-        (70.0 + n * 110.0 + tile * 15.0, 100.0 + n * 10.0, 115.0 - n * 10.0)
+        (
+            70.0 + n * 110.0 + tile * 15.0,
+            100.0 + n * 10.0,
+            115.0 - n * 10.0,
+        )
     }
 }

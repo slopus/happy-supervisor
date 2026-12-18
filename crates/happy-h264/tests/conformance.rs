@@ -55,7 +55,12 @@ fn check(
         recon.push(enc.reconstruction());
     }
     let compare = |decoder: &str, decoded: &[Yuv]| {
-        assert_eq!(decoded.len(), recon.len(), "{decoder} decoded a different number of frames of {}", run.name);
+        assert_eq!(
+            decoded.len(),
+            recon.len(),
+            "{decoder} decoded a different number of frames of {}",
+            run.name
+        );
         for (i, (d, r)) in decoded.iter().zip(&recon).enumerate() {
             assert!(
                 d == r,
@@ -161,7 +166,10 @@ fn desktop_with_damage_scrolling_and_rate_control() {
         |_, _| {},
     );
     // Undamaged macroblocks are skipped.
-    assert!(infos[1..].iter().any(|i| i.skipped_mbs > i.mbs / 2), "{infos:?}");
+    assert!(
+        infos[1..].iter().any(|i| i.skipped_mbs > i.mbs / 2),
+        "{infos:?}"
+    );
 }
 
 #[test]
@@ -249,6 +257,35 @@ fn noise_at_high_and_low_rates() {
 }
 
 #[test]
+fn the_frame_cap_holds_on_noise() {
+    // Noise at QP 51 needs about 40 kB a frame at this size; past the cap an IDR codes flat
+    // intra macroblocks and a P frame skips. Each slice may run one report interval (512 bytes)
+    // and a macroblock past what the others have seen.
+    for slices in [1, 4] {
+        let infos = check(
+            Run {
+                name: "noise_cap",
+                kind: Kind::Noise,
+                width: 320,
+                height: 192,
+                frames: 4,
+                damage: false,
+            },
+            |c| {
+                c.bitrate = 200_000;
+                c.max_frame_bytes = Some(4000);
+                c.slices = slices;
+            },
+            |_, _| {},
+        );
+        let slack = 100 + if slices > 1 { slices * 700 } else { 300 };
+        for info in &infos {
+            assert!(info.bytes <= 4000 + slack, "{slices} slices: {info:?}");
+        }
+    }
+}
+
+#[test]
 fn forced_idrs_and_bitrate_changes() {
     let infos = check(
         Run {
@@ -269,7 +306,12 @@ fn forced_idrs_and_bitrate_changes() {
             }
         },
     );
-    let idrs: Vec<usize> = infos.iter().enumerate().filter(|(_, f)| f.idr).map(|(i, _)| i).collect();
+    let idrs: Vec<usize> = infos
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.idr)
+        .map(|(i, _)| i)
+        .collect();
     assert_eq!(idrs, vec![0, 5]);
 }
 
@@ -278,7 +320,10 @@ fn reconfigure_makes_an_idr_with_the_new_size() {
     let mut enc = Encoder::new(Config::new(64, 48, 30.0, 500_000)).unwrap();
     let mut stream = Vec::new();
     let mut sizes = Vec::new();
-    for (i, (w, h)) in [(64usize, 48usize), (64, 48), (96, 64), (96, 64)].into_iter().enumerate() {
+    for (i, (w, h)) in [(64usize, 48usize), (64, 48), (96, 64), (96, 64)]
+        .into_iter()
+        .enumerate()
+    {
         if i == 2 {
             enc.reconfigure(w as u32, h as u32).unwrap();
         }

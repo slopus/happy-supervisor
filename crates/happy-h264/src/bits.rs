@@ -73,10 +73,6 @@ impl BitWriter {
         self.buf.len() * 8 + self.n as usize
     }
 
-    pub fn is_byte_aligned(&self) -> bool {
-        self.n % 8 == 0
-    }
-
     /// `rbsp_trailing_bits()`: a one, then zeros to the byte boundary.
     pub fn trailing(&mut self) {
         self.flag(true);
@@ -291,7 +287,10 @@ pub(crate) mod tests {
             write_nal(&mut nal, 3, NalType::Slice, &rbsp);
             // No start code emulation inside the payload.
             for win in nal[5..].windows(3) {
-                assert!(!(win[0] == 0 && win[1] == 0 && win[2] <= 2), "emulated start code");
+                assert!(
+                    !(win[0] == 0 && win[1] == 0 && win[2] <= 2),
+                    "emulated start code"
+                );
             }
             assert_eq!(unescape(&nal[5..]), rbsp);
             let mut r = BitReader::new(&rbsp);
@@ -314,7 +313,9 @@ pub(crate) mod tests {
         write_nal(&mut nal, 0, NalType::Slice, &rbsp);
         assert_eq!(
             &nal[5..],
-            &[0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 3, 2, 0, 0, 3, 3, 0, 0, 4, 0x80]
+            &[
+                0, 0, 3, 0, 0, 3, 0, 1, 0, 0, 3, 2, 0, 0, 3, 3, 0, 0, 4, 0x80
+            ]
         );
     }
 }

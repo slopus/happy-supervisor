@@ -217,7 +217,14 @@ impl HalfPlanes {
 #[inline(always)]
 fn tap_rows(out: &mut [i16], r: [&[u8]; 6]) {
     let n = out.len();
-    let (a, b, c, d, e, f) = (&r[0][..n], &r[1][..n], &r[2][..n], &r[3][..n], &r[4][..n], &r[5][..n]);
+    let (a, b, c, d, e, f) = (
+        &r[0][..n],
+        &r[1][..n],
+        &r[2][..n],
+        &r[3][..n],
+        &r[4][..n],
+        &r[5][..n],
+    );
     for i in 0..n {
         out[i] = i16::from(a[i]) + i16::from(f[i]) - 5 * (i16::from(b[i]) + i16::from(e[i]))
             + 20 * (i16::from(c[i]) + i16::from(d[i]));
@@ -372,6 +379,7 @@ pub fn satd16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
 }
 
 /// SATD of an 8x8 block.
+#[cfg(test)]
 pub fn satd8(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
     satd_rows::<8>(a, sa, b, sb)
 }

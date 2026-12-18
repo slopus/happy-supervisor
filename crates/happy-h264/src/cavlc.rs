@@ -76,7 +76,10 @@ pub fn write_block(w: &mut BitWriter, coeff: &[i32], nc: i32) -> u8 {
         } else {
             (15, 12, lc - (15 << suffix_length))
         };
-        debug_assert!(suffix < 1 << 12, "level {value} beyond Baseline's level_prefix");
+        debug_assert!(
+            suffix < 1 << 12,
+            "level {value} beyond Baseline's level_prefix"
+        );
         // level_prefix zeros, its one, then the suffix.
         w.put(prefix as u32 + 1, 1);
         w.put(size, suffix as u32);

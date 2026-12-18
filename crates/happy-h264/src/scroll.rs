@@ -129,7 +129,9 @@ pub fn detect(
         for y in (y0..y1).step_by(2) {
             let row = &l.data[y * l.stride + a..y * l.stride + b];
             for i in 0..row.len() {
-                h[i] = (h[i] << 5).wrapping_add(h[i]).wrapping_add(u32::from(row[i]));
+                h[i] = (h[i] << 5)
+                    .wrapping_add(h[i])
+                    .wrapping_add(u32::from(row[i]));
                 lo[i] = lo[i].min(row[i]);
                 hi[i] = hi[i].max(row[i]);
             }
@@ -148,12 +150,7 @@ pub fn detect(
 }
 
 /// [`vote`] where `prev` starts `offset` lines before `cur`.
-fn vote_offset(
-    cur: &[(u64, bool)],
-    prev: &[(u64, bool)],
-    offset: usize,
-    max_shift: usize,
-) -> Vote {
+fn vote_offset(cur: &[(u64, bool)], prev: &[(u64, bool)], offset: usize, max_shift: usize) -> Vote {
     // Pad `cur` with flat lines at the front so both index the same way.
     let mut aligned = vec![(0u64, true); offset];
     aligned.extend_from_slice(cur);
@@ -191,7 +188,10 @@ mod tests {
             detect(luma(cur, w, h), luma(prev, w, h), (0, w, 0, h), 128),
             Some([0, 37])
         );
-        assert_eq!(detect(luma(prev, w, h), luma(prev, w, h), (0, w, 0, h), 128), None);
+        assert_eq!(
+            detect(luma(prev, w, h), luma(prev, w, h), (0, w, 0, h), 128),
+            None
+        );
     }
 
     #[test]
@@ -202,10 +202,12 @@ mod tests {
         let mut cur = vec![0u8; w * h];
         for y in 0..h {
             prev[y * w..y * w + w].copy_from_slice(&page[y * (w + 64)..y * (w + 64) + w]);
-            cur[y * w..y * w + w]
-                .copy_from_slice(&page[y * (w + 64) + 20..y * (w + 64) + 20 + w]);
+            cur[y * w..y * w + w].copy_from_slice(&page[y * (w + 64) + 20..y * (w + 64) + 20 + w]);
         }
-        assert_eq!(detect(luma(&cur, w, h), luma(&prev, w, h), (0, w, 0, h), 64), Some([20, 0]));
+        assert_eq!(
+            detect(luma(&cur, w, h), luma(&prev, w, h), (0, w, 0, h), 64),
+            Some([20, 0])
+        );
     }
 
     fn luma(data: &[u8], w: usize, h: usize) -> Luma<'_> {

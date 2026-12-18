@@ -65,13 +65,13 @@ pub fn pred16(mode: u8, e: &Edges, out: &mut [u8; 256]) {
             out.fill(dc as u8);
         }
         _ => {
-            let (t, l, tl) = (e.top.unwrap(), e.left.unwrap(), i32::from(e.top_left.unwrap()));
-            let p = |i: i32| -> i32 {
-                if i < 0 { tl } else { i32::from(t[i as usize]) }
-            };
-            let q = |i: i32| -> i32 {
-                if i < 0 { tl } else { i32::from(l[i as usize]) }
-            };
+            let (t, l, tl) = (
+                e.top.unwrap(),
+                e.left.unwrap(),
+                i32::from(e.top_left.unwrap()),
+            );
+            let p = |i: i32| -> i32 { if i < 0 { tl } else { i32::from(t[i as usize]) } };
+            let q = |i: i32| -> i32 { if i < 0 { tl } else { i32::from(l[i as usize]) } };
             let mut h = 0;
             let mut v = 0;
             for x in 0..8 {
@@ -83,8 +83,7 @@ pub fn pred16(mode: u8, e: &Edges, out: &mut [u8; 256]) {
             let c = (5 * v + 32) >> 6;
             for y in 0..16 {
                 for x in 0..16 {
-                    out[y * 16 + x] =
-                        clip((a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5);
+                    out[y * 16 + x] = clip((a + b * (x as i32 - 7) + c * (y as i32 - 7) + 16) >> 5);
                 }
             }
         }
@@ -107,8 +106,12 @@ pub fn pred_chroma(mode: u8, e: &Edges, out: &mut [u8; 64]) {
         C_DC => {
             for blk in 0..4 {
                 let (bx, by) = (blk % 2 * 4, blk / 2 * 4);
-                let top = e.top.map(|t| t[bx..bx + 4].iter().map(|&v| u32::from(v)).sum::<u32>());
-                let left = e.left.map(|l| l[by..by + 4].iter().map(|&v| u32::from(v)).sum::<u32>());
+                let top = e
+                    .top
+                    .map(|t| t[bx..bx + 4].iter().map(|&v| u32::from(v)).sum::<u32>());
+                let left = e
+                    .left
+                    .map(|l| l[by..by + 4].iter().map(|&v| u32::from(v)).sum::<u32>());
                 // Blocks on the diagonal use both; the top-right block prefers the top, the
                 // bottom-left the left (8.3.4.1 to 8.3.4.3).
                 let dc = match (blk, top, left) {
@@ -137,13 +140,13 @@ pub fn pred_chroma(mode: u8, e: &Edges, out: &mut [u8; 64]) {
             }
         }
         _ => {
-            let (t, l, tl) = (e.top.unwrap(), e.left.unwrap(), i32::from(e.top_left.unwrap()));
-            let p = |i: i32| -> i32 {
-                if i < 0 { tl } else { i32::from(t[i as usize]) }
-            };
-            let q = |i: i32| -> i32 {
-                if i < 0 { tl } else { i32::from(l[i as usize]) }
-            };
+            let (t, l, tl) = (
+                e.top.unwrap(),
+                e.left.unwrap(),
+                i32::from(e.top_left.unwrap()),
+            );
+            let p = |i: i32| -> i32 { if i < 0 { tl } else { i32::from(t[i as usize]) } };
+            let q = |i: i32| -> i32 { if i < 0 { tl } else { i32::from(l[i as usize]) } };
             let mut h = 0;
             let mut v = 0;
             for x in 0..4 {
@@ -203,7 +206,9 @@ pub fn pred4(mode: u8, e: &Edges, out: &mut [u8; 16]) {
         }
         I4_DC => {
             let dc = match (e.top, e.left) {
-                (Some(_), Some(_)) => (t(0) + t(1) + t(2) + t(3) + l(0) + l(1) + l(2) + l(3) + 4) >> 3,
+                (Some(_), Some(_)) => {
+                    (t(0) + t(1) + t(2) + t(3) + l(0) + l(1) + l(2) + l(3) + 4) >> 3
+                }
                 (Some(_), None) => (t(0) + t(1) + t(2) + t(3) + 2) >> 2,
                 (None, Some(_)) => (l(0) + l(1) + l(2) + l(3) + 2) >> 2,
                 (None, None) => 128,
@@ -258,9 +263,7 @@ pub fn pred4(mode: u8, e: &Edges, out: &mut [u8; 16]) {
                                         >> 2
                                 }
                                 -1 => (p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2,
-                                _ => {
-                                    (p(-1, y - 1) + 2 * p(-1, y - 2) + p(-1, y - 3) + 2) >> 2
-                                }
+                                _ => (p(-1, y - 1) + 2 * p(-1, y - 2) + p(-1, y - 3) + 2) >> 2,
                             }
                         }
                         I4_HD => {
@@ -277,9 +280,7 @@ pub fn pred4(mode: u8, e: &Edges, out: &mut [u8; 16]) {
                                         >> 2
                                 }
                                 -1 => (p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2,
-                                _ => {
-                                    (p(x - 1, -1) + 2 * p(x - 2, -1) + p(x - 3, -1) + 2) >> 2
-                                }
+                                _ => (p(x - 1, -1) + 2 * p(x - 2, -1) + p(x - 3, -1) + 2) >> 2,
                             }
                         }
                         I4_VL => {

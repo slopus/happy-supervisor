@@ -4,6 +4,7 @@
 //! cargo run --release -p happy-h264 --example h264enc -- \
 //!     --content desktop|game|noise | --input file.yuv \
 //!     --size 1920x1080 --fps 60 --frames 300 --bitrate 20000000 [--slices 8] [--qp 26] \
+//!     [--vbv frames] [--idr-factor 3] [--range 16] [--no-subpel] [--no-scroll]
 //!     [--no-damage] [--deblock within|full|off] [--out out.h264] [--recon recon.yuv] [--source src.yuv] [--quiet]
 //! ```
 
@@ -44,6 +45,12 @@ fn main() {
             _ => Deblocking::WithinSlices,
         };
     }
+    if let Some(v) = get("--vbv") {
+        cfg.vbv_frames = v.parse().unwrap();
+    }
+    if let Some(f) = get("--idr-factor") {
+        cfg.idr_size_factor = f.parse().unwrap();
+    }
     if let Some(r) = get("--range") {
         cfg.search_range = r.parse().unwrap();
     }
@@ -60,8 +67,10 @@ fn main() {
     let mut out_file = get("--out").map(|p| std::fs::File::create(p).unwrap());
     let mut recon_file = get("--recon").map(|p| std::fs::File::create(p).unwrap());
     let mut source_file = get("--source").map(|p| std::fs::File::create(p).unwrap());
-    let mut input = get("--input").map(|p| std::io::BufReader::new(std::fs::File::open(p).unwrap()));
-    let mut generator = get("--content").map(|c| content::Generator::new(content::Kind::parse(&c).expect("content"), w, h));
+    let mut input =
+        get("--input").map(|p| std::io::BufReader::new(std::fs::File::open(p).unwrap()));
+    let mut generator = get("--content")
+        .map(|c| content::Generator::new(content::Kind::parse(&c).expect("content"), w, h));
 
     let mut times = Vec::new();
     let mut total_bytes = 0usize;

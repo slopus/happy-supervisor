@@ -48,8 +48,10 @@ pub fn decode_kodecs(stream: &[u8]) -> Vec<Yuv> {
     };
     for (i, unit) in nal_units(stream).into_iter().enumerate() {
         let mut d = dec.unit(i as u64);
-        d.push(unit).unwrap_or_else(|e| panic!("kodecs: unit {i}: {e:?}"));
-        d.finish().unwrap_or_else(|e| panic!("kodecs: unit {i}: {e:?}"));
+        d.push(unit)
+            .unwrap_or_else(|e| panic!("kodecs: unit {i}: {e:?}"));
+        d.finish()
+            .unwrap_or_else(|e| panic!("kodecs: unit {i}: {e:?}"));
         while let Some(p) = dec.next_picture() {
             take(p, &mut frames);
         }
@@ -68,7 +70,10 @@ pub fn scratch_dir() -> PathBuf {
 }
 
 pub fn have_ffmpeg() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Decodes with FFmpeg's h264 decoder with every error check on, or `None` without ffmpeg.
@@ -82,7 +87,17 @@ pub fn decode_ffmpeg(stream: &[u8], name: &str, width: usize, height: usize) -> 
     let output = dir.join(format!("{name}.yuv"));
     std::fs::write(&input, stream).unwrap();
     let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-v", "error", "-y", "-threads", "1", "-err_detect", "explode", "-xerror"])
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-err_detect",
+            "explode",
+            "-xerror",
+        ])
         .args(["-c:v", "h264", "-f", "h264", "-i"])
         .arg(&input)
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
@@ -100,20 +115,39 @@ pub fn decode_ffmpeg(stream: &[u8], name: &str, width: usize, height: usize) -> 
     assert_eq!(raw.len() % frame, 0);
     Some(
         raw.chunks_exact(frame)
-            .map(|f| (f[..ys].to_vec(), f[ys..ys + cs].to_vec(), f[ys + cs..].to_vec()))
+            .map(|f| {
+                (
+                    f[..ys].to_vec(),
+                    f[ys..ys + cs].to_vec(),
+                    f[ys + cs..].to_vec(),
+                )
+            })
             .collect(),
     )
 }
 
 /// PSNR of two planes in dB (99 when equal).
 pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
-    let mse: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>() / a.len() as f64;
-    if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() }
+    let mse: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    }
 }
 
 /// Where two frames first differ, for a failure message.
 pub fn first_difference(a: &Yuv, b: &Yuv, width: usize) -> String {
-    for (name, pa, pb, w) in [("Y", &a.0, &b.0, width), ("U", &a.1, &b.1, width / 2), ("V", &a.2, &b.2, width / 2)] {
+    for (name, pa, pb, w) in [
+        ("Y", &a.0, &b.0, width),
+        ("U", &a.1, &b.1, width / 2),
+        ("V", &a.2, &b.2, width / 2),
+    ] {
         if let Some(i) = pa.iter().zip(pb.iter()).position(|(x, y)| x != y) {
             let n = pa.iter().zip(pb.iter()).filter(|(x, y)| x != y).count();
             return format!(

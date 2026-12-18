@@ -63,8 +63,14 @@ pub const AUDIO_FRAME_SAMPLES: usize = 960;
 
 /// Audio of what is captured: interleaved stereo f32 at 48 kHz.
 pub trait AudioSource: Send {
-    /// Blocks until the next 10 ms is read into `pcm` ([`AUDIO_FRAME_SAMPLES`] samples).
-    fn read(&mut self, pcm: &mut [f32]) -> Result<()>;
+    /// The next 10 ms into `pcm` ([`AUDIO_FRAME_SAMPLES`] samples) and the capture time of its
+    /// first sample, in µs of [`super::mono_us`]; `None` when nothing came within `timeout`
+    /// (nothing plays, or the sink is suspended). An error ends the stream's audio.
+    fn read(&mut self, pcm: &mut [f32], timeout: Duration) -> Result<Option<u64>>;
+    /// Samples dropped since the last call because the encoder fell behind.
+    fn take_dropped(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Turns 10 ms of audio into one Opus packet. happy-opus implements it.

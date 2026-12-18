@@ -19,7 +19,9 @@ use crate::protocol::{
 use super::convert::{I420, fit, scale};
 use super::encode::{AccessUnit, Damage, VideoEncoder, codec_string, level_for};
 use super::input::{Dropped, InputState};
-use super::platform::{Captured, Controls, Platform, Pointer};
+use super::platform::{
+    AUDIO_FRAME_SAMPLES, AudioEncoder, AudioSource, Captured, Controls, Platform, Pointer,
+};
 use super::rate::{Bitrate, Keyframes};
 use super::seal::{Opener, Sealer, input_key};
 use super::wire::{CursorShape, CursorState, Feedback, HostStats, Pong, decode_ping};
@@ -192,6 +194,8 @@ struct Shared {
     ignored_broadcasts: AtomicU32,
     viewers: AtomicU32,
     audio: bool,
+    /// Whether the relay forwards a subscription to `audio`.
+    audio_active: AtomicBool,
 }
 
 impl Shared {
@@ -384,6 +388,11 @@ pub async fn start(
             }))
         })
         .collect::<Result<_>>()?;
+    // Audio only with an encoder (screens.md, Audio): without one there is no track.
+    let audio_track = match &audio {
+        Some(_) => Some(track("audio", hang::catalog::PRIORITY.audio)?),
+        None => None,
+    };
     route
         .announce()
         .map_err(|e| Error::new(ErrorKind::Io, format!("the broadcast: {e}")))?;
@@ -420,10 +429,9 @@ pub async fn start(
         dropped_objects: AtomicU32::new(0),
         ignored_broadcasts: AtomicU32::new(0),
         viewers: AtomicU32::new(0),
-        audio: false,
+        audio: audio_track.is_some(),
+        audio_active: AtomicBool::new(false),
     });
-    // Audio waits for an Opus encoder (screens.md, Audio): without one there is no track.
-    drop(audio);
 
     let mut threads = Vec::new();
     let capture_shared = shared.clone();
@@ -441,6 +449,13 @@ pub async fn start(
     threads.push(spawn_thread("screen-cursor", move || {
         cursor_loop(&cursor_shared, pointer, cursor_track, shapes_track)
     })?);
+    if let (Some((source, encoder)), Some(audio_track)) = (audio, audio_track.clone()) {
+        let audio_shared = shared.clone();
+        let track = AudioTrack::new(audio_track, &shared.media_key, &shared.sender);
+        threads.push(spawn_thread("screen-audio", move || {
+            audio_loop(&audio_shared, source, encoder, track)
+        })?);
+    }
     let (input_tx, input_rx) = std_mpsc::channel::<InputMsg>();
     let input_shared = shared.clone();
     threads.push(spawn_thread("screen-input", move || {
@@ -459,6 +474,9 @@ pub async fn start(
         outbox.clone(),
     ));
     tasks.spawn(step_bitrates(shared.clone()));
+    if let Some(audio_track) = audio_track {
+        tasks.spawn(watch_audio_demand(shared.clone(), audio_track));
+    }
     let pong = Arc::new(Mutex::new((
         tracks.pong.clone(),
         Sealer::now(&shared.media_key, &shared.sender, "pong"),
@@ -874,6 +892,94 @@ fn publish_one(
     Ok(())
 }
 
+/// Frames of 10 ms in one `audio` group: a new group every 50 ms (screens.md, Host broadcast).
+const AUDIO_GROUP_FRAMES: usize = 5;
+
+/// The `audio` track: Opus packets, sealed, [`AUDIO_GROUP_FRAMES`] to a group.
+struct AudioTrack {
+    track: moq_net::track::Producer,
+    sealer: Sealer,
+    group: Option<moq_net::group::Producer>,
+    in_group: usize,
+}
+
+impl AudioTrack {
+    fn new(track: moq_net::track::Producer, media_key: &[u8; 32], sender: &str) -> Self {
+        Self {
+            track,
+            sealer: Sealer::now(media_key, sender, "audio"),
+            group: None,
+            in_group: 0,
+        }
+    }
+
+    fn publish(&mut self, timestamp_us: u64, packet: &[u8]) -> Result<()> {
+        let object = self.sealer.object(timestamp_us, packet);
+        let frame = moq_net::frame::Frame::new(timestamp(timestamp_us)?, object);
+        match &mut self.group {
+            Some(open) => open.write_frame(frame).map_err(moq_err)?,
+            None => {
+                self.group = Some(self.track.append_group(frame).map_err(moq_err)?);
+                self.in_group = 0;
+            }
+        }
+        self.in_group += 1;
+        if self.in_group == AUDIO_GROUP_FRAMES {
+            self.pause();
+        }
+        Ok(())
+    }
+
+    /// Closes the open group, when the audio pauses or nobody listens.
+    fn pause(&mut self) {
+        if let Some(group) = self.group.take() {
+            let _ = group.finish();
+        }
+    }
+}
+
+/// Reads the audio source all along, so it never backs up, and encodes and publishes it while
+/// anyone listens. Losing the source or the encoder stops the audio, not the stream.
+fn audio_loop(
+    shared: &Shared,
+    mut source: Box<dyn AudioSource>,
+    mut encoder: Box<dyn AudioEncoder>,
+    mut track: AudioTrack,
+) {
+    let mut pcm = vec![0.0; AUDIO_FRAME_SAMPLES];
+    let mut packet = Vec::new();
+    while !shared.stopping() {
+        let at = match source.read(&mut pcm, Duration::from_millis(100)) {
+            Ok(Some(at)) => at,
+            Ok(None) => {
+                track.pause();
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(stream = %shared.id, "screen audio stopped: {}", err.message);
+                break;
+            }
+        };
+        let dropped = source.take_dropped();
+        if dropped > 0 {
+            tracing::debug!(stream = %shared.id, dropped, "screen audio fell behind");
+        }
+        if !shared.audio_active.load(Ordering::Relaxed) {
+            track.pause();
+            continue;
+        }
+        packet.clear();
+        if let Err(err) = encoder.encode(&pcm, &mut packet) {
+            tracing::warn!(stream = %shared.id, "screen audio stopped: {}", err.message);
+            break;
+        }
+        if let Err(err) = track.publish(at, &packet) {
+            tracing::debug!(stream = %shared.id, "an audio frame was not published: {}", err.message);
+        }
+    }
+    track.pause();
+}
+
 /// Publishes the cursor while anyone watches: its state on change (at most 240 Hz) and every
 /// second, its shapes when one is new and every 2 s.
 fn cursor_loop(
@@ -1079,6 +1185,14 @@ async fn watch_demand(shared: Arc<Shared>, layer: Arc<Layer>) {
     }
 }
 
+/// Follows whether the relay forwards a subscription to `audio`.
+async fn watch_audio_demand(shared: Arc<Shared>, track: moq_net::track::Producer) {
+    let mut demand = track.demand();
+    while let Ok(wanted) = demand.wanted_changed().await {
+        shared.audio_active.store(wanted, Ordering::Relaxed);
+    }
+}
+
 /// A new subscriber asks for a fresh group: an IDR, within the 250 ms limit.
 async fn watch_refresh(layer: Arc<Layer>) {
     let demand = layer.track.demand();
@@ -1111,6 +1225,19 @@ fn catalog_json(shared: &Shared) -> Result<Vec<u8>> {
         catalog
             .video
             .insert(&layer.name, config)
+            .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
+    }
+    if shared.audio {
+        let mut config = hang::catalog::AudioConfig::new(
+            hang::catalog::AudioCodec::Opus,
+            super::audio::RATE as u32,
+            super::audio::CHANNELS as u32,
+        );
+        config.bitrate = Some(128_000);
+        config.container = hang::catalog::Container::Legacy;
+        catalog
+            .audio
+            .insert("audio", config)
             .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
     }
     let json = catalog
@@ -1487,6 +1614,54 @@ async fn read_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn audio_goes_out_sealed_five_frames_to_a_group() {
+        let origin = moq_tokio::origin::spawn();
+        let route = origin
+            .route("streams/pv1", moq_net::origin::RouteOptions::hidden())
+            .unwrap();
+        let producer = route
+            .broadcast()
+            .create_track("audio", hang::container::track_info(80))
+            .unwrap();
+        let mut subscriber =
+            producer.subscribe(moq_net::track::Subscription::default().with_ranges([
+                moq_net::track::Range::from(moq_net::track::Start::Live {
+                    min: Some(Duration::ZERO),
+                    max: None,
+                }),
+            ]));
+        let key = [3u8; 32];
+        let mut track = AudioTrack::new(producer, &key, "pv1");
+        for i in 0..12u64 {
+            track
+                .publish(1_000_000 + i * 10_000, &[i as u8; 3])
+                .unwrap();
+        }
+        track.pause();
+
+        let opener = Opener::new(&key, "pv1", "audio");
+        let mut groups = Vec::new();
+        for _ in 0..3 {
+            let mut group = subscriber.recv_group().await.unwrap().unwrap();
+            let mut objects = Vec::new();
+            while let Some(frame) = group.read_frame().await.unwrap() {
+                let (at, _, plain) = opener.open_object(&frame.payload).unwrap();
+                objects.push((at, plain[0]));
+            }
+            groups.push(objects);
+        }
+        // A live subscriber may see the newest group first.
+        groups.sort();
+        assert_eq!(
+            groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [5, 5, 2],
+            "a new group every 50 ms, and a pause closes the last"
+        );
+        assert_eq!(groups[1][0], (1_050_000, 5));
+        assert_eq!(groups[2][1], (1_110_000, 11));
+    }
 
     #[test]
     fn ladders_follow_the_source() {

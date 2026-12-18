@@ -24,6 +24,8 @@ pub mod rate;
 pub mod wire;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod audio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod encode;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -31,6 +33,8 @@ mod linux;
 mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod platform;
+#[cfg(target_os = "linux")]
+pub mod pulse;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod seal;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -142,6 +146,16 @@ fn new_encoder(
             width, height, fps, bitrate,
         )?))
     }
+}
+
+/// The Opus encoder of a stream's audio (screens.md, Audio), or `None` while there is none:
+/// then no audio is captured and the catalog has no audio rendition. The safe-Rust happy-opus
+/// plugs in here:
+/// `happy_opus::Encoder::new(happy_opus::Config { sample_rate: 48_000, channels: 2, frame_ms: 10,
+/// bitrate: 128_000 })`, its `encode_float` behind [`platform::AudioEncoder`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn new_audio_encoder() -> Option<Box<dyn platform::AudioEncoder>> {
+    None
 }
 
 /// The node's screen streams.

@@ -9,7 +9,7 @@ use crate::protocol::{ScreenInput, ScreenSource};
 use super::convert::{I420, bgra_to_i420};
 use super::encode::Damage;
 use super::input::InputSink;
-use super::platform::{Captured, Controls, Platform, Pointer, PointerSample, Source};
+use super::platform::{AudioSource, Captured, Controls, Platform, Pointer, PointerSample, Source};
 use super::wire::{CursorShape, Gamepad};
 use super::x11;
 
@@ -49,6 +49,15 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
             (None, ScreenInput::default())
         }
     };
+    // The default sink's monitor, when there is an encoder for it. A missing sound server costs
+    // the stream its audio, nothing else.
+    let audio = super::new_audio_encoder().and_then(|encoder| match super::pulse::Pulse::open() {
+        Ok(pulse) => Some((Box::new(pulse) as Box<dyn AudioSource>, encoder)),
+        Err(err) => {
+            tracing::warn!("screen audio is off: {}", err.message);
+            None
+        }
+    });
     Ok(Platform {
         source: Box::new(XSource {
             capture,
@@ -57,7 +66,7 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
         }),
         pointer: Box::new(XPointer(pointer)),
         controls,
-        audio: None,
+        audio,
         resolved: ScreenSource::Display(display),
         input,
     })

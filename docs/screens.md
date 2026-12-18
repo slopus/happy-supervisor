@@ -181,7 +181,20 @@ the default arrow for an ID it does not know yet.
 Opus at 48 kHz stereo, 10 ms frames, 128 kbit/s, FEC off (QUIC is reliable within a group).
 Linux takes the monitor of the default sink of the PulseAudio or PipeWire (pipewire-pulse)
 server the supervisor's session reaches; macOS takes the captured app's audio from
-ScreenCaptureKit. Without a source there is no `audio` track and the catalog has no audio. The
+ScreenCaptureKit. Without a source there is no `audio` track and the catalog has no audio.
+
+On Linux the host speaks the PulseAudio native protocol itself, in safe Rust, without libpulse:
+protocol version 15 over the server's Unix socket (`PULSE_SERVER`, then
+`$XDG_RUNTIME_DIR/pulse/native`, `/run/user/<uid>/pulse/native`, `/var/run/pulse/native`),
+without shared memory. It authenticates with the cookie when it finds one and always sends its
+credentials, which a server on the same account accepts. It records `@DEFAULT_MONITOR@` as
+float32le stereo at 48 kHz, asking for 10 ms per delivery. Samples wait in a ring of at most
+100 ms (older ones are dropped) and leave as 10 ms frames. A frame's timestamp is its first
+sample's capture time: 10 ms after the previous one while the sound server keeps time, jumping
+to the clock after a gap of more than 20 ms, and slewing back by 5 ms a frame when the audio
+runs ahead. The host reads the source even while nobody listens, so it never backs up, and
+encodes only while `audio` has a subscriber. A sound server that goes away ends the audio, not
+the stream. The
 viewer plays it through an AudioWorklet ring buffer holding 20 to 60 ms, adapting to jitter.
 Video never waits for audio: a game prefers lip sync off by 20 ms to input latency.
 

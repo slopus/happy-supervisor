@@ -4,7 +4,7 @@
 //! pongs, and drives the display with sealed input.
 //!
 //! It needs `Xvfb` and `moq-relay` (`HAPPY_MOQ_RELAY`, or on `PATH`; `cargo install moq-relay
-//! --version 0.22.3`). Without them it says so and passes.
+//! --version 0.22.3`). Without them it says so and passes. The audio test needs `pulseaudio`.
 #![cfg(target_os = "linux")]
 
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -664,4 +664,98 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     let _ = animation.join();
     drop(viewer.route);
     drop((display.child, relay.child));
+}
+
+/// A PulseAudio server of its own: one null sink, which is the default, playing a 1 kHz sine.
+struct Pulse {
+    child: std::process::Child,
+    dir: std::path::PathBuf,
+}
+
+impl Pulse {
+    fn start(binary: &str) -> Self {
+        // A short directory: the socket path must fit in sockaddr_un.
+        let dir = std::path::PathBuf::from(format!("/tmp/hs-pulse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new(binary)
+            .args([
+                "-n",
+                "--daemonize=no",
+                "--exit-idle-time=-1",
+                "--use-pid-file=no",
+                "--disable-shm",
+                "--log-target=stderr",
+                "-L",
+                &format!(
+                    "module-native-protocol-unix socket={}/native",
+                    dir.display()
+                ),
+                "-L",
+                "module-null-sink sink_name=out",
+                "-L",
+                "module-sine sink=out frequency=1000",
+            ])
+            .env("HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("PULSE_RUNTIME_PATH", &dir)
+            .env("PULSE_STATE_PATH", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !dir.join("native").exists() {
+            assert!(Instant::now() < deadline, "pulseaudio did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self { child, dir }
+    }
+}
+
+impl Drop for Pulse {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn audio_is_recorded_from_the_default_sinks_monitor() {
+    use happy_supervisor::screen::platform::{AUDIO_FRAME_SAMPLES, AudioSource};
+    let Some(binary) = which("pulseaudio") else {
+        eprintln!("skipped: no pulseaudio");
+        return;
+    };
+    let server = Pulse::start(&binary);
+    // No cookie: the server takes the client's credentials.
+    let mut pulse = happy_supervisor::screen::pulse::Pulse::open_at(&server.dir.join("native"))
+        .expect("the record stream opens");
+    let mut pcm = vec![0.0f32; AUDIO_FRAME_SAMPLES];
+    let mut stamps = Vec::new();
+    let mut left = Vec::new();
+    while stamps.len() < 100 {
+        let at = pulse
+            .read(&mut pcm, Duration::from_secs(5))
+            .unwrap()
+            .expect("the monitor delivers audio");
+        stamps.push(at);
+        left.extend(pcm.iter().step_by(2).copied());
+    }
+    // The last half second: a 1 kHz sine crosses zero 2000 times a second, in both channels.
+    let tail = &left[left.len() - 24_000..];
+    let crossings = tail
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    let peak = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    eprintln!("pulse: {crossings} crossings in 0.5 s, peak {peak:.3}");
+    assert!((990..=1010).contains(&crossings), "{crossings} crossings");
+    assert!(peak > 0.01, "peak {peak}");
+    let gaps: Vec<u64> = stamps.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.iter().all(|&g| g > 0), "times only go up: {gaps:?}");
+    let steady = gaps.iter().filter(|&&g| g == 10_000).count();
+    assert!(steady >= 90, "frames 10 ms apart: {gaps:?}");
 }

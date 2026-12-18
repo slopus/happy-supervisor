@@ -56,6 +56,8 @@ pub trait Controls: InputSink + Send {
     fn flush(&mut self) -> Result<()>;
     /// The captured size changed.
     fn set_size(&mut self, width: u32, height: u32);
+    /// Brings the captured app to the front before an agent acts (macOS), so keys reach it.
+    fn focus(&mut self) {}
 }
 
 /// 10 ms of interleaved stereo at 48 kHz: 480 frames, 960 samples.

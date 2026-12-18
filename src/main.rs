@@ -87,6 +87,27 @@ enum Command {
         #[command(subcommand)]
         action: SystemAction,
     },
+    /// The macOS screen worker (docs/screens.md, The host): run by launchd from
+    /// `Happy Supervisor.app` in the system account's GUI session, it dials the service at
+    /// `--socket` and runs its screen streams. Without `--socket` it only asks for the
+    /// permissions, with their window.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    ScreenAgent {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Print the worker protocol this binary speaks, and exit.
+        #[arg(long)]
+        protocol: bool,
+    },
+    /// Install `Happy Supervisor.app`, the bundle the macOS screen worker runs from, around a
+    /// copy of this binary (docs/install.md).
+    #[cfg(target_os = "macos")]
+    ScreenBundle {
+        /// Where to put it.
+        #[arg(long, default_value = happy_supervisor::screen::worker::BUNDLE)]
+        dest: PathBuf,
+    },
     /// Print this node's NodeInfo as JSON.
     Info {
         #[arg(long)]
@@ -139,7 +160,23 @@ fn main() -> ExitCode {
     {
         return happy_supervisor::connect::main(std::env::args().skip(2));
     }
+    // The bundle opened by a person (Finder, `open`): ask for the permissions.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().len() == 1
+        && std::env::current_exe()
+            .is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"))
+    {
+        return screen_agent(None);
+    }
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if let Command::ScreenAgent { socket, protocol } = &cli.command {
+        if *protocol {
+            println!("{}", happy_supervisor::screen::worker::PROTOCOL);
+            return ExitCode::SUCCESS;
+        }
+        return screen_agent(socket.clone());
+    }
     // Before the runtime starts any thread: forking is safe only while there is one.
     #[cfg(unix)]
     if matches!(
@@ -169,6 +206,45 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The screen worker: the event loop of AppKit (for the permissions window) on the main thread,
+/// the worker's calls on a runtime beside it. Exits when the worker is done.
+#[cfg(target_os = "macos")]
+fn screen_agent(socket: Option<PathBuf>) -> ExitCode {
+    use happy_supervisor::screen::{permissions, worker};
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        eprintln!("happy-supervisor: the screen worker must start on the main thread");
+        return ExitCode::FAILURE;
+    };
+    if let Some(socket) = socket {
+        let spawned = std::thread::Builder::new()
+            .name("screen-worker".to_owned())
+            .spawn(move || {
+                let code = match tokio::runtime::Runtime::new() {
+                    Ok(runtime) => match runtime.block_on(worker::serve(socket)) {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            eprintln!("happy-supervisor: {err}");
+                            1
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("happy-supervisor: cannot start the runtime: {err}");
+                        1
+                    }
+                };
+                std::process::exit(code);
+            });
+        if let Err(err) = spawned {
+            eprintln!("happy-supervisor: cannot start the worker: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    permissions::run_main_thread(mtm, true)
 }
 
 /// Opens the state directory and checks, before anything else runs, that the supervisor may
@@ -279,6 +355,16 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
         }
         #[cfg(windows)]
         Command::InstallSandbox(_) => unreachable!("handled before the runtime starts"),
+        #[cfg(target_os = "macos")]
+        Command::ScreenAgent { .. } => unreachable!("handled before the runtime starts"),
+        #[cfg(target_os = "macos")]
+        Command::ScreenBundle { dest } => {
+            let exe =
+                std::env::current_exe().map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
+            happy_supervisor::screen::bundle::install(&exe, &dest)?;
+            println!("installed {}", dest.display());
+            Ok(ExitCode::SUCCESS)
+        }
         Command::System { action } => {
             let (SystemAction::Enable { state, .. }
             | SystemAction::Disable(state)

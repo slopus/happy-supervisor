@@ -78,7 +78,12 @@ impl Node {
         }
         let _ = std::fs::remove_dir_all(state.private_dir().join("net"));
         let sandbox = crate::sandbox::probe();
-        Ok(Node::new(
+        // On macOS a service runs its screen streams in a worker in the GUI session (screens.md).
+        #[cfg(target_os = "macos")]
+        let worker = (!state.is_link())
+            .then(|| crate::screen::worker::Config::for_service(state.root(), &identity));
+        #[allow(unused_mut)]
+        let mut node = Node::new(
             state,
             installation_id,
             name,
@@ -86,7 +91,14 @@ impl Node {
             identity,
             outbox,
             proxy,
-        ))
+        );
+        #[cfg(target_os = "macos")]
+        match worker {
+            Some(Ok(config)) => node.screens.attach_worker(config)?,
+            Some(Err(reason)) => crate::screen::worker::set_unavailable(reason),
+            None => {}
+        }
+        Ok(node)
     }
 
     pub fn new(
@@ -506,11 +518,11 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
         }
         CommandKind::ScreenStart => to_value(node.screens.start(parse(params)?).await?),
         CommandKind::ScreenRelay => {
-            node.screens.relay(parse(params)?)?;
+            node.screens.relay(parse(params)?).await?;
             to_value(Empty {})
         }
         CommandKind::ScreenViewers => {
-            node.screens.viewers(parse(params)?)?;
+            node.screens.viewers(parse(params)?).await?;
             to_value(Empty {})
         }
         CommandKind::ScreenStop => {

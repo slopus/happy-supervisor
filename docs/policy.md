@@ -352,6 +352,17 @@ each.
   does not enable it. The check reads mode bits, which on Linux include a POSIX ACL's mask; a
   macOS ACL on a directory of a custom state path that lets another user write is not seen, so
   keep a custom state path out of such directories.
+* **macOS: the GUI session.** When the account is logged in on the Mac's screen (it owns
+  `/dev/console`) and the supervisor is root, a system command runs in that account's GUI
+  session, `gui/<uid>` (launchd's Aqua session), not only in its launchd domain: the helper runs
+  `launchctl asuser <uid>` as root, which joins the session, then becomes the account (its
+  groups, gid and uid) in the command's working directory and execs it. The command can then
+  open apps as the person at the Mac would, `open -a "Google Chrome" --args
+  --user-data-dir=… https://…` or a game's `.app`, which `screen.start` then streams
+  (screens.md, The host). When the session is out of reach, it runs in the account's launchd
+  domain as before, and says why on stderr. When a person's account (uid 500 and up) is not
+  logged in on the screen, its commands run as before, with one line on stderr saying that apps
+  cannot open. Files and watches never need the session and are unchanged.
 * The supervisor logs each system operation (its command and program, or its path) with the
   account it ran as.
 * Security: as root, which Linux system access is by default, a system command can do anything

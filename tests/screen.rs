@@ -703,6 +703,51 @@ async fn a_display_streams_to_a_viewer_through_the_relay() {
     assert_eq!(shape.id, state.shape_id, "the shape in use comes first");
     assert!(shape.width > 0 && shape.height > 0);
 
+    // An agent looks (screen.snapshot) and acts (screen.act): the pointer lands on the pixel
+    // the snapshot point stands for.
+    let shot = node
+        .call(
+            "screen.snapshot",
+            json!({ "streamId": PREVIEW, "maxWidth": 640, "format": "png" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shot["width"], 640);
+    let scale = shot["scale"].as_f64().unwrap();
+    assert!((scale - f64::from(width) / 640.0).abs() < 0.01, "{shot}");
+    assert!(
+        shot["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("h'89504e470d0a1a0a")
+    );
+    let jpeg = node
+        .call("screen.snapshot", json!({ "streamId": PREVIEW }))
+        .await
+        .unwrap();
+    assert!(jpeg["data"].as_str().unwrap().starts_with("h'ffd8ff"));
+    node.call(
+        "screen.act",
+        json!({ "streamId": PREVIEW, "actions": [
+            { "move": { "x": 160, "y": 90 } }, { "click": { "x": 160, "y": 90 } }, { "key": "ctrl+a" } ] }),
+    )
+    .await
+    .unwrap();
+    let (ax, ay) = (
+        (160.0 * scale).round() as i16,
+        (90.0 * scale).round() as i16,
+    );
+    let pointer = conn.query_pointer(root).unwrap().reply().unwrap();
+    assert_eq!((pointer.root_x, pointer.root_y), (ax, ay), "the act's move");
+    let bad = node
+        .call(
+            "screen.act",
+            json!({ "streamId": PREVIEW, "actions": [ { "key": "hyper+x" } ] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.kind, happy_supervisor::ErrorKind::InvalidParams);
+
     // Stats, from the host each second.
     let mut stats = viewer.subscribe("stats").await;
     let stats_opener = Opener::new(&MEDIA_KEY, PREVIEW, "stats");

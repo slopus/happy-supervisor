@@ -199,6 +199,29 @@ A root supervisor can also run system access (policy.md, System access): `sudo h
 system enable --state-dir <dir>` makes it run as Homebrew's owner, so `brew install` and
 Homebrew's `npm install -g` work, or as root without Homebrew. A LaunchAgent install already runs
 raw commands as its user, who can run `brew` if they own Homebrew.
+When that account is logged in on the Mac's screen, its system commands run in its GUI session,
+so they can open apps (`open -a "Google Chrome" --args …`).
+
+### Screen streaming and its permissions
+
+Screen streams run in the screen worker, from `Happy Supervisor.app` (screens.md, The host).
+`install.sh` installs the bundle (`happy-supervisor screen-bundle --dest <path>`), in
+`/Applications` for a sudo install, and in `/Applications` or else `~/Applications` for a user
+install, before it starts the service. The service then starts the worker in the GUI session of
+the system account (a sudo install enables system access; without it there are no screen
+streams) whenever that account is logged in on the screen. On its first start the worker asks
+macOS for **Screen Recording** and **Accessibility** and shows a window on the Mac's screen that
+lists both, live, with buttons into System Settings. A person at the Mac must allow each once:
+macOS grants neither silently, except through MDM (a PPPC profile can pre-grant Accessibility,
+not Screen Recording). The installer waits up to 20 s for the worker and prints what is still
+missing, or `screen streaming: ready`; NodeInfo `screen.permissions` says the same later. Opening
+the bundle shows the window again. `--uninstall` removes the bundle and stops the worker.
+
+The bundle is signed with the identity in `HAPPY_CODESIGN_IDENTITY` when it is set (a Developer
+ID Application certificate in the keychain of the account that runs `screen-bundle`), else ad
+hoc. Ad hoc, macOS ties the grants to the binary's hash, so a new binary in the bundle needs a
+person to allow it again; the service replaces the bundle's binary only when the worker protocol
+changes. With a Developer ID the grants follow the Team ID and bundle ID and survive updates.
 
 ## Windows
 

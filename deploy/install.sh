@@ -176,8 +176,54 @@ enable_system() {
   echo "note: system access is off (above); fix that, then run: sudo happy-supervisor system enable --state-dir \"$STATE\"" >&2
 }
 
+# macOS: Happy Supervisor.app, the bundle the screen worker runs from (docs/screens.md, The
+# host). A sudo install puts it in /Applications, a user install there when it may, else in
+# ~/Applications. The service starts the worker in the system account's GUI session, and the
+# worker asks for Screen Recording and Accessibility with a window on the Mac's screen.
+SCREEN_APP="Happy Supervisor.app"
+SCREEN_LABEL=engineering.happy.supervisor.screen
+install_screen_bundle() {
+  [ "$os" = macos ] || return 0
+  if [ -n "$root" ] || [ -w /Applications ]; then
+    app="/Applications/$SCREEN_APP"
+  else
+    app="$HOME/Applications/$SCREEN_APP"
+    mkdir -p "$HOME/Applications"
+  fi
+  "$BIN" screen-bundle --dest "$app" >/dev/null ||
+    echo "note: could not install $app (above); screen streams will not work on this Mac" >&2
+}
+# What screen streaming still needs, from the worker's last report (screen/status.json).
+screen_status() {
+  [ "$os" = macos ] || return 0
+  status="$STATE/screen/status.json"
+  waited=0
+  while [ ! -f "$status" ] && [ "$waited" -lt 20 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if [ ! -f "$status" ]; then
+    echo "screen streaming: the screen worker has not started; it runs while the system account is logged in to this Mac's screen (\`happy-supervisor info\` says why)"
+    return 0
+  fi
+  missing=
+  grep -q '"screenRecording": true' "$status" || missing="Screen Recording"
+  grep -q '"accessibility": true' "$status" || missing="${missing:+$missing and }Accessibility"
+  if [ -z "$missing" ]; then
+    echo "screen streaming: ready"
+  else
+    echo "screen streaming needs a person at this Mac: allow Happy Supervisor in System Settings > Privacy & Security > $missing. A window on the Mac's screen lists what is missing, with buttons that open those settings."
+  fi
+}
+
 if [ "${1:-}" = "--uninstall" ]; then
   [ -f "$UNIT" ] && service_stop
+  if [ "$os" = macos ]; then
+    console=$(stat -f %u /dev/console 2>/dev/null || :)
+    [ -z "$console" ] || launchctl bootout "gui/$console/$SCREEN_LABEL" 2>/dev/null || :
+    if [ -n "$root" ]; then rm -rf "/Applications/${SCREEN_APP:?}"; fi
+    rm -rf "$HOME/Applications/${SCREEN_APP:?}"
+  fi
   rm -f "$UNIT" "$BIN" "$BOOT"
   rm -rf "$STATE" "$BOOT_DIR"
   if [ -n "$root" ]; then
@@ -469,6 +515,7 @@ if [ -n "$upgrade$relink" ]; then
   fi
   mv -f "$BOOT.new" "$BOOT"
   write_wrapper
+  install_screen_bundle
   write_unit
   if [ -n "$relink" ]; then
     mv -f "$relink_state/private/credentials.json" "$STATE/private/credentials.json" || {
@@ -483,6 +530,7 @@ if [ -n "$upgrade$relink" ]; then
     service_start
     echo "happy-supervisor upgraded to $version"
   fi
+  screen_status
   exit 0
 fi
 
@@ -558,6 +606,8 @@ enable_system "$BIN" || fail "could not enable system access (above)"
 [ -n "$root" ] ||
   echo "note: without sudo there is no system access (installing system-wide software); install with sudo to have it"
 
+install_screen_bundle
 write_unit
 service_start
 echo "happy-supervisor $version is installed and running"
+screen_status

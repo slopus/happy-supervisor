@@ -592,6 +592,26 @@ impl Workload {
         use std::os::unix::process::CommandExt as _;
 
         let cwd = std::ffi::CString::new(cwd.map_or(&b"/"[..], |cwd| cwd.as_os_str().as_bytes()))?;
+        // A command for the GUI session becomes this user in the helper instead, after
+        // `launchctl asuser` (`command`), which only root may run: here it only enters `cwd`.
+        #[cfg(target_os = "macos")]
+        if command
+            .get_args()
+            .nth(1)
+            .is_some_and(|arg| arg == crate::helper::GUI_SESSION_ARG)
+        {
+            // SAFETY: the closure runs in the forked child before exec and only calls chdir,
+            // which is async-signal-safe, on memory allocated before the fork.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::chdir(cwd.as_ptr()) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            return Ok(());
+        }
         let groups = self.groups.clone();
         let (uid, gid) = (self.uid, self.gid);
         // SAFETY: the closure runs in the forked child before exec and only calls setgroups,
@@ -616,18 +636,30 @@ impl Workload {
 /// The command that runs `program` as `arg0` for work. On macOS with a workload user it is
 /// `<exe> __sandbox user-domain <program> <arg0>`, which moves into the workload user's launchd
 /// domain ([`enter_user_domain`]) and then execs `program`; callers add the arguments as usual.
+/// When that user is logged in on the Mac's screen and the supervisor is root, it is
+/// `<exe> __sandbox gui-session <user> <uid> <gid> <program> <arg0>` instead, which runs it in
+/// the user's GUI session (policy.md, System access), so it can open apps.
 pub(crate) fn command(
     program: &std::ffi::OsStr,
     arg0: &std::ffi::OsStr,
     workload: Option<&Workload>,
 ) -> Result<std::process::Command> {
     #[cfg(target_os = "macos")]
-    if workload.is_some() {
+    if let Some(workload) = workload {
         let mut command = std::process::Command::new(crate::helper::exe()?);
-        command
-            .args([crate::helper::HELPER_ARG, crate::helper::USER_DOMAIN_ARG])
-            .arg(program)
-            .arg(arg0);
+        command.arg(crate::helper::HELPER_ARG);
+        match session(workload) {
+            Session::Gui => command
+                .arg(crate::helper::GUI_SESSION_ARG)
+                .arg(&workload.name)
+                .arg(workload.uid.to_string())
+                .arg(workload.gid.to_string()),
+            Session::NotOnScreen => command
+                .arg(crate::helper::NOT_ON_SCREEN_ARG)
+                .arg(&workload.name),
+            Session::Background => command.arg(crate::helper::USER_DOMAIN_ARG),
+        };
+        command.arg(program).arg(arg0);
         return Ok(command);
     }
     let _ = workload;
@@ -642,6 +674,65 @@ pub(crate) fn command(
         let _ = arg0;
         Ok(std::process::Command::new(program))
     }
+}
+
+/// Where a macOS command as a workload user runs.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// The user is logged in on the Mac's screen and the supervisor is root: its GUI session.
+    Gui,
+    /// A person's account (uid 500 and up) that is not on the screen: its launchd domain, with
+    /// a note on stderr that apps cannot open.
+    NotOnScreen,
+    /// A workload account: its launchd domain.
+    Background,
+}
+
+#[cfg(target_os = "macos")]
+fn session(workload: &Workload) -> Session {
+    use std::os::unix::fs::MetadataExt as _;
+    let console = std::fs::metadata("/dev/console").ok().map(|m| m.uid());
+    let root = nix::unistd::geteuid().is_root();
+    match (root, console == Some(workload.uid), workload.uid >= 500) {
+        (true, true, _) => Session::Gui,
+        (_, false, true) => Session::NotOnScreen,
+        _ => Session::Background,
+    }
+}
+
+/// Becomes `user` (its groups, `gid`, then `uid`) and enters `cwd`. For the helper, after exec.
+#[cfg(target_os = "macos")]
+pub(crate) fn become_user(
+    user: &str,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    cwd: &std::path::Path,
+) -> std::result::Result<(), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::CString::new(user).map_err(|_| "a user name with NUL".to_owned())?;
+    let dir = std::ffi::CString::new(cwd.as_os_str().as_bytes())
+        .map_err(|_| "a directory with NUL".to_owned())?;
+    // SAFETY: initgroups, setgid, setuid and chdir read only the C strings made above.
+    unsafe {
+        if libc::initgroups(name.as_ptr(), gid as libc::c_int) < 0
+            || libc::setgid(gid) < 0
+            || libc::setuid(uid) < 0
+        {
+            return Err(format!(
+                "becoming {user}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if libc::chdir(dir.as_ptr()) < 0 {
+            return Err(format!(
+                "entering {} as {user}: {}",
+                cwd.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Moves this process from launchd's System domain, where the supervisor runs as a daemon and

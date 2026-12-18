@@ -345,6 +345,7 @@ impl Handle {
             scale,
         };
         let gone = || Error::not_found("the screen stream ended");
+        self.input.send(InputMsg::AgentStart).map_err(|_| gone())?;
         for step in plan(&params.actions, geometry, 0) {
             match step {
                 Step::Event(event) => self
@@ -1217,6 +1218,8 @@ fn cursor_loop(
 
 enum InputMsg {
     Viewers(Vec<ScreenViewer>),
+    /// The start of a `screen.act`.
+    AgentStart,
     /// An event of `screen.act`'s agent.
     Agent(InputEvent),
     /// The end of a `screen.act`: everything before it is applied.
@@ -1282,6 +1285,11 @@ fn input_loop(
                     shared.dropped_objects.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            Ok(InputMsg::AgentStart) => {
+                if let Some(c) = controls.as_mut() {
+                    c.focus();
+                }
+            }
             Ok(InputMsg::Agent(event)) => {
                 state.agent(event, sink);
                 shared.last_input_ms.store(now, Ordering::Relaxed);

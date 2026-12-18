@@ -30,12 +30,16 @@ pub mod wire;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod audio;
+#[cfg(target_os = "macos")]
+pub mod bundle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod encode;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub mod permissions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod platform;
 #[cfg(target_os = "linux")]
@@ -46,6 +50,8 @@ pub mod seal;
 pub mod stream;
 #[cfg(target_os = "linux")]
 mod uinput;
+#[cfg(target_os = "macos")]
+pub mod worker;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
@@ -131,7 +137,7 @@ pub fn info() -> ScreenInfo {
     }
     #[cfg(target_os = "macos")]
     {
-        macos::info()
+        worker::info()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -230,6 +236,9 @@ pub struct ScreenManager {
     streams: Arc<Mutex<HashMap<ScreenId, Slot>>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     connect: stream::DialConfig,
+    /// A macOS daemon's screen worker, which runs its streams (worker.rs).
+    #[cfg(target_os = "macos")]
+    worker: Option<Arc<worker::Worker>>,
 }
 
 /// A stream starting (its ID taken), or running.
@@ -252,6 +261,35 @@ impl ScreenManager {
             streams: Arc::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             connect: stream::DialConfig::default(),
+            #[cfg(target_os = "macos")]
+            worker: None,
+        }
+    }
+
+    /// Runs every stream in the screen worker that `config` describes (macOS, worker.rs).
+    #[cfg(target_os = "macos")]
+    pub fn attach_worker(&mut self, config: worker::Config) -> Result<()> {
+        self.worker = Some(worker::Worker::start(config, self.outbox.clone())?);
+        Ok(())
+    }
+
+    /// Stops every stream, as the worker's daemon goes away.
+    pub async fn stop_all(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let handles: Vec<Arc<stream::Handle>> = self
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter_map(|slot| match slot {
+                    Slot::Running(handle) => Some(handle.clone()),
+                    Slot::Starting => None,
+                })
+                .collect();
+            for handle in handles {
+                handle.stop().await;
+            }
         }
     }
 
@@ -276,6 +314,10 @@ impl ScreenManager {
     }
 
     pub async fn start(&self, params: ScreenStartParams) -> Result<ScreenStartResult> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.start_stream(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let id = params.stream_id.clone();
@@ -295,15 +337,22 @@ impl ScreenManager {
                 streams.insert(id.clone(), Slot::Starting);
             }
             let source = params.source.clone();
+            let (launch, window) = (params.launch.clone(), params.window.clone());
             let started = async {
                 let platform = tokio::task::spawn_blocking(move || {
                     #[cfg(target_os = "linux")]
                     {
+                        if launch.is_some() || window.is_some() {
+                            return Err(Error::new(
+                                ErrorKind::NotSupported,
+                                "launch and window are macOS's: Linux captures a whole display",
+                            ));
+                        }
                         linux::open(source)
                     }
                     #[cfg(target_os = "macos")]
                     {
-                        macos::open(source)
+                        macos::open(source, launch.as_ref(), window.as_deref())
                     }
                 })
                 .await
@@ -352,7 +401,11 @@ impl ScreenManager {
         }
     }
 
-    pub fn relay(&self, params: ScreenRelayParams) -> Result<()> {
+    pub async fn relay(&self, params: ScreenRelayParams) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.relay(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle(&params.stream_id)?.relay(params.relay)
@@ -366,7 +419,11 @@ impl ScreenManager {
         }
     }
 
-    pub fn viewers(&self, params: ScreenViewersParams) -> Result<()> {
+    pub async fn viewers(&self, params: ScreenViewersParams) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.viewers(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle(&params.stream_id)?.viewers(params.set)
@@ -381,6 +438,10 @@ impl ScreenManager {
     }
 
     pub async fn stop(&self, params: ScreenStopParams) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.stop(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle(&params.stream_id)?.stop().await;
@@ -396,6 +457,10 @@ impl ScreenManager {
     }
 
     pub async fn snapshot(&self, params: ScreenSnapshotParams) -> Result<ScreenSnapshot> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.snapshot(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle(&params.stream_id)?.snapshot(&params).await
@@ -410,6 +475,10 @@ impl ScreenManager {
     }
 
     pub async fn act(&self, params: ScreenActParams) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(worker) = &self.worker {
+            return worker.act(params).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle(&params.stream_id)?.act(&params).await

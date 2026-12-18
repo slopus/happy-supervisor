@@ -28,6 +28,10 @@ name = "screen"
 required-features = ["testing"]
 
 [[test]]
+name = "screen_macos"
+required-features = ["testing"]
+
+[[test]]
 name = "e2e"
 required-features = ["testing"]
 
@@ -90,6 +94,7 @@ node = [
     "dep:objc2-core-video",
     "dep:objc2-video-toolbox",
     "dep:objc2-screen-capture-kit",
+    "dep:objc2-app-kit",
     "dep:happy-opus",
     "dep:flate2",
 ]
@@ -159,6 +164,8 @@ objc2-core-media = { version = "0.3", optional = true }
 objc2-core-video = { version = "0.3", optional = true }
 objc2-video-toolbox = { version = "0.3", optional = true }
 objc2-screen-capture-kit = { version = "0.3", optional = true }
+# The screen worker's permissions window and app launching (src/screen/permissions.rs, macos.rs).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "NSApplication", "NSWindow", "NSView", "NSControl", "NSTextField", "NSButton", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSGraphics", "NSStackView", "NSFont", "NSColor", "NSText", "NSButtonCell", "NSActionCell", "NSCell", "NSUserInterfaceLayout", "NSLayoutConstraint"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }

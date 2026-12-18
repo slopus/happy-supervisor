@@ -12,6 +12,9 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
 };
@@ -31,10 +34,12 @@ use objc2_core_video::{
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString, NSURL,
+};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
@@ -46,7 +51,9 @@ use objc2_video_toolbox::{
 };
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::protocol::{ScreenEncoder, ScreenInfo, ScreenInput, ScreenSource, ScreenSourceKind};
+use crate::protocol::{
+    ScreenEncoder, ScreenInfo, ScreenInput, ScreenLaunch, ScreenSource, ScreenSourceKind,
+};
 
 use super::audio::PcmRing;
 use super::convert::{I420, fit, i420_to_nv12, nv12_to_i420};
@@ -59,6 +66,10 @@ use super::wire::{CursorShape, Gamepad, button};
 const APP_QUIT: &str = "the captured app quit";
 /// How long ScreenCaptureKit gets to answer, and to send the first frame.
 const SCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `screen.start` waits for the app to show a (matching) window.
+const APP_WAIT: Duration = Duration::from_secs(10);
+/// How long LaunchServices gets to launch an app.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// SCStreamErrorUserDeclined: Screen Recording is not granted.
 const USER_DECLINED: isize = -3801;
 const CAPTURE_FPS: i32 = 60;
@@ -131,14 +142,19 @@ struct Sendable<T>(T);
 // capture and never uses one from two threads at once.
 unsafe impl<T> Send for Sendable<T> {}
 
-/// Opens one app's windows for capture, with its audio when there is an encoder for it.
-pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
-    let bundle = match source {
-        Some(ScreenSource::App(bundle)) => bundle,
+/// Opens one app's windows for capture (or its one window matching `window`), with its audio
+/// when there is an encoder for it. With `launch` the app is launched first.
+pub fn open(
+    source: Option<ScreenSource>,
+    launch: Option<&ScreenLaunch>,
+    window: Option<&str>,
+) -> Result<Platform> {
+    let app = match source {
+        Some(ScreenSource::App(app)) => app,
         Some(ScreenSource::Display(_)) => {
             return Err(Error::new(
                 ErrorKind::NotSupported,
-                "macOS captures one app's windows: name its bundle ID in source.app",
+                "macOS captures one app's windows: name its bundle ID or path in source.app",
             ));
         }
         None => {
@@ -150,30 +166,44 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
     if !CGPreflightScreenCaptureAccess() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "Screen Recording is not granted to happy-supervisor",
+            "Screen Recording is not granted to Happy Supervisor",
         ));
     }
-    let content = shareable_content()?;
+    let bundle = if app.starts_with('/') {
+        bundle_id_of(&app)?
+    } else {
+        app.clone()
+    };
+    let launched = launch.map(|launch| launch_app(&app, launch)).transpose()?;
+    let found = wait_for_app(&bundle, launched, window, APP_WAIT)?;
+    let content = found.content;
     // SAFETY: reading the properties of the immutable shareable content.
-    let app = unsafe { content.applications() }
-        .iter()
-        .find(|app| unsafe { app.bundleIdentifier() }.to_string() == bundle)
-        .ok_or_else(|| Error::not_found(format!("no running app with bundle ID {bundle}")))?;
-    // SAFETY: as above.
-    let pid = unsafe { app.processID() };
-    let display = display_of(&content, pid)?;
-    // SAFETY: as above.
-    let display_id = unsafe { display.displayID() };
-    let bounds = CGDisplayBounds(display_id);
+    let pid = unsafe { found.app.processID() };
 
-    // SAFETY: the filter is made from objects of the same shareable content.
-    let filter = unsafe {
-        SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
-            SCContentFilter::alloc(),
-            &display,
-            &NSArray::from_retained_slice(&[app]),
-            &NSArray::new(),
-        )
+    let (filter, bounds) = match &found.window {
+        Some(window) => {
+            // SAFETY: a window of the same shareable content.
+            let filter = unsafe {
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window)
+            };
+            // SAFETY: as above.
+            (filter, unsafe { window.frame() })
+        }
+        None => {
+            let display = display_of(&content, pid)?;
+            // SAFETY: as above.
+            let display_id = unsafe { display.displayID() };
+            // SAFETY: the filter is made from objects of the same shareable content.
+            let filter = unsafe {
+                SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &NSArray::from_retained_slice(std::slice::from_ref(&found.app)),
+                    &NSArray::new(),
+                )
+            };
+            (filter, CGDisplayBounds(display_id))
+        }
     };
     // `pointPixelScale` is macOS 14; before it, the display's own scale is unknown here.
     let scale = if filter.respondsToSelector(sel!(pointPixelScale)) {
@@ -247,6 +277,7 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
         _queue: queue,
     };
     feed.wait_first(SCK_TIMEOUT, &bundle)?;
+    focus(pid);
 
     let size = (width as u32, height as u32);
     let control = CGPreflightPostEventAccess();
@@ -266,16 +297,151 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
             sent: false,
         }),
         controls: control
-            .then(|| Box::new(MacControls::new(bounds, scale, size)) as Box<dyn Controls>),
+            .then(|| Box::new(MacControls::new(bounds, scale, size, pid)) as Box<dyn Controls>),
         audio: encoder
             .map(|encoder| (Box::new(MacAudio { feed }) as Box<dyn AudioSource>, encoder)),
-        resolved: ScreenSource::App(bundle),
+        resolved: ScreenSource::App(app),
         input: ScreenInput {
             keyboard: control,
             mouse: control,
             gamepad: false,
         },
     })
+}
+
+/// The bundle ID of the `.app` at `path`.
+fn bundle_id_of(path: &str) -> Result<String> {
+    let bundle = NSBundle::bundleWithPath(&NSString::from_str(path))
+        .ok_or_else(|| Error::not_found(format!("no app at {path}")))?;
+    bundle
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .ok_or_else(|| Error::not_found(format!("{path} has no bundle ID")))
+}
+
+/// Launches `app` (a bundle ID or an `.app` path) through LaunchServices, as `open -a` does:
+/// in this GUI session, activated, with `launch`'s arguments and environment. Returns its pid.
+fn launch_app(app: &str, launch: &ScreenLaunch) -> Result<i32> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = if app.starts_with('/') {
+        NSURL::fileURLWithPath(&NSString::from_str(app))
+    } else {
+        workspace
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(app))
+            .ok_or_else(|| Error::not_found(format!("no app with bundle ID {app} is installed")))?
+    };
+    let config = NSWorkspaceOpenConfiguration::new();
+    config.setActivates(true);
+    config.setCreatesNewApplicationInstance(launch.fresh);
+    let args: Vec<Retained<NSString>> = launch.args.iter().map(|a| NSString::from_str(a)).collect();
+    config.setArguments(&NSArray::from_retained_slice(&args));
+    if !launch.env.is_empty() {
+        let keys: Vec<Retained<NSString>> =
+            launch.env.keys().map(|k| NSString::from_str(k)).collect();
+        let values: Vec<Retained<NSString>> =
+            launch.env.values().map(|v| NSString::from_str(v)).collect();
+        let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+        let values: Vec<&NSString> = values.iter().map(|v| &**v).collect();
+        config.setEnvironment(&NSDictionary::from_slices(&keys, &values));
+    }
+    let (tx, rx) = std_mpsc::channel();
+    let block = RcBlock::new(
+        move |running: *mut NSRunningApplication, error: *mut NSError| {
+            // SAFETY: each pointer is null or an object valid for the handler's duration.
+            let result = match (unsafe { running.as_ref() }, unsafe { error.as_ref() }) {
+                (Some(running), _) => Ok(running.processIdentifier()),
+                (None, Some(error)) => Err(Error::new(
+                    ErrorKind::Io,
+                    format!("launching the app failed: {}", error.localizedDescription()),
+                )),
+                (None, None) => Err(Error::new(ErrorKind::Io, "launching the app failed")),
+            };
+            let _ = tx.send(result);
+        },
+    );
+    workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&block));
+    rx.recv_timeout(LAUNCH_TIMEOUT).unwrap_or_else(|_| {
+        Err(Error::new(
+            ErrorKind::Io,
+            format!("the app did not launch in {} s", LAUNCH_TIMEOUT.as_secs()),
+        ))
+    })
+}
+
+/// Brings the app with `pid` to the front, so keys reach it.
+pub(super) fn focus(pid: i32) {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    }
+}
+
+/// The app found for a stream, and its window when `screen.start` named one.
+struct Found {
+    content: Retained<SCShareableContent>,
+    app: Retained<SCRunningApplication>,
+    window: Option<Retained<SCWindow>>,
+}
+
+/// Waits up to `wait` for the app (the launched instance when there is one) to show a window,
+/// one whose title contains `title` when given, the largest such.
+fn wait_for_app(
+    bundle: &str,
+    launched: Option<i32>,
+    title: Option<&str>,
+    wait: Duration,
+) -> Result<Found> {
+    let deadline = Instant::now() + wait;
+    let title = title.map(str::to_lowercase);
+    loop {
+        let content = shareable_content()?;
+        // SAFETY: reading the properties of the immutable shareable content.
+        let found = unsafe {
+            let windows = content.windows();
+            let candidates: Vec<Retained<SCWindow>> = windows
+                .iter()
+                .filter(|w| w.isOnScreen() && w.frame().size.width > 1.0)
+                .filter(|w| {
+                    w.owningApplication().is_some_and(|a| {
+                        a.bundleIdentifier().to_string() == bundle
+                            && launched.is_none_or(|pid| a.processID() == pid)
+                    })
+                })
+                .filter(|w| {
+                    title.as_ref().is_none_or(|t| {
+                        w.title()
+                            .is_some_and(|wt| wt.to_string().to_lowercase().contains(t))
+                    })
+                })
+                .collect();
+            candidates
+                .into_iter()
+                .max_by(|a, b| area(&a.frame()).total_cmp(&area(&b.frame())))
+                .and_then(|w| {
+                    let app = w.owningApplication()?;
+                    Some((app, w))
+                })
+        };
+        if let Some((app, window)) = found {
+            return Ok(Found {
+                content,
+                app,
+                window: title.is_some().then_some(window),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::not_found(match title {
+                Some(t) => format!(
+                    "no window of {bundle} with {t:?} in its title within {} s",
+                    wait.as_secs()
+                ),
+                None => format!(
+                    "no running app with bundle ID {bundle} showed a window within {} s",
+                    wait.as_secs()
+                ),
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// The shareable content now: on-screen windows, without the desktop.
@@ -767,6 +933,7 @@ impl Pointer for MacPointer {
 
 /// Input through CGEventPost, which needs Accessibility.
 struct MacControls {
+    pid: i32,
     bounds: CGRect,
     scale: f64,
     size: (u32, u32),
@@ -778,8 +945,9 @@ struct MacControls {
 }
 
 impl MacControls {
-    fn new(bounds: CGRect, scale: f64, size: (u32, u32)) -> Self {
+    fn new(bounds: CGRect, scale: f64, size: (u32, u32), pid: i32) -> Self {
         Self {
+            pid,
             bounds,
             scale,
             size,
@@ -966,6 +1134,10 @@ impl InputSink for MacControls {
 impl Controls for MacControls {
     fn flush(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn focus(&mut self) {
+        focus(self.pid);
     }
 
     fn set_size(&mut self, width: u32, height: u32) {

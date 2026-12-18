@@ -341,15 +341,90 @@ session has been up for 30 s, the stream ends with `relay_failed`.
   remapped for keysyms with none, buttons 4 to 7 for the wheel. Gamepads are uinput devices when
   `/dev/uinput` is writable; otherwise NodeInfo says gamepads are unavailable. A display that
   goes away ends the stream with `display_gone`.
-* **macOS.** ScreenCaptureKit: an `SCStream` of one app's windows (by bundle ID; never the
-  whole desktop), `queueDepth` 3, `minimumFrameInterval` 1/`maxFps`, `showsCursor = false`,
-  NV12 straight into VideoToolbox (`RealTime`, no frame reordering, low-latency rate control,
-  IDR forced per frame when asked). The cursor's position is read from the system and reported
+* **macOS.** ScreenCaptureKit: an `SCStream` of one app's windows on their display (by bundle
+  ID; never the whole desktop), or of its one window whose title holds `screen.start`'s
+  `window`, `queueDepth` 3, `minimumFrameInterval` 1/`maxFps`, `showsCursor = false`, NV12
+  straight into VideoToolbox (`RealTime`, no frame reordering, low-latency rate control, IDR
+  forced per frame when asked). The cursor's position is read from the system and reported
   like X11's; its shape is a drawn arrow at the display's scale (the system's cursor images need
-  AppKit), and it is never reported hidden or captured. Every new frame counts as whole damage.
-  Input goes through `CGEventPost`, which needs Accessibility; NodeInfo reports whether it is
-  granted. The app quitting ends the stream with `app_quit`.
+  AppKit), and it is never reported hidden or captured: macOS has no public way to see another
+  app's pointer lock (`CGAssociateMouseAndMouseCursorPosition`) or hidden cursor, so a viewer
+  offers pointer lock on request, and relative motion (`MoveRel`) goes out as mouse events
+  with their delta fields set, which games in mouse-look read. Held keys (`Key` down without
+  up, `Held`) stay down as long as the viewer holds them. Every new frame counts as whole
+  damage. Input goes through `CGEventPost`, which needs Accessibility; NodeInfo reports whether
+  it is granted. Before an agent acts, the app is brought to the front so keys reach it. The app
+  quitting ends the stream with `app_quit`.
+
+  **Where it runs.** ScreenCaptureKit, launching apps and posting events work only inside a
+  logged-in user's GUI session, for a process with the privacy permissions. The supervisor is a
+  LaunchDaemon in launchd's System domain, so every stream runs in the **screen worker**: the
+  same binary as `happy-supervisor screen-agent`, started from `Happy Supervisor.app` as a
+  transient launchd job (label `engineering.happy.supervisor.screen`) that the daemon loads
+  into the GUI session of the system account (policy.md, System access), `launchctl bootstrap
+  gui/<uid>`, while that account is logged in on the screen. A daemon that is not root runs it
+  as its own user. launchd is the worker's parent, so macOS holds the worker responsible for
+  itself and asks for the permissions on behalf of the bundle, never for the daemon or a shell
+  above it, and an app it launches runs as the person at the Mac would run it. The daemon checks
+  every 5 s who is on the screen and starts the worker when the account logs in; `screen.*`
+  waits up to 15 s for it.
+
+  The daemon listens on `<state>/screen/worker.sock`, in a directory only it may write. The
+  worker dials it and the daemon accepts the connection only from the account's uid
+  (`getpeereid`), from the bundle's executable (`LOCAL_PEERPID`, `proc_pidpath`), and with the
+  random token the daemon put in the job's environment (the job's plist is the daemon's alone).
+  Every `screen.*` command is forwarded as is; `screen.ended`, `screen.stats` and the worker's
+  NodeInfo `screen` (with `permissions`) come back, and `screen/status.json` holds the last one
+  for the installer. When the worker goes away, its streams end with `error`. It exits after 5
+  minutes without a daemon.
+
+  This was chosen over a LaunchAgent in `/Library/LaunchAgents`: a job the daemon loads into
+  `gui/<uid>` on demand is the same launchd job a LaunchAgent would be, but only for the system
+  account and only while system access is on, with no file in every user's login, and a daemon
+  of another version replaces it at once. Spawning the worker as the daemon's own child (through
+  `launchctl asuser`, as system commands run) would keep the daemon responsible for it in the
+  eyes of macOS unless it disclaimed that with a private `posix_spawn` attribute, and would
+  need root at every step; a launchd job needs neither.
+
+  **Launching.** `screen.start` with `launch` opens the app in the worker through LaunchServices
+  (`NSWorkspace openApplicationAtURL:configuration:`, as `open -a` does) with its arguments and
+  environment, activated, a new instance when `fresh`, then waits up to 10 s for that instance's
+  first window. Chrome: `{ "app": "com.google.Chrome", "launch": { "args":
+  ["--user-data-dir=<a folder of the agent's>", "--new-window", "https://…"] } }`. An Unreal
+  game: its packaged `.app` path, or `UnrealEditor.app` with the `.uproject` as an argument.
+  Without `launch`, the app must already run, for example started by a system command
+  (`open -a "Google Chrome" --args …`, which runs in the same GUI session).
+
+  **Permissions.** The worker needs Screen Recording (capture, and the app's audio on macOS 13
+  and later) and Accessibility (posting events). It asks for both when it starts
+  (`CGRequestScreenCaptureAccess`, `CGRequestPostEventAccess`), and while either is missing
+  shows a small window listing each with its state, updated every second, an "Open Settings"
+  button for each (`x-apple.systempreferences:` links), a "Restart" button (macOS may apply a
+  Screen Recording grant only to a new process; launchd starts the worker again) and "Later".
+  It hides itself once both are granted. Opening the bundle (Finder, `open`) shows the same
+  window. A person must click Allow once per Mac: nothing grants these silently except an MDM
+  profile, and a PPPC profile can pre-grant Accessibility but not Screen Recording (which it may
+  only let a standard user allow). Automation and the microphone are not needed.
+
+  The grants belong to the bundle's code signature. Signed with a Developer ID, its designated
+  requirement is the Team ID and the bundle ID, so they survive updates. Signed ad hoc (what the
+  installer does without an identity, `HAPPY_CODESIGN_IDENTITY` naming one), the requirement is
+  the binary's hash, and every new binary in the bundle needs the person to allow it again. The
+  daemon therefore replaces the bundle's binary only when the worker protocol changes
+  (`screen-agent --protocol`), not on every update.
 * **Windows** answers `screen.start` with `not_supported`.
+
+## Agents
+
+An agent sees and drives a stream without the relay: `screen.snapshot` and `screen.act` (api.md)
+come from the control plane over the link. A snapshot is the newest captured frame before
+encoding (captured at once when no layer is watched), scaled down to `maxWidth`, as JPEG or PNG.
+An act turns each action into the input events a viewer would send (`MoveAbs` at the snapshot
+point scaled to the captured frame, `Buttons`, `Wheel`, `Key`, `Text`) and applies them through
+the same sink, as one more controller with its own held keys and buttons, merged with the
+viewers' (a key is down while any controller holds it). They are released at the end of the
+call unless `hold`, and when the stream stops. Silence never releases them: an agent between
+calls is not a viewer that went away.
 
 ## Residual risks
 

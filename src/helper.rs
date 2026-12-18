@@ -46,6 +46,22 @@ pub const UNCONFINED_FS_ARG: &str = "fs";
 /// anyway.
 pub const USER_DOMAIN_ARG: &str = "user-domain";
 
+/// After [`HELPER_ARG`], on macOS, started as root: `<user> <uid> <gid> <program> <arg0>
+/// [args…]`. Runs `program` as that user in its GUI session (policy.md, System access): through
+/// `launchctl asuser <uid>`, which joins the session as root, then [`GUI_DROP_ARG`], which
+/// becomes the user in the working directory and execs it. When `launchctl asuser` cannot
+/// reach the session, it says why on stderr and runs it as [`USER_DOMAIN_ARG`] would.
+pub const GUI_SESSION_ARG: &str = "gui-session";
+
+/// After [`HELPER_ARG`], on macOS, as root inside the GUI session: `<user> <uid> <gid> <cwd>
+/// <program> <arg0> [args…]` ([`GUI_SESSION_ARG`]).
+pub const GUI_DROP_ARG: &str = "gui-drop";
+
+/// After [`HELPER_ARG`], on macOS: `<user> <program> <arg0> [args…]`. As [`USER_DOMAIN_ARG`],
+/// for a person's account that is not logged in on the Mac's screen, with a note on stderr
+/// that apps cannot open.
+pub const NOT_ON_SCREEN_ARG: &str = "not-on-screen";
+
 /// After [`HELPER_ARG`]: create or truncate one file log as this process's user. Its stdin
 /// holds the log's path, framed like a job. Its stdout is a Unix datagram socket, on which it
 /// sends one frame of `Result<(), Error>`, with the descriptors of the log's directory and of
@@ -257,7 +273,21 @@ fn unix_main() -> ! {
         Some(arg) if arg == crate::watch::HELPER_WATCH_ARG => crate::watch::helper_main(),
         Some(arg) if arg == OPEN_LOG_ARG => open_log(),
         #[cfg(target_os = "macos")]
-        Some(arg) if arg == USER_DOMAIN_ARG => user_domain(),
+        Some(arg) if arg == USER_DOMAIN_ARG => user_domain(3, None),
+        #[cfg(target_os = "macos")]
+        Some(arg) if arg == NOT_ON_SCREEN_ARG => {
+            let user = std::env::args().nth(3).unwrap_or_default();
+            user_domain(
+                4,
+                Some(format!(
+                    "happy-supervisor: {user} is not logged in on this Mac's screen, so this                      command runs outside a GUI session: apps (open -a …) cannot open"
+                )),
+            )
+        }
+        #[cfg(target_os = "macos")]
+        Some(arg) if arg == GUI_SESSION_ARG => gui_session(),
+        #[cfg(target_os = "macos")]
+        Some(arg) if arg == GUI_DROP_ARG => gui_drop(),
         _ => {}
     }
     let Job { policy, op } = match read_stdin_job() {
@@ -273,12 +303,108 @@ fn unix_main() -> ! {
     }
 }
 
-/// [`USER_DOMAIN_ARG`].
+/// Execs `<program> <arg0> [args…]`, the arguments from `skip` on.
 #[cfg(target_os = "macos")]
-fn user_domain() -> ! {
+fn exec_rest(skip: usize) -> ! {
     use std::os::unix::process::CommandExt as _;
 
-    let mut args = std::env::args_os().skip(3);
+    let mut args = std::env::args_os().skip(skip);
+    let (Some(program), Some(arg0)) = (args.next(), args.next()) else {
+        eprintln!("happy-supervisor __sandbox: no program");
+        std::process::exit(EXIT_BAD_JOB)
+    };
+    let err = std::process::Command::new(&program)
+        .arg0(arg0)
+        .args(args)
+        .exec();
+    eprintln!(
+        "happy-supervisor: cannot run {}: {err}",
+        program.to_string_lossy()
+    );
+    std::process::exit(EXIT_EXEC_FAILED)
+}
+
+/// [`GUI_SESSION_ARG`].
+#[cfg(target_os = "macos")]
+fn gui_session() -> ! {
+    use std::os::unix::process::CommandExt as _;
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(3).collect();
+    let (Some(user), Some(uid), Some(gid)) = (
+        args.first().and_then(|a| a.to_str()),
+        args.get(1).and_then(|a| a.to_str()?.parse::<u32>().ok()),
+        args.get(2).and_then(|a| a.to_str()?.parse::<u32>().ok()),
+    ) else {
+        eprintln!("happy-supervisor __sandbox {GUI_SESSION_ARG}: bad arguments");
+        std::process::exit(EXIT_BAD_JOB)
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let reachable = std::process::Command::new("/bin/launchctl")
+        .args(["asuser", &uid.to_string(), "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if reachable {
+        let exe = exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let err = std::process::Command::new("/bin/launchctl")
+            .args(["asuser", &uid.to_string()])
+            .arg(exe)
+            .args([
+                HELPER_ARG,
+                GUI_DROP_ARG,
+                user,
+                &uid.to_string(),
+                &gid.to_string(),
+            ])
+            .arg(&cwd)
+            .args(&args[3..])
+            .exec();
+        eprintln!("happy-supervisor: launchctl asuser: {err}");
+    }
+    eprintln!(
+        "happy-supervisor: {user}'s GUI session is out of reach, so this command runs outside          it: apps (open -a …) cannot open"
+    );
+    if let Err(err) = crate::identity::become_user(user, uid, gid, &cwd) {
+        eprintln!("happy-supervisor: {err}");
+        std::process::exit(EXIT_EXEC_FAILED)
+    }
+    if let Err(err) = crate::identity::enter_user_domain() {
+        eprintln!("happy-supervisor: {err}");
+    }
+    exec_rest(6)
+}
+
+/// [`GUI_DROP_ARG`].
+#[cfg(target_os = "macos")]
+fn gui_drop() -> ! {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(3).collect();
+    let (Some(user), Some(uid), Some(gid), Some(cwd)) = (
+        args.first().and_then(|a| a.to_str()),
+        args.get(1).and_then(|a| a.to_str()?.parse::<u32>().ok()),
+        args.get(2).and_then(|a| a.to_str()?.parse::<u32>().ok()),
+        args.get(3),
+    ) else {
+        eprintln!("happy-supervisor __sandbox {GUI_DROP_ARG}: bad arguments");
+        std::process::exit(EXIT_BAD_JOB)
+    };
+    if let Err(err) = crate::identity::become_user(user, uid, gid, std::path::Path::new(cwd)) {
+        eprintln!("happy-supervisor: {err}");
+        std::process::exit(EXIT_EXEC_FAILED)
+    }
+    exec_rest(7)
+}
+
+/// [`USER_DOMAIN_ARG`] and [`NOT_ON_SCREEN_ARG`]: the program is the argument at `skip`.
+#[cfg(target_os = "macos")]
+fn user_domain(skip: usize, note: Option<String>) -> ! {
+    use std::os::unix::process::CommandExt as _;
+
+    if let Some(note) = &note {
+        eprintln!("{note}");
+    }
+    let mut args = std::env::args_os().skip(skip);
     let (Some(program), Some(arg0)) = (args.next(), args.next()) else {
         eprintln!("happy-supervisor __sandbox {USER_DOMAIN_ARG}: no program");
         std::process::exit(EXIT_BAD_JOB)

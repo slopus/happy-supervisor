@@ -242,12 +242,7 @@ pub fn open(source: Option<ScreenSource>) -> Result<Platform> {
         _output: Sendable(output),
         _queue: queue,
     };
-    if !feed.wait_first(SCK_TIMEOUT) {
-        return Err(Error::new(
-            ErrorKind::Io,
-            format!("ScreenCaptureKit sent no frame of {bundle} in 5 s"),
-        ));
-    }
+    feed.wait_first(SCK_TIMEOUT, &bundle)?;
 
     let size = (width as u32, height as u32);
     let control = CGPreflightPostEventAccess();
@@ -409,15 +404,28 @@ struct FeedVideo {
 }
 
 impl Feed {
-    fn wait_first(&self, timeout: Duration) -> bool {
+    /// Waits for the first frame. A capture that stops first fails with why it stopped (a
+    /// declined Screen Recording is `permission_denied`), not as a timeout.
+    fn wait_first(&self, timeout: Duration, bundle: &str) -> Result<()> {
         let video = lock(&self.video);
-        let (video, _) = self
+        let (mut video, _) = self
             .video_ready
             .wait_timeout_while(video, timeout, |v| {
                 v.latest.is_none() && v.stopped.is_none()
             })
             .unwrap_or_else(PoisonError::into_inner);
-        video.latest.is_some()
+        if video.latest.is_some() {
+            return Ok(());
+        }
+        Err(video.stopped.take().unwrap_or_else(|| {
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "ScreenCaptureKit sent no frame of {bundle} in {} s",
+                    timeout.as_secs()
+                ),
+            )
+        }))
     }
 
     fn spare(&self) -> I420 {
@@ -1290,6 +1298,30 @@ mod tests {
         let small = I420::new(320, 180);
         let unit = encoder.encode(&small, &[], 1_433_333).unwrap().unwrap();
         assert!(unit.idr, "a new size starts with an IDR");
+    }
+
+    #[test]
+    fn a_capture_that_stops_first_says_why() {
+        let feed = Feed::default();
+        let err = feed
+            .wait_first(Duration::ZERO, "com.apple.TextEdit")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(
+            err.message,
+            "ScreenCaptureKit sent no frame of com.apple.TextEdit in 0 s"
+        );
+        feed.stop(Error::new(ErrorKind::PermissionDenied, "declined"));
+        let err = feed
+            .wait_first(Duration::from_secs(5), "com.apple.TextEdit")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PermissionDenied);
+        assert_eq!(err.message, "declined");
+        feed.put(I420::new(16, 16), 1, 0.0);
+        assert!(
+            feed.wait_first(Duration::ZERO, "com.apple.TextEdit")
+                .is_ok()
+        );
     }
 
     #[test]

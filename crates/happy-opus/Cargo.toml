@@ -1,0 +1,23 @@
+[package]
+name = "happy-opus"
+version = "0.1.0"
+edition = "2024"
+description = "Opus (RFC 6716) CELT-only encoder and decoder in safe, pure Rust"
+license = "MIT AND BSD-3-Clause"
+repository = "https://github.com/slopus/happy-supervisor"
+
+[features]
+default = []
+# The CELT-only Opus decoder (decoder.rs): parses Opus packets of any frame packing and decodes
+# their CELT frames. The encoder does not need it.
+decoder = []
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

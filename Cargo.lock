@@ -739,6 +739,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "happy-opus"
+version = "0.1.0"
+
+[[package]]
 name = "happy-supervisor"
 version = "0.1.0"
 dependencies = [

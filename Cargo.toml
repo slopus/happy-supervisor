@@ -8,7 +8,8 @@ repository = "https://github.com/slopus/happy-supervisor"
 
 [workspace]
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
-members = ["boot"]
+# happy-opus (crates/happy-opus): the pure-Rust Opus (CELT) encoder of happy-stream audio.
+members = ["boot", "crates/happy-opus"]
 # yawc 0.5.0 with one patch (vendor/yawc/PATCHED.md), a crate of its own.
 exclude = ["vendor/yawc"]
 
@@ -178,6 +179,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ciborium-ll]
+opt-level = 3
+
+# The Opus encoder and its tests (which decode minutes of audio) run optimized too.
+[profile.dev.package.happy-opus]
 opt-level = 3
 
 [lints.rust]

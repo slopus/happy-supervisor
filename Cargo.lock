@@ -739,6 +739,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "happy-h264"
+version = "0.1.0"
+dependencies = [
+ "kodecs-h264",
+]
+
+[[package]]
 name = "happy-supervisor"
 version = "0.1.0"
 dependencies = [
@@ -1123,6 +1130,15 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "kodecs-h264"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "098cd0f919a65a073879b04c37cb7393fdc7f226e4799a3e43ffdbfc3f42a64c"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

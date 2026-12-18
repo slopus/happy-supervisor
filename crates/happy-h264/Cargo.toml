@@ -1,0 +1,21 @@
+[package]
+name = "happy-h264"
+version = "0.1.0"
+edition = "2024"
+description = "A low-latency H.264 (Constrained Baseline) encoder for screen and game streaming, in safe Rust"
+license = "MIT"
+repository = "https://github.com/slopus/happy-supervisor"
+
+[dependencies]
+
+[dev-dependencies]
+# A pure-Rust H.264 decoder, used only by the tests as a second conformance oracle next to FFmpeg.
+kodecs-h264 = "0.4"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

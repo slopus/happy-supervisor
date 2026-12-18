@@ -11,8 +11,8 @@ fn row_hash(row: &[u8]) -> (u64, bool) {
     let mut h = [SEED, SEED ^ 1, SEED ^ 2, SEED ^ 3];
     let splat = u64::from_ne_bytes([row[0]; 8]);
     let mut same = 0u64;
-    let mut chunks = row.chunks_exact(32);
-    for c in &mut chunks {
+    let (chunks, remainder) = row.as_chunks::<32>();
+    for c in chunks {
         for (k, lane) in h.iter_mut().enumerate() {
             let v = u64::from_ne_bytes(c[k * 8..k * 8 + 8].try_into().unwrap());
             same |= v ^ splat;
@@ -20,7 +20,7 @@ fn row_hash(row: &[u8]) -> (u64, bool) {
         }
     }
     let mut tail = SEED;
-    for &b in chunks.remainder() {
+    for &b in remainder {
         same |= u64::from(b ^ row[0]);
         tail = (tail ^ u64::from(b)).wrapping_mul(PRIME);
     }

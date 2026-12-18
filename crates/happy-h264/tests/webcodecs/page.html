@@ -1,0 +1,41 @@
+<!doctype html>
+<html><body><pre id=out>running</pre><script>
+// Decodes each stream of `tests` with WebCodecs, one chunk per access unit as the viewer sends
+// them, and compares every frame's FNV-1a hash with the encoder's reconstruction.
+const tests = /*TESTS*/;
+const fnv = buf => {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < buf.length; i++) h = Math.imul(h ^ buf[i], 0x01000193) >>> 0;
+  return h;
+};
+async function run(t) {
+  const config = { codec: t.codec, optimizeForLatency: true };
+  if (!(await VideoDecoder.isConfigSupported(config)).supported) return `${t.name}: ${t.codec} unsupported`;
+  const frames = [];
+  let error = null;
+  const decoder = new VideoDecoder({ output: f => frames.push(f), error: e => { error = e; } });
+  decoder.configure(config);
+  t.chunks.forEach(([b64, key], i) => {
+    const data = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: i * 16667, data }));
+  });
+  try { await decoder.flush(); } catch (e) { error ??= e; }
+  const { w, h } = t;
+  const layout = [{ offset: 0, stride: w }, { offset: w * h, stride: w / 2 }, { offset: w * h * 5 / 4, stride: w / 2 }];
+  let exact = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const buf = new Uint8Array(w * h * 3 / 2);
+    await frames[i].copyTo(buf, { rect: { x: 0, y: 0, width: w, height: h }, layout });
+    frames[i].close();
+    if (fnv(buf) === t.hashes[i]) exact++;
+  }
+  return `${t.name}: ${t.codec} decoded ${frames.length}/${t.hashes.length} exact ${exact}` + (error ? ` error ${error}` : '');
+}
+(async () => {
+  const lines = [];
+  for (const t of tests) {
+    try { lines.push(await run(t)); } catch (e) { lines.push(`${t.name}: exception ${e}`); }
+  }
+  document.getElementById('out').textContent = 'DONE\n' + lines.join('\n');
+})();
+</script></body></html>

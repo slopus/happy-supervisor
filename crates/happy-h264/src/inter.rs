@@ -320,7 +320,7 @@ pub fn mc_luma_planes(
         (1, 3) => (&hp.h.data[at + s..], Some(&hp.v.data[at..])),
         _ => (&hp.h.data[at + s..], Some(&hp.v.data[at + 1..])),
     };
-    for (row, o) in out.chunks_exact_mut(16).enumerate() {
+    for (row, o) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let a: &[u8; 16] = p[row * s..row * s + 16].try_into().unwrap();
         match q {
             None => o.copy_from_slice(a),

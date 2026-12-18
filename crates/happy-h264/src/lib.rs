@@ -350,7 +350,7 @@ impl Encoder {
                 cfg.width, cfg.height
             )));
         }
-        if cfg.width % 2 != 0 || cfg.height % 2 != 0 {
+        if !cfg.width.is_multiple_of(2) || !cfg.height.is_multiple_of(2) {
             return Err(Error::Config("4:2:0 needs an even width and height".into()));
         }
         if !(cfg.fps > 0.0 && cfg.fps <= 1000.0) {
@@ -771,7 +771,6 @@ impl Encoder {
         drop(bands);
         let frame_qp = planned.lock().unwrap().map_or(26, |p| p.0.qp);
         drop(rows_ana);
-        drop(ctx);
 
         if post_deblock {
             let cur = &mut self.cur;

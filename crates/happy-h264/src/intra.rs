@@ -42,13 +42,13 @@ pub fn pred16(mode: u8, e: &Edges, out: &mut [u8; 256]) {
     match mode {
         I16_V => {
             let top = e.top.expect("vertical needs the top row");
-            for row in out.chunks_exact_mut(16) {
+            for row in out.as_chunks_mut::<16>().0 {
                 row.copy_from_slice(&top[..16]);
             }
         }
         I16_H => {
             let left = e.left.expect("horizontal needs the left column");
-            for (row, &l) in out.chunks_exact_mut(16).zip(left) {
+            for (row, &l) in out.as_chunks_mut::<16>().0.iter_mut().zip(left) {
                 row.fill(l);
             }
         }
@@ -129,13 +129,13 @@ pub fn pred_chroma(mode: u8, e: &Edges, out: &mut [u8; 64]) {
         }
         C_H => {
             let left = e.left.unwrap();
-            for (row, &l) in out.chunks_exact_mut(8).zip(left) {
+            for (row, &l) in out.as_chunks_mut::<8>().0.iter_mut().zip(left) {
                 row.fill(l);
             }
         }
         C_V => {
             let top = e.top.unwrap();
-            for row in out.chunks_exact_mut(8) {
+            for row in out.as_chunks_mut::<8>().0 {
                 row.copy_from_slice(&top[..8]);
             }
         }
@@ -194,13 +194,13 @@ pub fn pred4(mode: u8, e: &Edges, out: &mut [u8; 16]) {
     match mode {
         I4_V => {
             let top = e.top.unwrap();
-            for row in out.chunks_exact_mut(4) {
+            for row in out.as_chunks_mut::<4>().0 {
                 row.copy_from_slice(&top[..4]);
             }
         }
         I4_H => {
             let left = e.left.unwrap();
-            for (row, &v) in out.chunks_exact_mut(4).zip(left) {
+            for (row, &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(left) {
                 row.fill(v);
             }
         }

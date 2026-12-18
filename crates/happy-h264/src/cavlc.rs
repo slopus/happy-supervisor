@@ -135,9 +135,8 @@ mod tests {
         let (total, ones) = 'found: loop {
             bits = (bits << 1) | r.bit() as u16;
             len += 1;
-            for t in 0..17 {
-                for o in 0..4 {
-                    let c = COEFF_TOKEN[cls][t][o];
+            for (t, row) in COEFF_TOKEN[cls].iter().enumerate() {
+                for (o, &c) in row.iter().enumerate() {
                     if c.1 > 0 && c == (bits, len) {
                         break 'found (t, o);
                     }

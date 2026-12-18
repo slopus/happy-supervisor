@@ -562,7 +562,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
     fn store_luma(&mut self, mx: usize, my: usize, px: &[u8; 256]) {
         let ys = self.band.planes.ys;
         let o = self.yo(mx * 16, my * 16);
-        for (y, row) in px.chunks_exact(16).enumerate() {
+        for (y, row) in px.as_chunks::<16>().0.iter().enumerate() {
             self.band.planes.y[o + y * ys..o + y * ys + 16].copy_from_slice(row);
         }
     }
@@ -884,8 +884,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         self.c.kind = MbKind::I4;
         self.c.cbp_luma = 0;
 
-        for blk in 0..16 {
-            let (bx, by) = BLK_XY[blk];
+        for (blk, &(bx, by)) in BLK_XY.iter().enumerate() {
             let rb = by * 4 + bx;
             let bo = o + by * 4 * ys + bx * 4;
             let y = &self.band.planes.y;
@@ -1208,8 +1207,7 @@ impl<'f, 'b, 'p> SliceCoder<'f, 'b, 'p> {
         match c.kind {
             MbKind::I4 => {
                 self.w.ue(intra_offset);
-                for blk in 0..16 {
-                    let (bx, by) = BLK_XY[blk];
+                for &(bx, by) in &BLK_XY {
                     let rb = by * 4 + bx;
                     let predicted = self.i4_predicted(mx, my, rb);
                     let mode = c.i4[rb];

@@ -170,7 +170,7 @@ impl Generator {
             WHITE,
             BAR,
         );
-        if self.t % 60 == 0 {
+        if self.t.is_multiple_of(60) {
             damage.push((w as u32 - 64, h as u32 - bar_h as u32, 64, bar_h as u32));
         }
 
@@ -212,11 +212,11 @@ impl Generator {
             damage.push((ex as u32, (ey + 14) as u32, ew as u32, (eh - 14) as u32));
         }
         // A blinking cursor.
-        let cursor_on = (self.t / 20) % 2 == 0;
+        let cursor_on = (self.t / 20).is_multiple_of(2);
         if cursor_on {
             fill_rect(&mut f, w, ex + 100, ey + 30, 2, 10, BLACK);
         }
-        if self.t % 20 == 0 {
+        if self.t.is_multiple_of(20) {
             damage.push(((ex + 100) as u32, (ey + 30) as u32, 2, 10));
         }
 

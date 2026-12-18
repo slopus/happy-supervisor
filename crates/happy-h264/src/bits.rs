@@ -82,7 +82,7 @@ impl BitWriter {
 
     /// The bytes written; the writer must be byte aligned.
     pub fn finish(mut self) -> Vec<u8> {
-        assert!(self.n % 8 == 0, "an RBSP ends byte aligned");
+        assert!(self.n.is_multiple_of(8), "an RBSP ends byte aligned");
         while self.n > 0 {
             self.n -= 8;
             self.buf.push((self.acc >> self.n) as u8);

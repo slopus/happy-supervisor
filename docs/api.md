@@ -1188,10 +1188,29 @@ so the node never logs it, nor `token`, nor either key.
   "broadcast": "streams/pv1", "mediaKey": h'…32 bytes…', "controlKey": h'…32 bytes…', "sender": "pv1" }
 ```
 
-* `source` is `{"display": ":N"}` on Linux or `{"app": "<bundle ID>"}` on macOS. Without it the
-  node chooses: on Linux its own `DISPLAY`, else the X server with the lowest display number
-  that has a socket in `/tmp/.X11-unix`. macOS needs `app` (a stream never shows the whole
-  desktop there).
+* `source` is `{"display": ":N"}` on Linux or `{"app": "<bundle ID or path>"}` on macOS, where
+  `app` is a bundle ID (`com.google.Chrome`) or the absolute path of an `.app`
+  (`/Applications/MyGame.app`, at most 1024 bytes, no `.` or `..` parts). Without it the node
+  chooses: on Linux its own `DISPLAY`, else the X server with the lowest display number that
+  has a socket in `/tmp/.X11-unix`. macOS needs `app` (a stream never shows the whole desktop
+  there).
+* `launch`, optional, with `source.app` only: `{ "args": [...], "env": {...}, "fresh": false }`,
+  each field optional, at most 256 args and 256 variables. The node launches the app in the GUI
+  session of the Mac's system account (screens.md, The host), as `open -a <app> --args <args>`
+  does, with `env` added to its environment; `fresh` starts a new instance even when the app
+  already runs. Without `launch`, the app must already run: the node waits up to 10 s for it to
+  show a window, so an app the control plane just started with a system command
+  (`open -a "Google Chrome" --args …`) is found. Linux answers `launch` with `not_supported`.
+* `window`, optional, with `source.app` only: 1 to 256 bytes. The stream captures only the app's
+  window whose title contains it, ignoring case (the largest such window), instead of all of the
+  app's windows on its display. None within 10 s is `not_found`.
+
+  ```json
+  { "streamId": "pv1", "source": { "app": "com.google.Chrome" },
+    "launch": { "args": ["--user-data-dir=/Users/me/.happy/chrome-pv1", "--new-window", "https://example.com"] },
+    "relay": { … }, "broadcast": "streams/pv1", "mediaKey": h'…', "controlKey": h'…', "sender": "pv1" }
+  ```
+
 * `maxFps` is 1 to 60 (default 60), the top layer's rate. `maxHeight` is 144 to 1440 (default
   1440), the top layer's height.
 * `relay` is how to dial the relay: `url` used as is, `token` when the relay takes one apart
@@ -1210,10 +1229,11 @@ The reply comes once the first frame is captured and the relay session is up:
 
 `width` and `height` are the captured size. `source` is what was captured. `audio` says whether
 the broadcast has an `audio` track, and `input` which input the node applies. Errors:
-`not_supported` (no capture on this node: Windows, or no X11 or ScreenCaptureKit; NodeInfo
-`screen.reason` says why), `not_found` (no such display, or no running app with that bundle ID),
+`not_supported` (no capture on this node: Windows, or no X11 or ScreenCaptureKit, or no user
+logged in to the Mac; NodeInfo `screen.reason` says why), `not_found` (no such display, no
+running app with that bundle ID or path, or no window matching `window`, within 10 s),
 `permission_denied` (macOS Screen Recording is not granted), `io` (the relay could not be
-dialed; `message` says why, without the URL).
+dialed, or the app could not be launched; `message` says why, without the URL).
 
 ### `screen.relay`
 
@@ -1239,6 +1259,75 @@ held is released. Result `{}`. An unknown stream is `not_found`.
 Params `{ "streamId" }`. Result `{}`, once capture has stopped, held input is released and the
 broadcast is closed. Then the node sends `screen.ended` with `stopped`. An unknown stream is
 `not_found`.
+
+### `screen.snapshot`
+
+```json
+{ "streamId": "pv1", "maxWidth": 1568, "format": "jpeg" }
+```
+
+The newest captured frame of a running stream, for an agent to look at. `maxWidth` is 64 to
+4096 (default 1568); a wider frame is scaled down to it, keeping its aspect ratio, and a smaller
+one is never scaled up. `format` is `"jpeg"` (default, quality 85) or `"png"`. The frame is
+taken before encoding, so it has none of the video's compression. When no one watches the
+stream, or nothing changed lately, the node captures one at once. Result:
+
+```json
+{ "width": 1568, "height": 882, "scale": 1.6326531, "format": "jpeg", "data": h'ffd8ffe0…' }
+```
+
+`width` and `height` are the snapshot's own pixels, the space of `screen.act`'s coordinates.
+`scale` is captured pixels per snapshot pixel (1 or more). `data` is the image file, a byte
+string. Errors: `not_found` (no such stream), `io` (no frame came within 2 s; worth a retry).
+
+### `screen.act`
+
+```json
+{ "streamId": "pv1", "actions": [
+    { "click": { "x": 640, "y": 52 } },
+    { "type": "https://example.com" },
+    { "key": "Return" },
+    { "wait": 500 } ] }
+```
+
+Drives the stream's app (or display) as an agent: the same input path viewers use (screens.md,
+Input batches), from the control plane over the link, so nothing travels through the relay and
+nothing is sealed. The result is `{}` once every action is applied and every wait is over. Each
+action is an object with one key:
+
+| Action | Does |
+|---|---|
+| `{"move": {x, y}}` | Moves the pointer. |
+| `{"click": {x, y, button?, count?}}` | Moves there and clicks: `button` is `"left"` (default), `"right"` or `"middle"`, `count` is 1 (default) to 3. |
+| `{"drag": {from: {x, y}, to: {x, y}}}` | Presses the left button at `from`, moves to `to` in steps over about 200 ms, and releases it. |
+| `{"scroll": {x, y, dx?, dy?}}` | Moves there and turns the wheel by `dx` and `dy` notches (each -100 to 100, default 0): positive `dy` scrolls down, positive `dx` right. |
+| `{"type": "text"}` | Types the text as is, 1 to 4096 characters. |
+| `{"key": "cmd+shift+t"}` | Presses a key or combo: the modifiers down, the key down and up, the modifiers up. |
+| `{"keyDown": "w"}`, `{"keyUp": "w"}` | Holds one key down, or lets it go. |
+| `{"wait": ms}` | Waits, 0 to 5000 ms. |
+
+`x` and `y` are integers in pixels of the stream's latest `screen.snapshot`: the node multiplies
+them by that snapshot's `scale` and clamps them to the captured frame. Before any snapshot they
+are pixels of a snapshot of the default width. Key names are case-insensitive: `a` to `z`, `0` to `9`, `f1` to
+`f24`, `enter` (`return`), `escape` (`esc`), `tab`, `space`, `backspace`, `delete` (`del`),
+`insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `capslock`, the
+punctuation keys by their character (`-` `=` `[` `]` `\` `;` `'` `` ` `` `,` `.` `/`) or name
+(`minus`, `equal`, `bracketleft`, `bracketright`, `backslash`, `semicolon`, `quote`,
+`backquote`, `comma`, `period`, `slash`), and the modifiers `cmd` (`command`, `meta`, `super`,
+`win`), `ctrl` (`control`), `alt` (`option`, `opt`) and `shift`. A combo is modifiers, then one
+key, joined by `+`; `keyDown` and `keyUp` take one key, which may be a modifier.
+
+The agent holds keys and buttons apart from the viewers, merged with theirs like another
+controller's. At the end of the call everything the actions left down is released, unless
+`hold` is `true`: then a key held with `keyDown` stays down until a later call's `keyUp`, or
+the stream ends (a game: `keyDown` `w`, `wait` 2000, `keyUp` `w` walks forward for two seconds in
+one call; with `hold`, a later call can let go). Calls on one stream run one at a time, in
+order.
+
+Limits: 1 to 64 actions, each `wait` at most 5000 ms and all waits together at most 30000 ms,
+key names at most 64 bytes. Breaking one, or an unknown key name, is `invalid_params`. An unknown
+stream is `not_found`, and a stream whose node cannot inject input (macOS without
+Accessibility) is `permission_denied`.
 
 ### `screen.ended` (event)
 

@@ -336,11 +336,13 @@ pub enum CommandKind {
     ScreenRelay,
     ScreenViewers,
     ScreenStop,
+    ScreenSnapshot,
+    ScreenAct,
     TcpOpen,
 }
 
 impl CommandKind {
-    pub const ALL: [CommandKind; 24] = [
+    pub const ALL: [CommandKind; 26] = [
         CommandKind::NodeInfo,
         CommandKind::NodeMonitor,
         CommandKind::NodeUpdate,
@@ -364,6 +366,8 @@ impl CommandKind {
         CommandKind::ScreenRelay,
         CommandKind::ScreenViewers,
         CommandKind::ScreenStop,
+        CommandKind::ScreenSnapshot,
+        CommandKind::ScreenAct,
         CommandKind::TcpOpen,
     ];
 
@@ -392,6 +396,8 @@ impl CommandKind {
             CommandKind::ScreenRelay => "screen.relay",
             CommandKind::ScreenViewers => "screen.viewers",
             CommandKind::ScreenStop => "screen.stop",
+            CommandKind::ScreenSnapshot => "screen.snapshot",
+            CommandKind::ScreenAct => "screen.act",
             CommandKind::TcpOpen => "tcp.open",
         }
     }
@@ -2050,9 +2056,30 @@ pub const MAX_SCREEN_VIEWERS: usize = 256;
 pub enum ScreenSource {
     /// An X11 display name, such as `:99`.
     Display(String),
-    /// A macOS bundle ID, such as `com.epicgames.UnrealEditor`.
+    /// A macOS app: its bundle ID, such as `com.google.Chrome`, or the absolute path of its
+    /// `.app`, such as `/Applications/MyGame.app`.
     App(String),
 }
+
+/// How `screen.start` launches its app (api.md, `screen.start`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenLaunch {
+    /// Arguments for the app, as `open --args` passes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Environment variables added to the app's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// A new instance even when the app already runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
+}
+
+/// The most arguments, and environment variables, a `launch` carries.
+pub const MAX_SCREEN_LAUNCH_ARGS: usize = 256;
+/// The most bytes of a `window` title substring.
+pub const MAX_SCREEN_WINDOW: usize = 256;
 
 /// A 32-byte key (`mediaKey`, `controlKey`), a CBOR byte string on the wire. Its `Debug` prints
 /// nothing of it.
@@ -2114,6 +2141,12 @@ pub struct ScreenStartParams {
     /// `None` lets the node choose: its own `DISPLAY`, else the lowest-numbered X server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<ScreenSource>,
+    /// Launch `source.app` first (macOS). Without it the app must already run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<ScreenLaunch>,
+    /// Capture only the app's window whose title contains this, ignoring case (macOS).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
     /// 1 to 60.
     pub max_fps: u32,
     /// Caps `video/0`'s height, 144 to 1440.
@@ -2136,6 +2169,10 @@ struct ScreenStartWire {
     stream_id: ScreenId,
     #[serde(default)]
     source: Option<ScreenSource>,
+    #[serde(default)]
+    launch: Option<ScreenLaunch>,
+    #[serde(default)]
+    window: Option<String>,
     #[serde(default)]
     max_fps: Option<u32>,
     #[serde(default)]
@@ -2165,10 +2202,44 @@ impl<'de> Deserialize<'de> for ScreenStartParams {
             Some(ScreenSource::Display(name)) if !valid_display(name) => {
                 return Err(bad(format!("bad X11 display {name:?}")));
             }
-            Some(ScreenSource::App(id)) if !valid_bundle_id(id) => {
-                return Err(bad(format!("bad bundle ID {id:?}")));
+            Some(ScreenSource::App(id)) if !valid_app(id) => {
+                return Err(bad(format!(
+                    "bad app {id:?}: a bundle ID or the absolute path of an .app"
+                )));
             }
             _ => {}
+        }
+        if let Some(launch) = &wire.launch {
+            if !matches!(wire.source, Some(ScreenSource::App(_))) {
+                return Err(bad("launch needs source.app".to_string()));
+            }
+            if launch.args.len() > MAX_SCREEN_LAUNCH_ARGS
+                || launch.env.len() > MAX_SCREEN_LAUNCH_ARGS
+            {
+                return Err(bad(format!(
+                    "launch takes at most {MAX_SCREEN_LAUNCH_ARGS} args and env variables"
+                )));
+            }
+            let nul = launch.args.iter().any(|a| a.contains('\0'))
+                || launch
+                    .env
+                    .iter()
+                    .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'));
+            if nul {
+                return Err(bad(
+                    "launch args and env may not hold NUL, and env names no '='".to_string(),
+                ));
+            }
+        }
+        if let Some(window) = &wire.window {
+            if !matches!(wire.source, Some(ScreenSource::App(_))) {
+                return Err(bad("window needs source.app".to_string()));
+            }
+            if window.is_empty() || window.len() > MAX_SCREEN_WINDOW {
+                return Err(bad(format!(
+                    "window must be 1 to {MAX_SCREEN_WINDOW} bytes"
+                )));
+            }
         }
         if !valid_broadcast(&wire.broadcast) {
             return Err(bad(format!("bad broadcast path {:?}", wire.broadcast)));
@@ -2182,6 +2253,8 @@ impl<'de> Deserialize<'de> for ScreenStartParams {
         Ok(ScreenStartParams {
             stream_id: wire.stream_id,
             source: wire.source,
+            launch: wire.launch,
+            window: wire.window,
             max_fps,
             max_height,
             relay: wire.relay,
@@ -2209,6 +2282,20 @@ fn valid_display(name: &str) -> bool {
         && number.bytes().all(|b| b.is_ascii_digit())
         && screen.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         && parts.next().is_none()
+}
+
+/// A bundle ID, or the absolute, normalized path of an `.app`.
+fn valid_app(app: &str) -> bool {
+    if app.starts_with('/') {
+        return app.len() <= 1024
+            && app.trim_end_matches('/').ends_with(".app")
+            && !app.contains('\0')
+            && app
+                .split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "." | ".."));
+    }
+    valid_bundle_id(app)
 }
 
 fn valid_bundle_id(id: &str) -> bool {
@@ -2434,6 +2521,357 @@ pub struct ScreenStats {
     pub audio: bool,
 }
 
+/// The snapshot width `screen.snapshot` defaults to: what vision models take without scaling.
+pub const DEFAULT_SCREEN_SNAPSHOT_WIDTH: u32 = 1568;
+/// The most actions in one `screen.act`.
+pub const MAX_SCREEN_ACTIONS: usize = 64;
+/// The longest one `wait` of `screen.act`, in milliseconds.
+pub const MAX_SCREEN_WAIT_MS: u32 = 5_000;
+/// The longest all of one `screen.act`'s waits together, in milliseconds.
+pub const MAX_SCREEN_ACT_WAIT_MS: u32 = 30_000;
+/// The most characters one `type` of `screen.act` types.
+pub const MAX_SCREEN_TYPE_CHARS: usize = 4_096;
+/// The longest key name, combo included.
+pub const MAX_SCREEN_KEY_NAME: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenImageFormat {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenSnapshotParams {
+    pub stream_id: ScreenId,
+    /// The snapshot's most pixels across, 64 to 4096; never upscaled.
+    pub max_width: u32,
+    pub format: ScreenImageFormat,
+}
+
+impl<'de> Deserialize<'de> for ScreenSnapshotParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            stream_id: ScreenId,
+            #[serde(default)]
+            max_width: Option<u32>,
+            #[serde(default)]
+            format: ScreenImageFormat,
+        }
+        let wire = Wire::deserialize(d)?;
+        let max_width = wire.max_width.unwrap_or(DEFAULT_SCREEN_SNAPSHOT_WIDTH);
+        if !(64..=4096).contains(&max_width) {
+            return Err(serde::de::Error::custom(format!(
+                "maxWidth must be 64 to 4096, got {max_width}"
+            )));
+        }
+        Ok(ScreenSnapshotParams {
+            stream_id: wire.stream_id,
+            max_width,
+            format: wire.format,
+        })
+    }
+}
+
+/// The newest captured frame, scaled to fit `maxWidth`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenSnapshot {
+    /// The snapshot's own size, the space of `screen.act` coordinates.
+    pub width: u32,
+    pub height: u32,
+    /// Captured pixels per snapshot pixel, 1 or more.
+    pub scale: f32,
+    pub format: ScreenImageFormat,
+    pub data: Bytes,
+}
+
+/// A point in snapshot pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenClick {
+    pub x: i32,
+    pub y: i32,
+    /// Left when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<ScreenButton>,
+    /// 1 to 3 (a double or triple click); 1 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenDrag {
+    pub from: ScreenPoint,
+    pub to: ScreenPoint,
+}
+
+/// Scrolls at a point, in wheel notches: positive `dy` down, positive `dx` right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenScroll {
+    pub x: i32,
+    pub y: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub dx: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub dy: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+/// A key name or combo, such as `cmd+shift+t`, `Return` or `w`: modifiers, then one key,
+/// joined by `+`, case-insensitive (api.md, `screen.act`). It keeps its text and parses into
+/// USB HID usages, modifiers first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ScreenKeys {
+    text: String,
+    usages: Vec<u16>,
+}
+
+impl ScreenKeys {
+    /// The HID usages (page 0x07): the modifiers, then the key.
+    pub fn usages(&self) -> &[u16] {
+        &self.usages
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+/// The USB HID usage (page 0x07) of a key name of `screen.act`, lowercase.
+pub fn hid_usage(name: &str) -> Option<u16> {
+    let bytes = name.as_bytes();
+    if let [c] = bytes {
+        return match c {
+            b'a'..=b'z' => Some(0x04 + u16::from(c - b'a')),
+            b'1'..=b'9' => Some(0x1e + u16::from(c - b'1')),
+            b'0' => Some(0x27),
+            b'-' => Some(0x2d),
+            b'=' => Some(0x2e),
+            b'[' => Some(0x2f),
+            b']' => Some(0x30),
+            b'\\' => Some(0x31),
+            b';' => Some(0x33),
+            b'\'' => Some(0x34),
+            b'`' => Some(0x35),
+            b',' => Some(0x36),
+            b'.' => Some(0x37),
+            b'/' => Some(0x38),
+            _ => None,
+        };
+    }
+    if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
+        && !name[1..].starts_with('0')
+    {
+        return match n {
+            1..=12 => Some(0x3a + n - 1),
+            13..=24 => Some(0x68 + n - 13),
+            _ => None,
+        };
+    }
+    Some(match name {
+        "enter" | "return" => 0x28,
+        "escape" | "esc" => 0x29,
+        "backspace" => 0x2a,
+        "tab" => 0x2b,
+        "space" => 0x2c,
+        "minus" => 0x2d,
+        "equal" | "equals" => 0x2e,
+        "bracketleft" => 0x2f,
+        "bracketright" => 0x30,
+        "backslash" => 0x31,
+        "semicolon" => 0x33,
+        "quote" => 0x34,
+        "backquote" | "grave" => 0x35,
+        "comma" => 0x36,
+        "period" => 0x37,
+        "slash" => 0x38,
+        "capslock" => 0x39,
+        "printscreen" => 0x46,
+        "scrolllock" => 0x47,
+        "pause" => 0x48,
+        "insert" | "ins" => 0x49,
+        "home" => 0x4a,
+        "pageup" | "pgup" => 0x4b,
+        "delete" | "del" | "forwarddelete" => 0x4c,
+        "end" => 0x4d,
+        "pagedown" | "pgdn" => 0x4e,
+        "right" | "arrowright" => 0x4f,
+        "left" | "arrowleft" => 0x50,
+        "down" | "arrowdown" => 0x51,
+        "up" | "arrowup" => 0x52,
+        "ctrl" | "control" => 0xe0,
+        "shift" => 0xe1,
+        "alt" | "option" | "opt" => 0xe2,
+        "cmd" | "command" | "meta" | "super" | "win" => 0xe3,
+        _ => return None,
+    })
+}
+
+/// Whether a HID usage is a modifier (left or right ctrl, shift, alt, cmd).
+pub fn is_modifier(usage: u16) -> bool {
+    (0xe0..=0xe7).contains(&usage)
+}
+
+impl TryFrom<String> for ScreenKeys {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Self, Error> {
+        if text.is_empty() || text.len() > MAX_SCREEN_KEY_NAME {
+            return Err(Error::invalid_params(format!(
+                "a key name is 1 to {MAX_SCREEN_KEY_NAME} bytes, got {}",
+                text.len()
+            )));
+        }
+        let lower = text.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('+').collect();
+        let mut usages = Vec::with_capacity(parts.len());
+        for (i, part) in parts.iter().enumerate() {
+            let usage = hid_usage(part.trim()).ok_or_else(|| {
+                Error::invalid_params(format!("unknown key {part:?} in {text:?}"))
+            })?;
+            if i + 1 < parts.len() && !is_modifier(usage) {
+                return Err(Error::invalid_params(format!(
+                    "in {text:?}, only the last key may be other than ctrl, shift, alt or cmd"
+                )));
+            }
+            if usages.contains(&usage) {
+                return Err(Error::invalid_params(format!("{text:?} names a key twice")));
+            }
+            usages.push(usage);
+        }
+        Ok(ScreenKeys { text, usages })
+    }
+}
+
+impl From<ScreenKeys> for String {
+    fn from(keys: ScreenKeys) -> String {
+        keys.text
+    }
+}
+
+/// One step of `screen.act`: one key per object, as api.md writes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenAction {
+    Move(ScreenPoint),
+    Click(ScreenClick),
+    Drag(ScreenDrag),
+    Scroll(ScreenScroll),
+    /// Text typed as is.
+    Type(String),
+    /// A key or combo pressed and released: modifiers down, the key down and up, modifiers up.
+    Key(ScreenKeys),
+    /// One key held down, until `keyUp` or the end of the call (unless `hold`).
+    KeyDown(ScreenKeys),
+    KeyUp(ScreenKeys),
+    /// Milliseconds, at most [`MAX_SCREEN_WAIT_MS`].
+    Wait(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenActParams {
+    pub stream_id: ScreenId,
+    pub actions: Vec<ScreenAction>,
+    /// Keep keys and buttons the actions left down, past the call.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+}
+
+impl<'de> Deserialize<'de> for ScreenActParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            stream_id: ScreenId,
+            actions: Vec<ScreenAction>,
+            #[serde(default)]
+            hold: bool,
+        }
+        let wire = Wire::deserialize(d)?;
+        let bad = |what: String| serde::de::Error::custom(what);
+        if wire.actions.is_empty() || wire.actions.len() > MAX_SCREEN_ACTIONS {
+            return Err(bad(format!(
+                "actions holds 1 to {MAX_SCREEN_ACTIONS} actions, got {}",
+                wire.actions.len()
+            )));
+        }
+        let mut waited = 0u32;
+        for action in &wire.actions {
+            match action {
+                ScreenAction::Wait(ms) => {
+                    if *ms > MAX_SCREEN_WAIT_MS {
+                        return Err(bad(format!(
+                            "a wait is at most {MAX_SCREEN_WAIT_MS} ms, got {ms}"
+                        )));
+                    }
+                    waited += ms;
+                }
+                ScreenAction::Type(text) => {
+                    let chars = text.chars().count();
+                    if chars == 0 || chars > MAX_SCREEN_TYPE_CHARS || text.contains('\0') {
+                        return Err(bad(format!(
+                            "type takes 1 to {MAX_SCREEN_TYPE_CHARS} characters and no NUL"
+                        )));
+                    }
+                }
+                ScreenAction::Click(click) => {
+                    if !(1..=3).contains(&click.count.unwrap_or(1)) {
+                        return Err(bad("a click's count is 1 to 3".to_string()));
+                    }
+                }
+                ScreenAction::Scroll(scroll) => {
+                    if scroll.dx.abs() > 100 || scroll.dy.abs() > 100 {
+                        return Err(bad("a scroll is at most 100 notches each way".to_string()));
+                    }
+                }
+                ScreenAction::KeyDown(keys) | ScreenAction::KeyUp(keys) => {
+                    if keys.usages().len() != 1 {
+                        return Err(bad(format!(
+                            "keyDown and keyUp take one key, got {:?}",
+                            keys.as_str()
+                        )));
+                    }
+                }
+                ScreenAction::Move(_) | ScreenAction::Drag(_) | ScreenAction::Key(_) => {}
+            }
+        }
+        if waited > MAX_SCREEN_ACT_WAIT_MS {
+            return Err(bad(format!(
+                "the waits of one call are at most {MAX_SCREEN_ACT_WAIT_MS} ms together, got {waited}"
+            )));
+        }
+        Ok(ScreenActParams {
+            stream_id: wire.stream_id,
+            actions: wire.actions,
+            hold: wire.hold,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // NodeInfo (docs/node-info.md)
 
@@ -2480,6 +2918,20 @@ pub struct ScreenInfo {
     /// Why something above is missing, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// macOS: what the screen worker has been granted. Absent elsewhere, and while no worker
+    /// runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<ScreenPermissions>,
+}
+
+/// The macOS privacy permissions a screen stream needs (node-info.md, `screen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPermissions {
+    /// Screen Recording: capture, and the captured app's audio.
+    pub screen_recording: bool,
+    /// Accessibility: input.
+    pub accessibility: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2847,6 +3299,34 @@ mod tests {
         "capture",
         "sources",
         "encoder",
+        "permissions",
+        "screenRecording",
+        "accessibility",
+        "launch",
+        "args",
+        "fresh",
+        "window",
+        "maxWidth",
+        "format",
+        "scale",
+        "actions",
+        "hold",
+        "move",
+        "click",
+        "drag",
+        "scroll",
+        "type",
+        "key",
+        "keyDown",
+        "keyUp",
+        "wait",
+        "x",
+        "y",
+        "dx",
+        "dy",
+        "button",
+        "count",
+        "to",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -3979,7 +4459,7 @@ mod tests {
                 json!({ "display": ":9x" }),
                 "bad X11 display \":9x\"",
             ),
-            ("source", json!({ "app": "a b" }), "bad bundle ID \"a b\""),
+            ("source", json!({ "app": "a b" }), "bad app \"a b\""),
             (
                 "broadcast",
                 json!("streams//pv1"),
@@ -4073,6 +4553,192 @@ mod tests {
     }
 
     #[test]
+    fn screen_launch_snapshot_and_act() {
+        // screen.start with an app launched, by path, and one window.
+        let start: ScreenStartParams = round_trip(json!({
+            "streamId": "pv1", "source": { "app": "com.google.Chrome" },
+            "launch": { "args": ["--user-data-dir=/tmp/agent", "--new-window", "https://example.com"],
+                        "env": { "LANG": "en_US.UTF-8" }, "fresh": true },
+            "window": "Example Domain", "maxFps": 60, "maxHeight": 1440,
+            "relay": { "url": "https://r", "protocols": ["moq-transport-18"], "expiresAt": 1 },
+            "broadcast": "streams/pv1", "mediaKey": key_hex(1), "controlKey": key_hex(2), "sender": "pv1"
+        }));
+        let launch = start.launch.unwrap();
+        assert_eq!(launch.args[1], "--new-window");
+        assert_eq!(launch.env["LANG"], "en_US.UTF-8");
+        assert!(launch.fresh);
+        assert_eq!(start.window.as_deref(), Some("Example Domain"));
+        let base = |source: Json| {
+            json!({
+                "streamId": "pv1", "source": source,
+                "relay": { "url": "https://r", "protocols": ["moq-transport-18"], "expiresAt": 1 },
+                "broadcast": "streams/pv1", "mediaKey": key_hex(1), "controlKey": key_hex(2), "sender": "pv1"
+            })
+        };
+        let mut game = base(json!({ "app": "/Users/me/Games/MyGame.app" }));
+        game["launch"] = json!({});
+        let game: ScreenStartParams = from_value(cbor(game)).unwrap();
+        assert_eq!(game.launch, Some(ScreenLaunch::default()));
+        for (source, extra, message) in [
+            (
+                json!({ "display": ":1" }),
+                json!({ "launch": {} }),
+                "launch needs source.app",
+            ),
+            (
+                json!({ "display": ":1" }),
+                json!({ "window": "x" }),
+                "window needs source.app",
+            ),
+            (
+                json!({ "app": "a.b" }),
+                json!({ "window": "" }),
+                "window must be 1 to 256 bytes",
+            ),
+            (
+                json!({ "app": "/Applications/../x.app" }),
+                json!({}),
+                "bad app",
+            ),
+            (json!({ "app": "Applications/X.app" }), json!({}), "bad app"),
+            (json!({ "app": "/Applications/X" }), json!({}), "bad app"),
+            (
+                json!({ "app": "a.b" }),
+                json!({ "launch": { "env": { "A=B": "c" } } }),
+                "env names no '='",
+            ),
+        ] {
+            let mut body = base(source);
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            assert!(
+                rejects::<ScreenStartParams>(body).contains(message),
+                "{message}"
+            );
+        }
+
+        // screen.snapshot and its reply.
+        let snap: ScreenSnapshotParams =
+            round_trip(json!({ "streamId": "pv1", "maxWidth": 1568, "format": "png" }));
+        assert_eq!(snap.format, ScreenImageFormat::Png);
+        let defaults: ScreenSnapshotParams =
+            from_value(cbor(json!({ "streamId": "pv1" }))).unwrap();
+        assert_eq!(
+            (defaults.max_width, defaults.format),
+            (DEFAULT_SCREEN_SNAPSHOT_WIDTH, ScreenImageFormat::Jpeg)
+        );
+        assert!(
+            rejects::<ScreenSnapshotParams>(json!({ "streamId": "pv1", "maxWidth": 10 }))
+                .contains("maxWidth must be 64 to 4096, got 10")
+        );
+        let shot: ScreenSnapshot = round_trip(json!({
+            "width": 1568, "height": 882, "scale": 1.25, "format": "jpeg", "data": "h'ffd8ffe0'"
+        }));
+        assert_eq!(shot.data.as_slice(), [0xff, 0xd8, 0xff, 0xe0]);
+
+        // screen.act, every action as api.md writes it.
+        let act: ScreenActParams = round_trip(json!({ "streamId": "pv1", "actions": [
+            { "move": { "x": 10, "y": 20 } },
+            { "click": { "x": 640, "y": 52 } },
+            { "click": { "x": 5, "y": 6, "button": "right", "count": 2 } },
+            { "drag": { "from": { "x": 1, "y": 2 }, "to": { "x": 300, "y": 400 } } },
+            { "scroll": { "x": 640, "y": 400, "dy": 3 } },
+            { "type": "https://example.com" },
+            { "key": "Return" },
+            { "key": "cmd+shift+t" },
+            { "keyDown": "w" },
+            { "wait": 2000 },
+            { "keyUp": "w" }
+        ], "hold": true }));
+        assert!(act.hold);
+        assert_eq!(act.actions.len(), 11);
+        let ScreenAction::Key(combo) = &act.actions[7] else {
+            panic!("not a key");
+        };
+        assert_eq!(combo.usages(), [0xe3, 0xe1, 0x17]);
+        let ScreenAction::Key(enter) = &act.actions[6] else {
+            panic!("not a key");
+        };
+        assert_eq!(enter.usages(), [0x28]);
+        assert_eq!(
+            act.actions[4],
+            ScreenAction::Scroll(ScreenScroll {
+                x: 640,
+                y: 400,
+                dx: 0,
+                dy: 3
+            })
+        );
+        let one = |action: Json| json!({ "streamId": "pv1", "actions": [action] });
+        for (body, message) in [
+            (
+                json!({ "streamId": "pv1", "actions": [] }),
+                "actions holds 1 to 64 actions, got 0",
+            ),
+            (
+                one(json!({ "wait": 5001 })),
+                "a wait is at most 5000 ms, got 5001",
+            ),
+            (one(json!({ "key": "cmd+hyper" })), "unknown key \"hyper\""),
+            (
+                one(json!({ "key": "t+cmd" })),
+                "only the last key may be other than",
+            ),
+            (
+                one(json!({ "keyDown": "cmd+w" })),
+                "keyDown and keyUp take one key",
+            ),
+            (
+                one(json!({ "click": { "x": 1, "y": 1, "count": 4 } })),
+                "a click's count is 1 to 3",
+            ),
+            (
+                one(json!({ "type": "" })),
+                "type takes 1 to 4096 characters",
+            ),
+            (
+                one(json!({ "scroll": { "x": 1, "y": 1, "dy": 101 } })),
+                "at most 100 notches",
+            ),
+        ] {
+            assert!(
+                rejects::<ScreenActParams>(body).contains(message),
+                "{message}"
+            );
+        }
+        let waits: Vec<Json> = (0..7).map(|_| json!({ "wait": 5000 })).collect();
+        assert!(
+            rejects::<ScreenActParams>(json!({ "streamId": "pv1", "actions": waits }))
+                .contains("at most 30000 ms together, got 35000")
+        );
+        for (name, usage) in [
+            ("a", 0x04),
+            ("Z", 0x1d),
+            ("1", 0x1e),
+            ("0", 0x27),
+            ("F1", 0x3a),
+            ("f12", 0x45),
+            ("f13", 0x68),
+            ("f24", 0x73),
+            ("esc", 0x29),
+            ("Tab", 0x2b),
+            ("space", 0x2c),
+            ("left", 0x50),
+            ("PageDown", 0x4e),
+            ("/", 0x38),
+            ("option", 0xe2),
+            ("ctrl", 0xe0),
+        ] {
+            let keys = ScreenKeys::try_from(name.to_string()).unwrap();
+            assert_eq!(keys.usages(), [usage], "{name}");
+        }
+        for name in ["f0", "f25", "f01", "", "cmd+", "ctrl+ctrl"] {
+            assert!(ScreenKeys::try_from(name.to_string()).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
     fn screen_node_info() {
         let mut json = node_info_json();
         json["screen"] = json!({
@@ -4094,6 +4760,17 @@ mod tests {
             round_trip::<ScreenEncoder>(json!(encoder));
         }
         round_trip::<ScreenSourceKind>(json!("sck"));
+        let mut json = node_info_json();
+        json["screen"] = json!({
+            "capture": false, "sources": ["sck"], "encoder": "videotoolbox",
+            "input": { "keyboard": false, "mouse": false, "gamepad": false }, "audio": false,
+            "reason": "Screen Recording is not granted; input needs Accessibility",
+            "permissions": { "screenRecording": false, "accessibility": false }
+        });
+        assert_eq!(
+            round_trip::<NodeInfo>(json).screen.unwrap().permissions,
+            Some(ScreenPermissions::default())
+        );
     }
 
     #[test]

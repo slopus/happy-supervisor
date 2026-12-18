@@ -116,6 +116,10 @@ pub fn info() -> ScreenInfo {
         },
         audio: true,
         reason: Some(reasons.into_iter().flatten().collect::<Vec<_>>().join("; ")),
+        permissions: Some(crate::protocol::ScreenPermissions {
+            screen_recording: capture,
+            accessibility: control,
+        }),
     }
 }
 

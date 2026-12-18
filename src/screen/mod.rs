@@ -15,11 +15,14 @@ use crate::protocol::MAX_SCREENS;
 #[cfg(not(target_os = "macos"))]
 use crate::protocol::ScreenInput;
 use crate::protocol::{
-    ScreenId, ScreenInfo, ScreenRelayParams, ScreenStartParams, ScreenStartResult,
-    ScreenStopParams, ScreenViewersParams,
+    Event, ScreenActParams, ScreenEnded, ScreenId, ScreenInfo, ScreenRelayParams, ScreenSnapshot,
+    ScreenSnapshotParams, ScreenStartParams, ScreenStartResult, ScreenStats, ScreenStopParams,
+    ScreenViewersParams,
 };
 
+pub mod act;
 pub mod convert;
+pub mod image;
 pub mod input;
 pub mod keymap;
 pub mod rate;
@@ -63,6 +66,38 @@ pub fn unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Why `screen.act` cannot drive a stream that applies no input.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const NO_INPUT: &str =
+    "this stream applies no input: on macOS, grant Accessibility to Happy Supervisor";
+
+/// Where a stream's events go: the link, or (in the macOS screen worker) the daemon.
+#[derive(Clone)]
+pub enum Events {
+    Link(Outbox),
+    Channel(tokio::sync::mpsc::UnboundedSender<Event>),
+}
+
+impl Events {
+    pub fn screen_ended(&self, event: ScreenEnded) {
+        match self {
+            Events::Link(outbox) => outbox.screen_ended(event),
+            Events::Channel(tx) => {
+                let _ = tx.send(Event::ScreenEnded(event));
+            }
+        }
+    }
+
+    pub fn screen_stats(&self, event: ScreenStats) {
+        match self {
+            Events::Link(outbox) => outbox.screen_stats(event),
+            Events::Channel(tx) => {
+                let _ = tx.send(Event::ScreenStats(Box::new(event)));
+            }
+        }
+    }
+}
+
 /// What this node can stream (NodeInfo `screen`). It never opens a display or asks for a
 /// permission.
 pub fn info() -> ScreenInfo {
@@ -91,6 +126,7 @@ pub fn info() -> ScreenInfo {
                 .join("; "),
             )
             .filter(|reason| !reason.is_empty()),
+            permissions: None,
         }
     }
     #[cfg(target_os = "macos")]
@@ -113,6 +149,7 @@ pub fn info() -> ScreenInfo {
                     std::env::consts::OS
                 }
             )),
+            permissions: None,
         }
     }
 }
@@ -188,7 +225,7 @@ impl platform::AudioEncoder for Opus {
 /// The node's screen streams.
 pub struct ScreenManager {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-    outbox: Outbox,
+    outbox: Events,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     streams: Arc<Mutex<HashMap<ScreenId, Slot>>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -205,8 +242,13 @@ enum Slot {
 
 impl ScreenManager {
     pub fn new(outbox: Outbox) -> ScreenManager {
+        ScreenManager::with_events(Events::Link(outbox))
+    }
+
+    /// A manager whose streams send their events to `events`.
+    pub fn with_events(events: Events) -> ScreenManager {
         ScreenManager {
-            outbox,
+            outbox: events,
             streams: Arc::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             connect: stream::DialConfig::default(),
@@ -343,6 +385,34 @@ impl ScreenManager {
         {
             self.handle(&params.stream_id)?.stop().await;
             Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Error::not_found(format!(
+                "no screen stream {}",
+                params.stream_id
+            )))
+        }
+    }
+
+    pub async fn snapshot(&self, params: ScreenSnapshotParams) -> Result<ScreenSnapshot> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.handle(&params.stream_id)?.snapshot(&params).await
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Error::not_found(format!(
+                "no screen stream {}",
+                params.stream_id
+            )))
+        }
+    }
+
+    pub async fn act(&self, params: ScreenActParams) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.handle(&params.stream_id)?.act(&params).await
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {

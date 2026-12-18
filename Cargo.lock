@@ -1042,6 +1042,7 @@ dependencies = [
  "clap",
  "cuid2",
  "dispatch2",
+ "flate2",
  "futures-util",
  "hang",
  "happy-h264",

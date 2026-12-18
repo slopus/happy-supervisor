@@ -517,6 +517,11 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             node.screens.stop(parse(params)?).await?;
             to_value(Empty {})
         }
+        CommandKind::ScreenSnapshot => to_value(node.screens.snapshot(parse(params)?).await?),
+        CommandKind::ScreenAct => {
+            node.screens.act(parse(params)?).await?;
+            to_value(Empty {})
+        }
     }
 }
 

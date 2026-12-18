@@ -10,11 +10,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::link::Outbox;
 use crate::protocol::{
-    LayerStats, Percentiles, RelayCredentials, ScreenEndReason, ScreenEnded, ScreenId,
-    ScreenStartParams, ScreenStartResult, ScreenStats, ScreenViewer, ViewerId,
+    Bytes, DEFAULT_SCREEN_SNAPSHOT_WIDTH, LayerStats, Percentiles, RelayCredentials,
+    ScreenActParams, ScreenEndReason, ScreenEnded, ScreenId, ScreenImageFormat, ScreenInput,
+    ScreenSnapshot, ScreenSnapshotParams, ScreenStartParams, ScreenStartResult, ScreenStats,
+    ScreenViewer, ViewerId,
 };
+
+use super::Events as Outbox;
+use super::act::{Geometry, Step, plan};
+use super::image::{jpeg, png, snapshot_size, to_rgb};
+use super::wire::InputEvent;
 
 use super::convert::{I420, fit, scale};
 use super::encode::{AccessUnit, Damage, VideoEncoder, codec_string, level_for};
@@ -37,6 +43,10 @@ const RELAY_GRACE: Duration = Duration::from_secs(30);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shapes restated in each `cursor.shapes` group.
 const MAX_SHAPES: usize = 32;
+/// How long `screen.snapshot` waits for a frame.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(2);
+/// The quality of `screen.snapshot`'s JPEGs.
+const JPEG_QUALITY: u8 = 85;
 
 /// A layer of the ladder (screens.md, Video).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +206,13 @@ struct Shared {
     audio: bool,
     /// Whether the relay forwards a subscription to `audio`.
     audio_active: AtomicBool,
+    /// The newest frame captured, for `screen.snapshot`.
+    latest: Mutex<Option<Frame>>,
+    latest_ready: Condvar,
+    /// A snapshot waits for a frame captured now, watched or not.
+    snapshot_wanted: AtomicBool,
+    /// Captured pixels per snapshot pixel of the latest snapshot, as f32 bits; 0 before one.
+    snapshot_scale: AtomicU32,
 }
 
 impl Shared {
@@ -219,6 +236,12 @@ impl Shared {
 /// What the manager holds of a running stream.
 pub struct Handle {
     control: mpsc::UnboundedSender<Control>,
+    shared: Arc<Shared>,
+    input: std_mpsc::Sender<InputMsg>,
+    /// Which input the stream applies.
+    applies: ScreenInput,
+    /// `screen.act` calls run one at a time.
+    acting: tokio::sync::Mutex<()>,
 }
 
 enum Control {
@@ -243,6 +266,105 @@ impl Handle {
         self.control
             .send(Control::Viewers(set))
             .map_err(|_| Error::not_found("the screen stream ended"))
+    }
+
+    /// The newest frame, captured now when nobody watches (api.md, `screen.snapshot`).
+    pub async fn snapshot(&self, params: &ScreenSnapshotParams) -> Result<ScreenSnapshot> {
+        let shared = self.shared.clone();
+        let (max_width, format) = (params.max_width as usize, params.format);
+        let requested = mono_us();
+        shared.snapshot_wanted.store(true, Ordering::Relaxed);
+        shared.wake_capture();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + SNAPSHOT_WAIT;
+            let mut latest = lock(&shared.latest);
+            loop {
+                if latest.as_ref().is_some_and(|f| f.timestamp_us >= requested) {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || shared.stopping() {
+                    break;
+                }
+                latest = shared
+                    .latest_ready
+                    .wait_timeout(latest, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            let frame = latest
+                .as_ref()
+                .map(|f| f.frame.clone())
+                .ok_or_else(|| Error::new(ErrorKind::Io, "no frame captured yet"))?;
+            drop(latest);
+            let rgb = to_rgb(&frame, max_width);
+            let scale = frame.width as f32 / rgb.width.max(1) as f32;
+            shared
+                .snapshot_scale
+                .store(scale.to_bits(), Ordering::Relaxed);
+            let data = match format {
+                ScreenImageFormat::Jpeg => jpeg(&rgb, JPEG_QUALITY),
+                ScreenImageFormat::Png => png(&rgb),
+            };
+            Ok(ScreenSnapshot {
+                width: rgb.width as u32,
+                height: rgb.height as u32,
+                scale,
+                format,
+                data: Bytes::new(data),
+            })
+        })
+        .await
+        .map_err(|e| Error::new(ErrorKind::Io, format!("the snapshot failed: {e}")))?
+    }
+
+    /// Applies an agent's actions (api.md, `screen.act`); returns once they are done.
+    pub async fn act(&self, params: &ScreenActParams) -> Result<()> {
+        if !self.applies.keyboard && !self.applies.mouse {
+            return Err(Error::new(ErrorKind::PermissionDenied, super::NO_INPUT));
+        }
+        let _one_at_a_time = self.acting.lock().await;
+        let (width, height) = (
+            self.shared.width.load(Ordering::Relaxed),
+            self.shared.height.load(Ordering::Relaxed),
+        );
+        let scale = match f32::from_bits(self.shared.snapshot_scale.load(Ordering::Relaxed)) {
+            s if s >= 1.0 => s,
+            _ => {
+                let (w, _) = snapshot_size(
+                    width as usize,
+                    height as usize,
+                    DEFAULT_SCREEN_SNAPSHOT_WIDTH as usize,
+                );
+                width as f32 / w.max(1) as f32
+            }
+        };
+        let geometry = Geometry {
+            width,
+            height,
+            scale,
+        };
+        let gone = || Error::not_found("the screen stream ended");
+        for step in plan(&params.actions, geometry, 0) {
+            match step {
+                Step::Event(event) => self
+                    .input
+                    .send(InputMsg::Agent(event))
+                    .map_err(|_| gone())?,
+                Step::Wait(wait) => tokio::time::sleep(wait).await,
+            }
+            if self.shared.stopping() {
+                return Err(gone());
+            }
+        }
+        let (done, finished) = tokio::sync::oneshot::channel();
+        self.input
+            .send(InputMsg::AgentDone {
+                release: !params.hold,
+                done,
+            })
+            .map_err(|_| gone())?;
+        finished.await.map_err(|_| gone())
     }
 
     /// Stops the stream; returns once it has.
@@ -431,6 +553,10 @@ pub async fn start(
         viewers: AtomicU32::new(0),
         audio: audio_track.is_some(),
         audio_active: AtomicBool::new(false),
+        latest: Mutex::new(None),
+        latest_ready: Condvar::new(),
+        snapshot_wanted: AtomicBool::new(false),
+        snapshot_scale: AtomicU32::new(0),
     });
 
     let mut threads = Vec::new();
@@ -510,16 +636,18 @@ pub async fn start(
         input: input_tx,
         viewers,
     };
+    let handle = Handle {
+        control: control_tx,
+        shared: run.shared.clone(),
+        input: run.input.clone(),
+        applies: input,
+        acting: tokio::sync::Mutex::new(()),
+    };
     tokio::spawn(async move {
         run.run(control_rx, ended_rx).await;
         on_end();
     });
-    Ok((
-        result,
-        Handle {
-            control: control_tx,
-        },
-    ))
+    Ok((result, handle))
 }
 
 fn spawn_thread(
@@ -660,7 +788,9 @@ fn capture_loop(
     let mut first = first;
     let mut was_watched = false;
     while !shared.stopping() {
-        if !shared.watched() {
+        // A snapshot takes a frame now, watched or not.
+        let snapshot = shared.snapshot_wanted.swap(false, Ordering::Relaxed);
+        if !shared.watched() && !snapshot {
             was_watched = false;
             let guard = lock(&shared.demand.0);
             let _ = shared
@@ -670,8 +800,8 @@ fn capture_loop(
             continue;
         }
         // A layer that just started needs a whole frame now.
-        let force = !was_watched || first.is_some();
-        was_watched = true;
+        let force = !was_watched || first.is_some() || snapshot;
+        was_watched = shared.watched();
         if let Some((at, _)) = &last {
             let since = at.elapsed();
             if since < interval {
@@ -723,6 +853,8 @@ fn capture_loop(
                 layer.mailbox.put(frame.clone());
             }
         }
+        *lock(&shared.latest) = Some(frame.clone());
+        shared.latest_ready.notify_all();
         last = Some((Instant::now(), frame));
     }
 }
@@ -1085,6 +1217,13 @@ fn cursor_loop(
 
 enum InputMsg {
     Viewers(Vec<ScreenViewer>),
+    /// An event of `screen.act`'s agent.
+    Agent(InputEvent),
+    /// The end of a `screen.act`: everything before it is applied.
+    AgentDone {
+        release: bool,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
     Input {
         viewer: ViewerId,
         counter: u64,
@@ -1143,6 +1282,19 @@ fn input_loop(
                     shared.dropped_objects.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            Ok(InputMsg::Agent(event)) => {
+                state.agent(event, sink);
+                shared.last_input_ms.store(now, Ordering::Relaxed);
+            }
+            Ok(InputMsg::AgentDone { release, done }) => {
+                if release {
+                    state.release_agent(sink);
+                }
+                if let Some(c) = controls.as_mut() {
+                    let _ = c.flush();
+                }
+                let _ = done.send(());
+            }
             Ok(InputMsg::Tick) | Err(std_mpsc::RecvTimeoutError::Timeout) => state.tick(now, sink),
             Ok(InputMsg::Stop) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 state.release_all(sink);

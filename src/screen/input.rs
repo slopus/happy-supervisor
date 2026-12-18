@@ -64,10 +64,19 @@ impl Viewer {
     }
 }
 
+/// Who an input event comes from: a viewer, or the agent of `screen.act` (api.md), which holds
+/// keys and buttons apart from every viewer and is never released for silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who<'a> {
+    Viewer(&'a ViewerId),
+    Agent,
+}
+
 /// The input of one screen stream.
 #[derive(Default)]
 pub struct InputState {
     viewers: HashMap<ViewerId, Viewer>,
+    agent: Viewer,
     /// How many viewers hold each key and each button.
     keys: HashMap<u16, u32>,
     buttons: [u32; 5],
@@ -86,7 +95,7 @@ impl InputState {
             .cloned()
             .collect();
         for id in gone {
-            self.release(&id, sink);
+            self.release(Who::Viewer(&id), sink);
             self.viewers.remove(&id);
         }
         for entry in set {
@@ -101,7 +110,7 @@ impl InputState {
             viewer.control = entry.control;
             viewer.expires_at = entry.expires_at;
             if lost {
-                self.release(&entry.viewer_id, sink);
+                self.release(Who::Viewer(&entry.viewer_id), sink);
             }
         }
         self.expire(now_ms, sink);
@@ -148,9 +157,24 @@ impl InputState {
         viewer.seen_ms = now_ms;
         viewer.batches += 1;
         for event in batch.events {
-            self.apply(viewer_id, event, sink);
+            self.apply(Who::Viewer(viewer_id), event, sink);
         }
         Ok(())
+    }
+
+    /// Applies one event of the agent's (`screen.act`).
+    pub fn agent(&mut self, event: InputEvent, sink: &mut dyn InputSink) {
+        self.apply(Who::Agent, event, sink);
+    }
+
+    /// Releases every key and button the agent holds.
+    pub fn release_agent(&mut self, sink: &mut dyn InputSink) {
+        self.release(Who::Agent, sink);
+    }
+
+    /// The keys the agent holds.
+    pub fn agent_keys(&self) -> impl Iterator<Item = u16> + '_ {
+        self.agent.keys.iter().copied()
     }
 
     /// Releases what viewers silent for [`SILENCE_MS`] hold, and drops expired viewers.
@@ -162,7 +186,7 @@ impl InputState {
             .map(|(id, _)| id.clone())
             .collect();
         for id in silent {
-            self.release(&id, sink);
+            self.release(Who::Viewer(&id), sink);
         }
         self.expire(now_ms, sink);
     }
@@ -171,8 +195,9 @@ impl InputState {
     pub fn release_all(&mut self, sink: &mut dyn InputSink) {
         let ids: Vec<ViewerId> = self.viewers.keys().cloned().collect();
         for id in ids {
-            self.release(&id, sink);
+            self.release(Who::Viewer(&id), sink);
         }
+        self.release(Who::Agent, sink);
     }
 
     fn expire(&mut self, now_ms: u64, sink: &mut dyn InputSink) {
@@ -183,18 +208,25 @@ impl InputState {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            self.release(&id, sink);
+            self.release(Who::Viewer(&id), sink);
             self.viewers.remove(&id);
         }
     }
 
-    fn apply(&mut self, id: &ViewerId, event: InputEvent, sink: &mut dyn InputSink) {
+    fn holder(&mut self, who: Who<'_>) -> Option<&mut Viewer> {
+        match who {
+            Who::Viewer(id) => self.viewers.get_mut(id),
+            Who::Agent => Some(&mut self.agent),
+        }
+    }
+
+    fn apply(&mut self, id: Who<'_>, event: InputEvent, sink: &mut dyn InputSink) {
         match event {
             InputEvent::MoveAbs { x, y } => sink.move_abs(x, y),
             InputEvent::MoveRel { dx, dy } => sink.move_rel(dx, dy),
             InputEvent::Buttons(mask) => self.set_buttons(id, mask, sink),
             InputEvent::Wheel { dx, dy } => {
-                let Some(viewer) = self.viewers.get_mut(id) else {
+                let Some(viewer) = self.holder(id) else {
                     return;
                 };
                 viewer.wheel.0 += i32::from(dx);
@@ -209,7 +241,7 @@ impl InputState {
             InputEvent::Key { usage, down } => self.set_key(id, usage, down, sink),
             InputEvent::Text(text) => sink.text(&text),
             InputEvent::Gamepad(pad) => {
-                let Some(viewer) = self.viewers.get_mut(id) else {
+                let Some(viewer) = self.holder(id) else {
                     return;
                 };
                 if pad == neutral(pad.index) {
@@ -222,8 +254,7 @@ impl InputState {
             InputEvent::Held(usages) => {
                 let held: BTreeSet<u16> = usages.into_iter().collect();
                 let stale: Vec<u16> = self
-                    .viewers
-                    .get(id)
+                    .holder(id)
                     .map(|v| v.keys.difference(&held).copied().collect())
                     .unwrap_or_default();
                 for usage in stale {
@@ -233,8 +264,8 @@ impl InputState {
         }
     }
 
-    fn set_key(&mut self, id: &ViewerId, usage: u16, down: bool, sink: &mut dyn InputSink) {
-        let Some(viewer) = self.viewers.get_mut(id) else {
+    fn set_key(&mut self, id: Who<'_>, usage: u16, down: bool, sink: &mut dyn InputSink) {
+        let Some(viewer) = self.holder(id) else {
             return;
         };
         let changed = if down {
@@ -264,8 +295,8 @@ impl InputState {
         }
     }
 
-    fn set_buttons(&mut self, id: &ViewerId, mask: u8, sink: &mut dyn InputSink) {
-        let Some(viewer) = self.viewers.get_mut(id) else {
+    fn set_buttons(&mut self, id: Who<'_>, mask: u8, sink: &mut dyn InputSink) {
+        let Some(viewer) = self.holder(id) else {
             return;
         };
         let before = viewer.buttons;
@@ -290,8 +321,8 @@ impl InputState {
     }
 
     /// Releases every key, button and pad `id` holds.
-    fn release(&mut self, id: &ViewerId, sink: &mut dyn InputSink) {
-        let Some(viewer) = self.viewers.get(id) else {
+    fn release(&mut self, id: Who<'_>, sink: &mut dyn InputSink) {
+        let Some(viewer) = self.holder(id) else {
             return;
         };
         let keys: Vec<u16> = viewer.keys.iter().copied().collect();
@@ -300,7 +331,7 @@ impl InputState {
             self.set_key(id, usage, false, sink);
         }
         self.set_buttons(id, 0, sink);
-        if let Some(viewer) = self.viewers.get_mut(id) {
+        if let Some(viewer) = self.holder(id) {
             viewer.pads.clear();
             viewer.wheel = (0, 0);
         }
@@ -550,5 +581,49 @@ mod tests {
         state.set_viewers(&[], 2, &mut log);
         assert_eq!(log.take(), ["key 9 false"]);
         assert!(!state.allowed(&id(A), 2));
+    }
+
+    #[test]
+    fn the_agent_holds_apart_from_viewers_and_is_never_silenced() {
+        let (mut state, mut log) = (InputState::default(), Log::default());
+        state.set_viewers(&[viewer(A, true)], 0, &mut log);
+        state
+            .accept(&id(A), 1, &batch(vec![key(26, true)]), 1, &mut log)
+            .unwrap();
+        state.agent(
+            InputEvent::Key {
+                usage: 26,
+                down: true,
+            },
+            &mut log,
+        );
+        state.agent(
+            InputEvent::Key {
+                usage: 4,
+                down: true,
+            },
+            &mut log,
+        );
+        state.agent(InputEvent::Buttons(button::LEFT), &mut log);
+        assert_eq!(log.take(), ["key 26 true", "key 4 true", "button 1 true"]);
+        // Silence releases the viewer's hold, not the agent's: W stays down.
+        state.tick(10_000, &mut log);
+        assert!(log.take().is_empty());
+        assert_eq!(state.agent_keys().collect::<Vec<_>>(), [4, 26]);
+        state.release_agent(&mut log);
+        assert_eq!(
+            log.take(),
+            ["key 4 false", "key 26 false", "button 1 false"]
+        );
+        // A stream that stops releases the agent too.
+        state.agent(
+            InputEvent::Key {
+                usage: 7,
+                down: true,
+            },
+            &mut log,
+        );
+        state.release_all(&mut log);
+        assert_eq!(log.take(), ["key 7 true", "key 7 false"]);
     }
 }

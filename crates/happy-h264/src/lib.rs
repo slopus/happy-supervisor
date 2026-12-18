@@ -449,6 +449,14 @@ impl Encoder {
         self.rc.bitrate = bitrate;
     }
 
+    /// Changes the hard cap on a frame's size from the next frame on. An IDR aims for
+    /// `idr_size_factor` frames' worth of bits within this cap, so a larger cap for one IDR
+    /// (a viewer joining, or recovery) keeps its first picture from being starved.
+    pub fn set_max_frame_bytes(&mut self, max: Option<usize>) {
+        self.cfg.max_frame_bytes = max;
+        self.rc.max_frame_bits = max.map(|b| b as u64 * 8);
+    }
+
     /// Changes the deblocking filter from the next frame on.
     pub fn set_deblocking(&mut self, deblocking: Deblocking) {
         self.cfg.deblocking = deblocking;

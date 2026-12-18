@@ -286,6 +286,50 @@ fn the_frame_cap_holds_on_noise() {
 }
 
 #[test]
+fn a_larger_cap_for_one_idr() {
+    // 2 Mbit/s at 30 fps is about 8.3 kB a frame. Frame 0 is capped at one frame, the forced IDR
+    // at frame 3 at four, and frame 4 at one again.
+    let frame = 2_000_000 / 8 / 30;
+    let infos = check(
+        Run {
+            name: "idr_cap",
+            kind: Kind::Game,
+            width: 640,
+            height: 368,
+            frames: 6,
+            damage: false,
+        },
+        |c| c.max_frame_bytes = Some(frame),
+        |i, e| match i {
+            3 => {
+                e.set_max_frame_bytes(Some(4 * frame));
+                e.force_idr();
+            }
+            4 => e.set_max_frame_bytes(Some(frame)),
+            _ => {}
+        },
+    );
+    assert!(infos[0].idr && infos[3].idr);
+    assert!(infos[0].bytes <= frame + 300, "{:?}", infos[0]);
+    assert!(
+        infos[3].bytes > infos[0].bytes * 2,
+        "{:?} {:?}",
+        infos[0],
+        infos[3]
+    );
+    assert!(infos[3].bytes <= 4 * frame + 300, "{:?}", infos[3]);
+    assert!(
+        infos[3].qp_avg < infos[0].qp_avg,
+        "{:?} {:?}",
+        infos[0],
+        infos[3]
+    );
+    for info in &infos[4..] {
+        assert!(info.bytes <= frame + 300, "{info:?}");
+    }
+}
+
+#[test]
 fn forced_idrs_and_bitrate_changes() {
     let infos = check(
         Run {

@@ -928,3 +928,50 @@ async fn a_blocked_raw_file_operation_is_cancelled_at_expiry() {
         Some(0)
     );
 }
+
+#[tokio::test]
+async fn replacing_a_link_invalidates_its_prompt_and_disconnection_does_not_delay_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, original) = connected(dir.path()).await;
+    let old = app.prompt(&original, "a", true).await;
+    app.request(json!({"op":"link.remove","link":"a"}))
+        .await
+        .unwrap();
+    let cp = ControlPlane::start().await.unwrap();
+    app.request(add(&cp, "a", "n_new")).await.unwrap();
+    app.state("a", "connected").await;
+    let current = app.prompt(&cp, "a", true).await;
+    assert!(
+        app.decide(
+            "a",
+            &old,
+            json!({"kind":"allow","scope":"anywhere","expiresAt":null})
+        )
+        .await
+        .is_err()
+    );
+    denied(&cp, "exec.start", start("stale")).await;
+    let end = now_ms() + 1_200;
+    app.decide(
+        "a",
+        &current,
+        json!({"kind":"allow","scope":"private","expiresAt":end}),
+    )
+    .await
+    .unwrap();
+    let result = call(&cp, "exec.start", start("offline")).await.unwrap();
+    let pid = nix::unistd::Pid::from_raw(result["pid"].as_i64().unwrap() as i32);
+    cp.drop_connection();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the offline link's managed command was killed");
+    assert!(now_ms() >= end);
+    app.answer("a", cp.issue_connect_token()).await;
+    app.state("a", "connected").await;
+    assert_eq!(access(&cp, false, true).await, json!({"state":"expired"}));
+    assert_eq!(app.close().await, Some(0));
+}

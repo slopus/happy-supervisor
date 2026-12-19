@@ -15,7 +15,7 @@ happy-supervisor personal --state-dir <app data>/supervisor --multi-link
   data folder. The process locks it (`lock`), so one personal supervisor runs per folder.
 * `--multi-link` lets one process hold any number of links, one per control plane, sharing the
   process's installation ID. Without it a second `link.add` is refused with `link_limit` while a
-  link exists or is being added; the link's own ID is still `already_exists`. A folder that
+  link exists or is being added or removed; the link's own ID is still `already_exists`. A folder that
   already holds several links (from a `--multi-link` run) keeps serving them all.
 * The supervisor's stdin and stdout are the **control channel** (below), so the app must start it
   with both as pipes. stderr is its log, for the app to keep or drop.
@@ -140,7 +140,7 @@ the hostname). `endpoint` is the WebSocket URL to connect to, `wss://` (`ws://` 
 loopback host). `nodeId` is the node ID the control plane gave this computer, 1 to 256 bytes
 without control characters, which `hello` carries. `token` is the first connect token. Stores
 the link's settings, starts connecting, and replies with the link (below). Nothing is joined. A
-link ID in use is `already_exists`: remove the link first. Without `--multi-link`, a second link
+link ID in use is `already_exists`. Wait for removal to finish before reusing the ID. Without `--multi-link`, a second link
 is `link_limit`:
 
 ```json

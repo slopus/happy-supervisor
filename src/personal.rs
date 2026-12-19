@@ -145,7 +145,7 @@ pub async fn serve(
         root: state,
         limit,
         links: Mutex::new(BTreeMap::new()),
-        adding: Mutex::new(HashSet::new()),
+        changing: Mutex::new(HashSet::new()),
         lines,
     });
     // Queue ready before a stored link can ask for a token on another runtime worker.
@@ -199,8 +199,8 @@ struct Hub {
     root: StateDir,
     limit: Links,
     links: Mutex<BTreeMap<String, Running>>,
-    /// Link IDs a `link.add` is joining.
-    adding: Mutex<HashSet<String>>,
+    /// Link IDs reserved through the whole add or removal, including settings changes.
+    changing: Mutex<HashSet<String>>,
     lines: mpsc::UnboundedSender<Json>,
 }
 
@@ -226,6 +226,8 @@ impl Hub {
     /// Starts serving a stored link, with `token` for its first connection when the app gave
     /// one.
     fn start(self: &Arc<Self>, state: StateDir, settings: LinkSettings, token: Option<String>) {
+        // Publish the gate before any token or prompt response can look up this link.
+        let mut links = lock(&self.links);
         let (status_tx, status) = watch::channel(LinkState::Connecting { last_error: None });
         let (tokens, next) = mpsc::unbounded_channel();
         if let Some(token) = token {
@@ -292,7 +294,8 @@ impl Hub {
             task,
             reporter,
         };
-        lock(&self.links).insert(settings.link, running);
+        lock(&self.changing).remove(&settings.link);
+        links.insert(settings.link, running);
     }
 
     /// Handles one request line and writes its reply.
@@ -394,14 +397,14 @@ impl Hub {
         };
         {
             let links = lock(&self.links);
-            let mut adding = lock(&self.adding);
-            if links.contains_key(&link) || adding.contains(&link) {
+            let mut changing = lock(&self.changing);
+            if links.contains_key(&link) || changing.contains(&link) {
                 return Err(in_use().into());
             }
-            if self.limit == Links::One && !(links.is_empty() && adding.is_empty()) {
+            if self.limit == Links::One && !(links.is_empty() && changing.is_empty()) {
                 return Err(Refusal::LinkLimit);
             }
-            adding.insert(link.clone());
+            changing.insert(link.clone());
         }
         let root = self.root.clone();
         let stored = settings.clone();
@@ -414,8 +417,13 @@ impl Hub {
             committed
         })
         .await;
-        lock(&self.adding).remove(&link);
-        self.start(added?, settings, Some(token));
+        match added {
+            Ok(state) => self.start(state, settings, Some(token)),
+            Err(err) => {
+                lock(&self.changing).remove(&link);
+                return Err(err.into());
+            }
+        }
         let info = self.info(&link).await.ok_or_else(|| {
             Error::not_found(format!("the link {link:?} was removed while it was added"))
         })?;
@@ -426,11 +434,17 @@ impl Hub {
     /// `link.remove`: stops the link, which says `bye` and kills its commands, then deletes its
     /// state.
     async fn remove(&self, link: &str) -> Result<()> {
-        let running = lock(&self.links)
-            .remove(link)
-            .ok_or_else(|| unknown(link))?;
+        let running = {
+            let mut links = lock(&self.links);
+            let running = links.remove(link).ok_or_else(|| unknown(link))?;
+            lock(&self.changing).insert(link.to_owned());
+            running
+        };
         let state = running.stop().await;
-        blocking(move || state.remove_link()).await?;
+        let removed = blocking(move || state.remove_link()).await;
+        let mut changing = lock(&self.changing);
+        changing.remove(link);
+        removed?;
         self.send(json!({ "event": "linkRemoved", "link": link }));
         Ok(())
     }

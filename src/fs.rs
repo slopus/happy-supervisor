@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, ErrorKind, Result};
 use crate::helper::{Job, JobOp};
 use crate::identity::Workload;
+use crate::personal::access::Grant;
 use crate::policy::{Confinement, ResolvedPolicy};
 use crate::protocol::{
     AbsPath, Bytes, DirEntry, Empty, FileId, FileKind, FsListResult, FsMkdirParams, FsPathParams,
@@ -82,17 +83,32 @@ pub async fn handle_as(
     confinement: Confinement,
     workload: Option<Arc<Workload>>,
 ) -> Result<FsResponse> {
+    handle_guarded(request, confinement, workload, None).await
+}
+
+/// A personal link can lose access mid-operation. Use a kill-on-drop helper even for raw
+/// requests, since a blocking read or write cannot be cancelled on a pooled thread.
+pub(crate) async fn handle_guarded(
+    request: FsRequest,
+    confinement: Confinement,
+    workload: Option<Arc<Workload>>,
+    grant: Option<&Grant>,
+) -> Result<FsResponse> {
     match (confinement, workload) {
-        (Confinement::Raw, None) => tokio::task::spawn_blocking(move || perform(&request))
-            .await
-            .map_err(|err| Error::new(ErrorKind::Io, format!("file operation failed: {err}")))?,
-        (Confinement::Raw, Some(workload)) => {
+        (Confinement::Raw, None) if grant.is_none() => {
+            tokio::task::spawn_blocking(move || perform(&request))
+                .await
+                .map_err(|err| Error::new(ErrorKind::Io, format!("file operation failed: {err}")))?
+        }
+        (Confinement::Raw, workload) => {
             let mut command = std::process::Command::new(crate::helper::exe()?);
             command.args([crate::helper::HELPER_ARG, crate::helper::UNCONFINED_FS_ARG]);
-            crate::identity::run_as(&mut command, Some(&*workload), None)?;
-            run_helper(command, &crate::helper::encode_fs_job(&request)).await
+            crate::identity::run_as(&mut command, workload.as_deref(), None)?;
+            run_helper(command, &crate::helper::encode_fs_job(&request), grant).await
         }
-        (Confinement::Sandboxed(policy), workload) => sandboxed(request, policy, workload).await,
+        (Confinement::Sandboxed(policy), workload) => {
+            sandboxed(request, policy, workload, grant).await
+        }
     }
 }
 
@@ -100,6 +116,7 @@ async fn sandboxed(
     request: FsRequest,
     policy: ResolvedPolicy,
     workload: Option<Arc<Workload>>,
+    grant: Option<&Grant>,
 ) -> Result<FsResponse> {
     // The sandbox shows a path the policy hides as missing (bubblewrap) or lets metadata through
     // (Seatbelt), so the policy decides first and every platform answers permission_denied.
@@ -164,19 +181,26 @@ async fn sandboxed(
     let mut prepared = crate::sandbox::prepare(&plan, &job)?;
     crate::identity::run_as(&mut prepared.command, workload.as_deref(), None)?;
     let frame = crate::helper::encode_job(&job);
-    let reply = run_helper(prepared.command, &frame).await;
+    let reply = run_helper(prepared.command, &frame, grant).await;
     drop(prepared.placeholders);
     reply
 }
 
 /// Runs a helper with `frame` on its stdin and reads the one reply it writes to stdout.
-async fn run_helper(command: std::process::Command, frame: &[u8]) -> Result<FsResponse> {
+async fn run_helper(
+    command: std::process::Command,
+    frame: &[u8],
+    grant: Option<&Grant>,
+) -> Result<FsResponse> {
     let mut command = tokio::process::Command::from(command);
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if let Some(grant) = grant {
+        grant.check()?;
+    }
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     // A helper that dies before reading its job closes the pipe; its output says why.

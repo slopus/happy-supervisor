@@ -108,8 +108,9 @@ The parent resolves the policy and sends the `ResolvedPolicy` in the job, so the
 (the macOS profile, watch filtering) and the helper's rules come from the same resolved
 entries.
 
-Raw operations never use the helper, unless the node has a workload user. Raw file commands
-run `fs::perform` in-process on a blocking thread. Raw commands are spawned directly.
+Raw file commands normally run `fs::perform` in-process on a blocking thread. A workload user
+or a personal link uses the `__sandbox fs` file helper instead. This lets grant expiry cancel a
+blocked file operation by dropping its child process. Raw commands are spawned directly.
 
 With a workload user (`identity`, policy.md), `Workload::apply` adds a `pre_exec` step to every
 child the node spawns for its work: `setgroups`, `setgid`, `setuid`, then `chdir` to the

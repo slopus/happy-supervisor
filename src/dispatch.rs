@@ -337,11 +337,11 @@ impl Node {
         .map_err(|err| Error::new(ErrorKind::Io, format!("node.update failed: {err}")))?
     }
 
-    async fn fs(&self, request: FsRequest, access: Access) -> Result<Value> {
+    async fn fs(&self, request: FsRequest, access: Access, grant: Option<&Grant>) -> Result<Value> {
         let Work {
             confinement, user, ..
         } = self.confine(access, || describe(&request)).await?;
-        Ok(fs::handle_as(request, confinement, user)
+        Ok(fs::handle_guarded(request, confinement, user, grant)
             .await?
             .into_value())
     }
@@ -560,31 +560,31 @@ async fn perform(
         CommandKind::ExecLog => to_value(node.exec.log(parse::<ExecLogParams>(params)?).await?),
         CommandKind::FsStat => {
             let WithAccess { params, access } = parse::<WithAccess<FsPathParams>>(params)?;
-            node.fs(FsRequest::Stat(params), access).await
+            node.fs(FsRequest::Stat(params), access, grant).await
         }
         CommandKind::FsList => {
             let WithAccess { params, access } = parse::<WithAccess<FsPathParams>>(params)?;
-            node.fs(FsRequest::List(params), access).await
+            node.fs(FsRequest::List(params), access, grant).await
         }
         CommandKind::FsRead => {
             let WithAccess { params, access } = parse::<WithAccess<FsReadParams>>(params)?;
-            node.fs(FsRequest::Read(params), access).await
+            node.fs(FsRequest::Read(params), access, grant).await
         }
         CommandKind::FsWrite => {
             let WithAccess { params, access } = parse::<WithAccess<FsWriteParams>>(params)?;
-            node.fs(FsRequest::Write(params), access).await
+            node.fs(FsRequest::Write(params), access, grant).await
         }
         CommandKind::FsMkdir => {
             let WithAccess { params, access } = parse::<WithAccess<FsMkdirParams>>(params)?;
-            node.fs(FsRequest::Mkdir(params), access).await
+            node.fs(FsRequest::Mkdir(params), access, grant).await
         }
         CommandKind::FsRemove => {
             let WithAccess { params, access } = parse::<WithAccess<FsRemoveParams>>(params)?;
-            node.fs(FsRequest::Remove(params), access).await
+            node.fs(FsRequest::Remove(params), access, grant).await
         }
         CommandKind::FsRename => {
             let WithAccess { params, access } = parse::<WithAccess<FsRenameParams>>(params)?;
-            node.fs(FsRequest::Rename(params), access).await
+            node.fs(FsRequest::Rename(params), access, grant).await
         }
         CommandKind::WatchStart => {
             let WithAccess { params, access } = parse::<WithAccess<WatchStartParams>>(params)?;

@@ -14,9 +14,7 @@
 //! big-endian length, then CBOR.
 
 use std::collections::BTreeMap;
-use std::io::Read;
-#[cfg(unix)]
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -36,7 +34,7 @@ pub const MAX_JOB_BYTES: usize = 32 << 20;
 pub const HELPER_ARG: &str = "__sandbox";
 
 /// After [`HELPER_ARG`]: perform one file request as this process's user, unconfined. Raw
-/// `fs.*` runs this way as the workload user (identity.rs). Its stdin holds the [`FsRequest`],
+/// `fs.*` runs this way as the workload user or on a personal link. Its stdin holds the [`FsRequest`],
 /// framed like a job, and it replies like a file job.
 pub const UNCONFINED_FS_ARG: &str = "fs";
 
@@ -244,6 +242,12 @@ pub fn exe() -> Result<PathBuf> {
 /// The entry point of `happy-supervisor __sandbox`. `main.rs` calls it before starting any
 /// runtime or thread.
 pub fn main() -> ! {
+    if std::env::args_os()
+        .nth(2)
+        .is_some_and(|arg| arg == UNCONFINED_FS_ARG)
+    {
+        unconfined_fs();
+    }
     #[cfg(windows)]
     crate::sandbox::windows::helper_main();
     #[cfg(unix)]
@@ -253,7 +257,6 @@ pub fn main() -> ! {
 #[cfg(unix)]
 fn unix_main() -> ! {
     match std::env::args_os().nth(2) {
-        Some(arg) if arg == UNCONFINED_FS_ARG => unconfined_fs(),
         Some(arg) if arg == crate::watch::HELPER_WATCH_ARG => crate::watch::helper_main(),
         Some(arg) if arg == OPEN_LOG_ARG => open_log(),
         #[cfg(target_os = "macos")]
@@ -310,8 +313,7 @@ fn read_stdin_job() -> Result<Job> {
     read_job(&mut std::fs::File::from(fd))
 }
 
-/// [`UNCONFINED_FS_ARG`]: the parent made this process the workload user.
-#[cfg(unix)]
+/// [`UNCONFINED_FS_ARG`]: the parent set the identity for this operation.
 fn unconfined_fs() -> ! {
     let request: FsRequest = match read_frame(&mut std::io::stdin().lock()) {
         Ok(request) => request,
@@ -486,7 +488,6 @@ fn run_fs(policy: &ResolvedPolicy, request: &FsRequest) -> ! {
     reply_fs(confine(policy).and_then(|()| crate::fs::perform(request)))
 }
 
-#[cfg(unix)]
 fn reply_fs(result: Result<FsResponse>) -> ! {
     let frame = encode_fs_reply(result);
     let mut stdout = std::io::stdout().lock();

@@ -895,3 +895,36 @@ async fn expiry_stops_live_commands_ports_and_watches_then_allows_a_new_grant() 
         .unwrap();
     assert_eq!(app.close().await, Some(0));
 }
+
+#[tokio::test]
+async fn a_blocked_raw_file_operation_is_cancelled_at_expiry() {
+    use nix::sys::stat::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    let fifo = dir.path().join("unread");
+    nix::unistd::mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let id = app.prompt(&cp, "a", true).await;
+    let end = now_ms() + 900;
+    app.decide(
+        "a",
+        &id,
+        json!({"kind":"allow","scope":"private","expiresAt":end}),
+    )
+    .await
+    .unwrap();
+    // With no writer, open will never complete on its own. The helper must be dropped, not
+    // left blocking on a pooled thread after an early permission_denied reply.
+    denied(
+        &cp,
+        "fs.read",
+        json!({"path":fifo,"access":{"mode":"raw"},"privateTask":true}),
+    )
+    .await;
+    assert!(now_ms() >= end);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), app.close())
+            .await
+            .expect("no blocked file task at exit"),
+        Some(0)
+    );
+}

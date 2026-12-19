@@ -76,7 +76,7 @@ requests time out after ten minutes. A permanent denial suppresses prompts until
 
 Deadlines are absolute UTC epoch milliseconds. Each protected operation checks its grant, including
 when dequeued. At expiry the supervisor kills managed process groups or jobs, stops watches and
-resets streams on this link. It rechecks wall time during a finite grant, including after waking
+cancels file helpers and resets streams on this link. It rechecks wall time during a finite grant, including after waking
 from sleep. A new grant never authorizes previously queued work. This cannot undo completed writes
 or changes made independently by programs launched with the user's permissions.
 

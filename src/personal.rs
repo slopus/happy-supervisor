@@ -5,6 +5,8 @@
 //! [`client::run_link`] (so its own `link::Session`) and [`Node`](crate::dispatch::Node), so
 //! its processes, watches, streams and tunnels are its alone.
 
+pub(crate) mod access;
+
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,7 @@ use tokio::task::JoinHandle;
 use crate::client::{self, RunExit};
 use crate::error::{Error, ErrorKind, Result};
 use crate::state::{LinkSettings, StateDir};
+use access::{Decision, Gate};
 
 /// The longest link ID the app may choose.
 const MAX_LINK_ID_BYTES: usize = 256;
@@ -54,6 +57,15 @@ pub struct LinkInfo {
     pub state: LinkState,
 }
 
+// Deserialize the original line. Going through a JSON map here would collapse duplicate
+// fields, including conflicting decisions or a second link or request ID.
+#[derive(Deserialize)]
+struct Request {
+    id: Json,
+    #[serde(flatten)]
+    op: Op,
+}
+
 /// A request on the control channel, without its `id`. Not `Debug`: `link.add` and
 /// `link.token` hold a connect token.
 #[derive(Deserialize)]
@@ -70,6 +82,12 @@ enum Op {
     },
     #[serde(rename = "link.token")]
     Token { link: String, token: String },
+    #[serde(rename = "link.access")]
+    Access {
+        link: String,
+        request_id: String,
+        decision: Decision,
+    },
     #[serde(rename = "link.remove")]
     Remove { link: String },
     #[serde(rename = "link.list")]
@@ -130,16 +148,23 @@ pub async fn serve(
         adding: Mutex::new(HashSet::new()),
         lines,
     });
-    for (state, settings) in stored {
-        hub.start(state, settings, None);
-    }
-    let links = hub.list().await;
+    // Queue ready before a stored link can ask for a token on another runtime worker.
+    let mut links: Vec<_> = stored
+        .iter()
+        .map(|(_, settings)| link_info(settings, LinkState::Connecting { last_error: None }))
+        .collect();
+    links.sort_by(|a, b| a.link.cmp(&b.link));
     hub.send(json!({
         "event": "ready",
+        "accessProtocol": 1,
         "version": crate::VERSION,
         "installationId": installation_id,
         "links": links,
     }));
+
+    for (state, settings) in stored {
+        hub.start(state, settings, None);
+    }
 
     let mut input = input.lines();
     let mut requests = tokio::task::JoinSet::new();
@@ -183,6 +208,7 @@ struct Hub {
 struct Running {
     state: StateDir,
     settings: LinkSettings,
+    access: Arc<Gate>,
     /// Connect tokens for the link, each used once (personal.md, Connect tokens).
     tokens: mpsc::UnboundedSender<String>,
     status: watch::Receiver<LinkState>,
@@ -211,6 +237,17 @@ impl Hub {
                 let _ = lines.send(json!({ "event": "tokenNeeded", "link": link }));
             })
         };
+        let access = {
+            let (lines, link) = (self.lines.downgrade(), settings.link.clone());
+            Arc::new(Gate::new(move |request_id, private_task, expires_at| {
+                if let Some(lines) = lines.upgrade() {
+                    let _ = lines.send(json!({
+                        "event": "accessNeeded", "link": link, "requestId": request_id,
+                        "privateTask": private_task, "expiresAt": expires_at
+                    }));
+                }
+            }))
+        };
         let app = client::AppAuth {
             endpoint: settings.endpoint.clone(),
             node_id: settings.node_id.clone(),
@@ -219,13 +256,14 @@ impl Hub {
         };
         let (stop, stopped) = oneshot::channel::<()>();
         let task = {
+            let access = access.clone();
             let state = state.clone();
             let link = settings.link.clone();
             tokio::spawn(async move {
                 let stopped = async {
                     let _ = stopped.await;
                 };
-                match client::run_link(state, app, status_tx, stopped).await {
+                match client::run_personal(state, app, status_tx, stopped, access).await {
                     Ok(RunExit::Revoked) => tracing::warn!("link {link:?} was revoked"),
                     Ok(RunExit::Interrupted) => {}
                     Err(err) => tracing::error!("link {link:?} stopped: {err}"),
@@ -247,6 +285,7 @@ impl Hub {
         let running = Running {
             state,
             settings: settings.clone(),
+            access,
             tokens,
             status,
             stop,
@@ -258,30 +297,22 @@ impl Hub {
 
     /// Handles one request line and writes its reply.
     async fn request(self: &Arc<Self>, line: &str) {
-        let (id, result): (Json, Result<Json, Refusal>) = match serde_json::from_str::<Json>(line) {
-            Ok(Json::Object(mut request)) => {
-                let id = request.remove("id").unwrap_or(Json::Null);
-                let result = match id {
-                    Json::String(_) | Json::Number(_) => {
-                        match serde_json::from_value::<Op>(Json::Object(request)) {
-                            Ok(op) => self.perform(op).await,
-                            Err(err) => Err(Error::invalid_params(err.to_string()).into()),
-                        }
-                    }
-                    _ => Err(
-                        Error::invalid_params("a request needs an id, a string or a number").into(),
-                    ),
-                };
-                (id, result)
+        let (id, result) = match serde_json::from_str::<Request>(line) {
+            Ok(Request { id, op }) if id.is_string() || id.is_number() => {
+                (id, self.perform(op).await)
             }
-            Ok(_) => (
-                Json::Null,
-                Err(Error::invalid_params("a request is a JSON object").into()),
+            Ok(Request { id, .. }) => (
+                id,
+                Err(Error::invalid_params("a request needs an id, a string or a number").into()),
             ),
-            Err(_) => (
-                Json::Null,
-                Err(Error::invalid_params("a request is one line of JSON").into()),
-            ),
+            Err(err) => {
+                // Recover the id for the error reply only.
+                let id = serde_json::from_str::<Json>(line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Json::Null);
+                (id, Err(Error::invalid_params(err.to_string()).into()))
+            }
         };
         self.send(match result {
             Ok(ok) => json!({ "id": id, "ok": ok }),
@@ -311,6 +342,16 @@ impl Hub {
                 let links = lock(&self.links);
                 let running = links.get(&link).ok_or_else(|| unknown(&link))?;
                 let _ = running.tokens.send(token);
+                Ok(json!({}))
+            }
+            Op::Access {
+                link,
+                request_id,
+                decision,
+            } => {
+                let links = lock(&self.links);
+                let running = links.get(&link).ok_or_else(|| unknown(&link))?;
+                running.access.decide(&request_id, decision)?;
                 Ok(json!({}))
             }
             Op::Remove { link } => {
@@ -409,14 +450,10 @@ impl Hub {
     async fn info(&self, link: &str) -> Option<LinkInfo> {
         let links = lock(&self.links);
         let running = links.get(link)?;
-        let settings = &running.settings;
-        Some(LinkInfo {
-            link: link.to_owned(),
-            name: settings.name.clone(),
-            node_id: settings.node_id.clone(),
-            endpoint: settings.endpoint.clone(),
-            state: running.status.borrow().clone(),
-        })
+        Some(link_info(
+            &running.settings,
+            running.status.borrow().clone(),
+        ))
     }
 
     /// Stops every link, each saying `bye` and killing its commands.
@@ -426,9 +463,20 @@ impl Hub {
     }
 }
 
+fn link_info(settings: &LinkSettings, state: LinkState) -> LinkInfo {
+    LinkInfo {
+        link: settings.link.clone(),
+        name: settings.name.clone(),
+        node_id: settings.node_id.clone(),
+        endpoint: settings.endpoint.clone(),
+        state,
+    }
+}
+
 impl Running {
     /// Stops the link and waits until its commands are killed. Returns its state directory.
     async fn stop(self) -> StateDir {
+        self.access.close();
         drop(self.stop);
         let _ = self.task.await;
         self.reporter.abort();

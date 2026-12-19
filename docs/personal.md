@@ -43,8 +43,7 @@ happy-supervisor personal --state-dir <app data>/supervisor --multi-link
   `sandbox_unavailable`. The app can show that reason.
 * NodeInfo `personal` (node-info.md) tells each control plane it is a personal node. Its raw
   work runs as the signed-in user, so a control plane reads the user's files with `fs.read` and
-  runs the user's programs with `exec.start` like on any node (api.md). The node adds no
-  command of its own for this mode.
+  runs the user's programs with `exec.start` once the user has allowed it (api.md, `personal.access`).
 
 ## Links
 
@@ -61,6 +60,25 @@ directory: `private/` of the whole state directory is every job's hidden path.
 The app names each link with its own **link ID**, any string of 1 to 256 bytes, such as the
 server's origin (`https://cloud.happy.engineering`). One link per ID. The supervisor keeps links
 across restarts: on start it connects every stored link again, asking the app for a token.
+
+### Approval
+
+A link starts locked, including when restored from disk. Registration and reconnects never prompt.
+A connect token opens the link and leaves the approval state unchanged. On first use the control
+plane requests access with `personal.access` (api.md). The supervisor writes `accessNeeded` to the
+app and accepts one matching `link.access` on stdin. Only the trusted host app should own that pipe.
+The control plane can ask for access but cannot grant it over the network.
+
+The app owns any saved decision, bound to the server, connection and signed-in member. On a fresh
+`accessNeeded` it may answer with the saved choice and original deadline if still applicable. The
+supervisor never stores decisions. Approvals survive a reconnect of the same running link. Pending
+requests time out after ten minutes. A permanent denial suppresses prompts until the link ends.
+
+Deadlines are absolute UTC epoch milliseconds. Each protected operation checks its grant, including
+when dequeued. At expiry the supervisor kills managed process groups or jobs, stops watches and
+resets streams on this link. It rechecks wall time during a finite grant, including after waking
+from sleep. A new grant never authorizes previously queued work. This cannot undo completed writes
+or changes made independently by programs launched with the user's permissions.
 
 ### Connect tokens
 
@@ -134,6 +152,24 @@ is `link_limit`:
 `{ "link": "https://cloud.happy.engineering", "token": "eyJ…" }`. A connect token for the link's
 next connection (Connect tokens). Replies `{}`. `not_found` for an unknown link.
 
+#### `link.access`
+
+Answer a pending `accessNeeded` for this link before its deadline. The following lines show
+alternative decisions for the same request.
+
+```json
+{ "id": 3, "op": "link.access", "link": "a", "requestId": "r1", "decision": { "kind": "allow", "scope": "private", "expiresAt": 1763524800000 } }
+{ "id": 4, "op": "link.access", "link": "a", "requestId": "r1", "decision": { "kind": "allow", "scope": "anywhere", "expiresAt": null } }
+{ "id": 5, "op": "link.access", "link": "a", "requestId": "r1", "decision": { "kind": "later" } }
+{ "id": 6, "op": "link.access", "link": "a", "requestId": "r1", "decision": { "kind": "deny" } }
+```
+
+`private` permits private tasks only, `anywhere` both private and shared tasks. `expiresAt` must
+be a future integer millisecond timestamp representable exactly as a JavaScript safe integer,
+or explicit `null` for unlimited. `later` permits another request, `deny` refuses permanently.
+Success replies `{}`. An unknown link gives `not_found`. Mismatched, expired or replayed request
+IDs, malformed or duplicate fields and unknown scopes give `invalid_params` without granting access.
+
 #### `link.remove`
 
 `{ "link": "https://cloud.happy.engineering" }`. Ends the link's session (`bye` with `shutdown` on
@@ -161,16 +197,19 @@ node: the app does that through the control plane's own API.
 An event has `event` instead of `id`:
 
 ```json
-{ "event": "ready", "version": "0.2.17", "installationId": "tz4a98xxat96iws9zmbrgj3a", "links": [ …link… ] }
+{ "event": "ready", "accessProtocol": 1, "version": "0.2.17", "installationId": "tz4a98xxat96iws9zmbrgj3a", "links": [ …link… ] }
 { "event": "link", "link": { …link… } }
 { "event": "tokenNeeded", "link": "https://cloud.happy.engineering" }
+{ "event": "accessNeeded", "link": "a", "requestId": "r1", "privateTask": false, "expiresAt": 1763496600000 }
 { "event": "linkRemoved", "link": "https://cloud.happy.engineering" }
 ```
 
 * `ready` comes first, once, after the stored links are loaded and before any reply. Requests
-  sent earlier wait for it. Each stored link starts `connecting`, and asks for a token.
+  sent earlier wait for it. Check `accessProtocol` is `1` before supplying any connect token.
+  Each stored link starts `connecting`, and asks for a token.
 * `link` comes when a link is added, and each time its state or `lastError` changes.
 * `tokenNeeded` asks for a connect token with `link.token` (Connect tokens).
+* `accessNeeded` gives the first requesting task’s context and the deadline to answer with `link.access`.
 * `linkRemoved` comes when `link.remove` removed it.
 
 ## State directory

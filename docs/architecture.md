@@ -54,6 +54,13 @@ control plane ──wss── client ── link::Session ──► dispatch ─
 | `node_info::Monitor` (`node.monitor`: `sample() -> SystemMonitorSample`, from a sampler thread the first request starts and 60 s without one stops) | `node_info/monitor` | node-info track |
 | `Node`, `dispatch(&Node, kind, body) -> Option<Result<Value>>`: a reply for every command kind, `None` for a `proxy.*` or `tcp.*` stream message | `dispatch` | scaffold wires kinds to the functions above |
 
+`personal::access::Gate` holds each personal link's in-memory `PersonalAccessResult`. The driver
+snapshots the current grant before queuing work by lane. `dispatch` checks the grant and task
+classification before parsing protected operations. The private app channel alone can answer a
+live request. A deadline watcher runs throughout the reconnect loop. Expiry invalidates queued
+and in-flight grants before stopping the link's resources. Launch threads and watch starts check
+again under the same registry locks used for cleanup, so a late registration cannot escape it.
+
 `dispatch` is the command boundary. It parses bodies into the `protocol` types, which validate
 IDs, argv, absolute paths, policies and log limits as they parse. It turns `access` into a
 `Confinement` once: `raw` stays raw, and `sandboxed` replies `sandbox_unavailable` unless the

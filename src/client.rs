@@ -17,12 +17,13 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::dispatch::{Node, dispatch};
+use crate::dispatch::{Node, dispatch_received};
 use crate::error::{Error, ErrorKind, Result};
 use crate::link::{
     Clock, Incoming, Lane, LostReason, NodeIdentity, Outbox, Role, Session, SystemClock, lane_of,
 };
 use crate::personal::LinkState;
+use crate::personal::access::{Gate, Grant};
 use crate::protocol::{ByeReason, MsgId, SessionId, Value};
 use crate::state::StateDir;
 use crate::ws::{DEAD_AFTER, Dialed, Event, PING_EVERY, Socket};
@@ -96,6 +97,16 @@ pub async fn run_link(
     status: watch::Sender<LinkState>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<RunExit> {
+    run_personal(state, app, status, stop, Gate::locked()).await
+}
+
+pub(crate) async fn run_personal(
+    state: StateDir,
+    app: AppAuth,
+    status: watch::Sender<LinkState>,
+    stop: impl Future<Output = ()> + Send + 'static,
+    access: Arc<Gate>,
+) -> Result<RunExit> {
     let opened = async {
         let installation_id = {
             let state = state.clone();
@@ -112,6 +123,7 @@ pub async fn run_link(
             let link = Link {
                 status: status.clone(),
                 app,
+                access,
             };
             drive(state, identity, Source::Dial, Some(link), stop).await
         }
@@ -144,6 +156,7 @@ pub struct AppAuth {
 
 /// What a personal link adds to a node (personal.md).
 struct Link {
+    access: Arc<Gate>,
     status: watch::Sender<LinkState>,
     app: AppAuth,
 }
@@ -206,12 +219,14 @@ async fn drive(
         tracing::warn!("{SINGLE_LANE_ENV} is set: sending through a single lane");
         session.set_single_lane(true);
     }
-    let personal = link.is_some();
     let node = {
         let (state, outbox) = (state.clone(), outbox.clone());
         blocking(move || Node::open(state, outbox)).await?
     };
-    let node = Arc::new(if personal { node.personal() } else { node });
+    let node = Arc::new(match &link {
+        Some(link) => node.with_gate(link.access.clone()),
+        None => node,
+    });
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let stopper = tokio::spawn(async move {
@@ -244,14 +259,17 @@ async fn drive(
         auth: Auth::Stored,
         status: None,
     };
-    if let Some(Link { status, app }) = link {
+    if let Some(Link { status, app, .. }) = link {
         driver.status = Some(status);
         driver.auth = Auth::App {
             app,
             refused: false,
         };
     }
-    let exit = driver.run().await;
+    let exit = tokio::select! {
+        exit = driver.run() => exit,
+        () = node.enforce_expiry() => unreachable!(),
+    };
     if let Some(boot) = boot {
         boot.abort();
     }
@@ -292,7 +310,7 @@ async fn signal() {
 }
 
 type Handler = Pin<Box<dyn Future<Output = Option<Lane>> + Send>>;
-type Received = (MsgId, String, Value);
+type Received = (MsgId, String, Value, Option<Grant>);
 
 /// Runs every received message through `dispatch` and queues the replies. Each handler is a
 /// task of its own, so handlers run in parallel and replies may come back in any order (api.md,
@@ -302,10 +320,10 @@ async fn serve(node: Arc<Node>, outbox: Outbox, mut messages: mpsc::UnboundedRec
     let mut running: FuturesUnordered<Handler> = FuturesUnordered::new();
     // Entities with a handler running, and their messages waiting behind it.
     let mut busy: HashMap<Lane, VecDeque<Received>> = HashMap::new();
-    let start = |lane: Option<Lane>, (id, kind, body): Received| -> Handler {
+    let start = |lane: Option<Lane>, (id, kind, body, grant): Received| -> Handler {
         let (node, outbox) = (node.clone(), outbox.clone());
         let handler = tokio::spawn(async move {
-            if let Some(result) = dispatch(&node, &kind, body).await {
+            if let Some(result) = dispatch_received(&node, &kind, body, grant).await {
                 outbox.reply(id, result);
             }
         });
@@ -697,7 +715,7 @@ impl Driver {
                 false
             }
             Incoming::Message { id, kind, body } => {
-                let _ = self.handlers.send((id, kind, body));
+                let _ = self.handlers.send((id, kind, body, self.node.grant()));
                 false
             }
             Incoming::Reply { to, .. } => {

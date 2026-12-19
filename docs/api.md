@@ -86,7 +86,8 @@ not join and stores no node token. The app gives it the endpoint and its node ID
 connection a short-lived connect token, which goes in `Authorization: Bearer` like a node token
 and is used once. A `401` or `403` makes it ask the app for one more token, and a second refusal
 in a row stops the link as revoked. Sessions resume across tokens. A personal node replies
-`permission_denied` to `node.update`. With `--multi-link` one process holds a link per control
+`permission_denied` to `node.update` and `node.upgrade`. A connect token alone authorizes no
+work. See `personal.access` below. With `--multi-link` one process holds a link per control
 plane, each a node of its own.
 
 ## Link protocol
@@ -323,8 +324,8 @@ a4 0c 67 "build-1" 0d 66 "stdout" 09 50 <16 bytes> 0e 00
 | 167 | `processes` | key |
 | 168 | `cpuSeconds` | key |
 
-The receiver ignores map keys it does not know, so either side can add fields. The one
-exception is `access` and its `policy`: an unknown key there is `invalid_params`, so a node never
+The receiver ignores map keys it does not know, so either side can add fields. For
+`personal.access`, `access` and its `policy` an unknown key is `invalid_params`, so a node never
 runs a command while ignoring a restriction it does not understand.
 
 ### Compression
@@ -606,6 +607,49 @@ access). A node replies `permission_denied` unless
 an administrator enabled it there; NodeInfo `identity.system` says whether it did. A node older
 than `system` replies `invalid_params`. The full policy rules are in policy.md. A node that cannot enforce
 sandboxing replies to sandboxed commands with `sandbox_unavailable`. It never falls back to raw.
+
+## Personal links
+
+### `personal.access`
+
+Only personal nodes implement this command. Service nodes and older binaries reply `unknown_kind`.
+On a personal node, a control plane that cannot confirm approval must refuse the operation.
+Params are two required booleans. The command and new fields travel as text (Key registry).
+
+```json
+{ "request": true, "privateTask": false }
+```
+
+The result is one of these shapes. Times are UTC epoch milliseconds.
+
+```json
+{ "state": "required" }
+{ "state": "pending", "requestId": "r1", "expiresAt": 1763496600000 }
+{ "state": "approved", "scope": "private", "expiresAt": 1763524800000 }
+{ "state": "approved", "scope": "anywhere", "expiresAt": null }
+{ "state": "denied" }
+{ "state": "declined" }
+{ "state": "timedOut" }
+{ "state": "expired" }
+```
+
+`request: false` only reads the state. Use `request: true` on first use or a deliberate retry.
+It starts a ten-minute request from `required`, `declined` (not now), `timedOut` or `expired`,
+notifies the app once and returns immediately. Concurrent requests share the first pending ID
+and deadline. `denied` is permanent. A live approval is returned unchanged even when its scope
+excludes this task. Only the app can answer, over the private control channel (personal.md).
+An explicit `null` expiry means unlimited. Each supervisor start and each new link starts locked.
+
+The trusted control plane classifies each task and adds **one top-level `privateTask` boolean**
+to the normal params of `exec.start`, `exec.write`, `exec.resize`, `exec.log`, every `fs.*`,
+`watch.start` and `tcp.open` on personal links. The node independently checks the grant on each
+operation. `private` requires `true`, and `anywhere` accepts either boolean. Missing, repeated or
+malformed context, missing approval or a scope mismatch gives `permission_denied`. All existing
+policy checks still apply. `node.info`, `node.monitor`, `exec.list`, `exec.kill`, `watch.stop`
+and stream events keep their existing shapes and need no task flag.
+
+At expiry the node kills managed commands, resets streams and stops watches on that link, even
+while disconnected. The link stays connected or continues redialing and can receive a new request.
 
 ## Node
 

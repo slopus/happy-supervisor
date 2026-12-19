@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::exec::TunnelRoute;
+use crate::personal::access::Grant;
 use crate::policy::Egress;
 use crate::protocol::{
     DenyReason, MAX_STREAMS, MAX_TCP_DATA_BYTES, RemoteHost, StreamId, TCP_CONNECT_TIMEOUT_MS,
@@ -50,6 +51,15 @@ impl TunnelManager {
     /// Connects to the loopback port, through `route`, or to a host its egress policy allows,
     /// and opens the stream. `Ok` once connected. `route` applies to a loopback target only.
     pub async fn open(&self, params: TcpOpenParams, route: TunnelRoute) -> Result<()> {
+        self.open_guarded(params, route, None).await
+    }
+
+    pub(crate) async fn open_guarded(
+        &self,
+        params: TcpOpenParams,
+        route: TunnelRoute,
+        grant: Option<&Grant>,
+    ) -> Result<()> {
         let id = params.stream_id;
         // Registered before the first await: `tcp.data` sent right behind `tcp.open` is
         // handled after this future first runs, and must find the stream.
@@ -57,6 +67,12 @@ impl TunnelManager {
             Refused::InUse => Error::new(ErrorKind::AlreadyExists, format!("stream {id} is open")),
             Refused::Busy => Error::too_large(format!("{MAX_STREAMS} streams are open")),
         })?;
+        if let Some(grant) = grant
+            && let Err(err) = grant.check()
+        {
+            self.streams.discard(id);
+            return Err(err);
+        }
         let port = params.port;
         let connected = match (&params.target, route) {
             (TcpTarget::Loopback { host, .. }, TunnelRoute::Loopback) => {
@@ -86,7 +102,20 @@ impl TunnelManager {
                 "the stream was reset before the connection was established",
             ));
         }
-        tokio::spawn(run(self.streams.clone(), id, socket, tunnel));
+        let transfer = run(self.streams.clone(), id, socket, tunnel);
+        if let Some(grant) = grant.cloned() {
+            grant.check()?;
+            tokio::spawn(async move {
+                // Even a half-closed socket already draining outside the stream table must end.
+                tokio::select! {
+                    biased;
+                    () = grant.revoked() => (),
+                    () = transfer => (),
+                }
+            });
+        } else {
+            tokio::spawn(transfer);
+        }
         Ok(())
     }
 

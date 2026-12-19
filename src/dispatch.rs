@@ -14,13 +14,15 @@ use crate::exec::TunnelRoute;
 use crate::fs::{self, FsRequest};
 use crate::identity::{Identity, System, Workload};
 use crate::link::Outbox;
+use crate::personal::access::{Gate, Grant, denied};
 use crate::policy::{Confinement, Network, ResolvedPolicy};
 use crate::protocol::{
     Access, CommandKind, Empty, ExecId, ExecKillParams, ExecListResult, ExecLogParams,
     ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams, FsMkdirParams, FsPathParams,
     FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams, NodeInfo, NodeUpdate, NodeUpgrade,
-    PersonalInfo, ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample, TcpMessage,
-    TcpOpenParams, TcpTarget, Value, WatchId, WatchStartParams, WatchStopParams, WithAccess,
+    PersonalAccessParams, PersonalInfo, PersonalScope, ProxyMessage, ProxySpec, SandboxInfo,
+    SystemMonitorSample, TcpMessage, TcpOpenParams, TcpTarget, Value, WatchId, WatchStartParams,
+    WatchStopParams, WithAccess,
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
@@ -47,7 +49,7 @@ pub struct Node {
     /// Names the next directory under `private/net` for an isolated exec's proxy sockets.
     net_dirs: AtomicU64,
     /// One link of a personal supervisor (personal.md), which refuses system access.
-    personal: bool,
+    personal: Option<Arc<Gate>>,
 }
 
 impl Node {
@@ -108,14 +110,35 @@ impl Node {
             proxy,
             monitor: Arc::new(crate::node_info::Monitor::new()),
             net_dirs: AtomicU64::new(0),
-            personal: false,
+            personal: None,
         }
     }
 
     /// Makes this a personal link's node (personal.md).
-    pub fn personal(mut self) -> Node {
-        self.personal = true;
+    pub fn personal(self) -> Node {
+        self.with_gate(Gate::locked())
+    }
+
+    pub(crate) fn with_gate(mut self, access: Arc<Gate>) -> Node {
+        self.personal = Some(access);
         self
+    }
+
+    pub(crate) fn grant(&self) -> Option<Grant> {
+        self.personal.as_ref()?.grant()
+    }
+
+    fn stop_work(&self) {
+        self.exec.kill_all();
+        self.proxy.streams().reset_all("personal access ended");
+        self.watch.stop_all();
+    }
+
+    pub(crate) async fn enforce_expiry(&self) {
+        match &self.personal {
+            Some(gate) => gate.enforce_expiry(|| self.stop_work()).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub fn sandbox(&self) -> &SandboxInfo {
@@ -128,7 +151,7 @@ impl Node {
         let name = self.name.clone();
         let sandbox = self.sandbox.clone();
         let identity = self.identity.clone();
-        let personal = self.personal.then_some(PersonalInfo {});
+        let personal = self.personal.is_some().then_some(PersonalInfo {});
         tokio::task::spawn_blocking(move || {
             let mut info =
                 crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
@@ -161,7 +184,12 @@ impl Node {
 
     /// Kills every running command, for a normal exit.
     pub async fn shutdown(&self) {
-        self.exec.shutdown().await;
+        if let Some(gate) = &self.personal {
+            gate.close();
+            self.stop_work();
+        } else {
+            self.exec.shutdown().await;
+        }
     }
 
     /// What an operation runs under, and as whom. `what` names it in the log line every system
@@ -174,7 +202,7 @@ impl Node {
         };
         match access {
             Access::Raw {} => Ok(workload(Confinement::Raw)),
-            Access::System {} if self.personal => Err(Error::new(
+            Access::System {} if self.personal.is_some() => Err(Error::new(
                 ErrorKind::PermissionDenied,
                 "system access is not available on a personal node",
             )),
@@ -282,7 +310,7 @@ impl Node {
     }
 
     async fn update(&self, update: NodeUpdate) -> Result<()> {
-        if self.personal {
+        if self.personal.is_some() {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
                 "a personal node stores no credential: its endpoint and connect tokens come from \
@@ -365,15 +393,29 @@ fn open_sockets_to_sandbox(proxy: &CommandProxy) -> Result<()> {
 /// drops one it cannot parse, and `proxy.request`, which only the node sends. Any other kind,
 /// including an event the node does not know, is `unknown_kind` (api.md, Errors).
 pub async fn dispatch(node: &Node, kind: &str, body: Value) -> Option<Result<Value>> {
+    dispatch_received(node, kind, body, node.grant()).await
+}
+
+/// The driver snapshots the grant before queuing a message in its lane. A message queued
+/// while locked, or under a previous grant, cannot use a later approval.
+pub(crate) async fn dispatch_received(
+    node: &Node,
+    kind: &str,
+    body: Value,
+    grant: Option<Grant>,
+) -> Option<Result<Value>> {
+    if !TcpMessage::KINDS.contains(&kind) && !ProxyMessage::KINDS.contains(&kind) {
+        return Some(command(node, kind, body, grant).await);
+    }
+    if node.personal.is_some() && !grant.is_some_and(|g| g.valid()) {
+        return None;
+    }
     if TcpMessage::KINDS.contains(&kind) {
         match TcpMessage::parse(kind, body) {
             Ok(message) => node.tunnels.on_event(message),
             Err(err) => tracing::warn!("dropped a malformed {kind}: {err}"),
         }
         return None;
-    }
-    if !ProxyMessage::KINDS.contains(&kind) {
-        return Some(command(node, kind, body).await);
     }
     match ProxyMessage::parse(kind, body) {
         Ok(ProxyMessage::Request(_)) => {
@@ -385,15 +427,80 @@ pub async fn dispatch(node: &Node, kind: &str, body: Value) -> Option<Result<Val
     None
 }
 
-async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
+async fn command(node: &Node, kind: &str, body: Value, grant: Option<Grant>) -> Result<Value> {
     let kind = CommandKind::from_name(kind).ok_or_else(|| {
         Error::new(
             ErrorKind::UnknownKind,
             format!("unknown message kind `{kind}`"),
         )
     })?;
-    let params = body;
+    if let Some(gate) = &node.personal {
+        match kind {
+            CommandKind::PersonalAccess => {
+                if !matches!(&body, Value::Map(fields) if fields.iter().all(|(_, v)| matches!(v, Value::Bool(_))))
+                {
+                    return Err(Error::invalid_params(
+                        "personal.access needs request and privateTask booleans",
+                    ));
+                }
+                let params: PersonalAccessParams = parse(body)?;
+                return to_value(gate.query(params, || node.stop_work()));
+            }
+            CommandKind::NodeInfo
+            | CommandKind::NodeMonitor
+            | CommandKind::ExecList
+            | CommandKind::ExecKill
+            | CommandKind::WatchStop => {}
+            CommandKind::NodeUpdate | CommandKind::NodeUpgrade => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "a personal node stores no credential: its endpoint and connect tokens come from the app",
+                ));
+            }
+            _ => {
+                let grant = grant.ok_or_else(denied)?;
+                grant.check()?;
+                let private_task = private_task(&body)?;
+                if grant.scope == PersonalScope::Private && !private_task {
+                    return Err(denied());
+                }
+                let result = tokio::select! {
+                    biased;
+                    () = grant.revoked() => return Err(denied()),
+                    result = perform(node, kind, body, Some(&grant)) => result,
+                };
+                grant.check()?;
+                return result;
+            }
+        }
+    }
+    perform(node, kind, body, None).await
+}
+
+/// Read the original CBOR map, where duplicate keys are still visible. Never treat absent
+/// context, a string, or a nested flag as a task classification, even for `anywhere`.
+fn private_task(body: &Value) -> Result<bool> {
+    let fields = body.as_map().ok_or_else(denied)?;
+    let mut task = fields
+        .iter()
+        .filter(|(key, _)| key.as_text() == Some("privateTask"));
+    match (task.next(), task.next()) {
+        (Some((_, Value::Bool(private))), None) => Ok(*private),
+        _ => Err(denied()),
+    }
+}
+
+async fn perform(
+    node: &Node,
+    kind: CommandKind,
+    params: Value,
+    grant: Option<&Grant>,
+) -> Result<Value> {
     match kind {
+        CommandKind::PersonalAccess => Err(Error::new(
+            ErrorKind::UnknownKind,
+            "unknown message kind `personal.access`",
+        )),
         CommandKind::NodeInfo => {
             let Empty {} = parse(params)?;
             to_value(node.info().await?)
@@ -425,7 +532,11 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             let proxy = node
                 .command_proxy(&params.exec_id, params.proxy.take(), &mut confinement)
                 .await?;
-            to_value(node.exec.start(params, confinement, proxy, user).await?)
+            to_value(
+                node.exec
+                    .start_guarded(params, confinement, proxy, user, grant.cloned())
+                    .await?,
+            )
         }
         CommandKind::ExecWrite => {
             node.exec.write(parse::<ExecWriteParams>(params)?).await?;
@@ -481,7 +592,9 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
             let Work {
                 confinement, user, ..
             } = node.confine(access, what).await?;
-            node.watch.start(params, confinement, user).await?;
+            node.watch
+                .start_guarded(params, confinement, user, grant)
+                .await?;
             to_value(Empty {})
         }
         CommandKind::TcpOpen => {
@@ -493,7 +606,7 @@ async fn command(node: &Node, kind: &str, body: Value) -> Result<Value> {
                 } => node.exec.tunnel_route(exec_id)?,
                 _ => TunnelRoute::Loopback,
             };
-            node.tunnels.open(params, route).await?;
+            node.tunnels.open_guarded(params, route, grant).await?;
             to_value(Empty {})
         }
         CommandKind::WatchStop => {

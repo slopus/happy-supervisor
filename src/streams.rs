@@ -443,6 +443,15 @@ impl Streams {
         }
     }
 
+    /// The session stays open, so the peer must learn that the streams closed.
+    pub(crate) fn reset_all(&self, reason: &str) {
+        let mut table = self.table.lock().unwrap();
+        let ids: Vec<_> = table.streams.keys().copied().collect();
+        for id in ids {
+            self.reset_locked(&mut table, id, reason);
+        }
+    }
+
     /// The session is gone and with it every stream. Nothing is sent: the control plane
     /// forgot them too.
     pub(crate) fn session_lost(&self) {

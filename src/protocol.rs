@@ -307,6 +307,7 @@ fn tagged(kind: &str, body: Value) -> Value {
 /// The commands the node serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandKind {
+    PersonalAccess,
     NodeInfo,
     NodeMonitor,
     NodeUpdate,
@@ -330,7 +331,8 @@ pub enum CommandKind {
 }
 
 impl CommandKind {
-    pub const ALL: [CommandKind; 20] = [
+    pub const ALL: [CommandKind; 21] = [
+        CommandKind::PersonalAccess,
         CommandKind::NodeInfo,
         CommandKind::NodeMonitor,
         CommandKind::NodeUpdate,
@@ -355,6 +357,7 @@ impl CommandKind {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            CommandKind::PersonalAccess => "personal.access",
             CommandKind::NodeInfo => "node.info",
             CommandKind::NodeMonitor => "node.monitor",
             CommandKind::NodeUpdate => "node.update",
@@ -386,6 +389,46 @@ impl CommandKind {
 /// `{}` as params or result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
+
+/// On a personal link the control plane may ask, but only the app may decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersonalAccessParams {
+    pub request: bool,
+    pub private_task: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersonalScope {
+    Private,
+    Anywhere,
+}
+
+/// `personal.access` result. Timestamps are UTC epoch milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PersonalAccessResult {
+    Required {},
+    Pending {
+        request_id: String,
+        expires_at: u64,
+    },
+    Approved {
+        scope: PersonalScope,
+        #[serde(deserialize_with = "Option::deserialize")]
+        expires_at: Option<u64>,
+    },
+    Denied {},
+    Declined {},
+    TimedOut {},
+    Expired {},
+}
 
 // ---------------------------------------------------------------------------------------------
 // Joining (api.md, Joining and credentials)
@@ -2345,6 +2388,11 @@ mod tests {
         "rules",
         // NodeInfo `personal`
         "personal",
+        "privateTask",
+        "request",
+        "requestId",
+        "scope",
+        "expiresAt",
     ];
 
     /// Parses the CBOR that `literal` stands for as `T`, checks that `T` encodes back to the
@@ -2439,6 +2487,30 @@ mod tests {
           "defaultEnv": { "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/me", "USER": "me", "LANG": "C.UTF-8" },
           "collectedAtMs": 1763496000000u64
         })
+    }
+
+    #[test]
+    fn personal_access_examples() {
+        round_trip::<PersonalAccessParams>(json!({"request":true,"privateTask":false}));
+        for state in ["required", "denied", "declined", "timedOut", "expired"] {
+            round_trip::<PersonalAccessResult>(json!({"state":state}));
+        }
+        round_trip::<PersonalAccessResult>(
+            json!({"state":"pending","requestId":"r1","expiresAt":1763496600000u64}),
+        );
+        round_trip::<PersonalAccessResult>(
+            json!({"state":"approved","scope":"private","expiresAt":1763524800000u64}),
+        );
+        round_trip::<PersonalAccessResult>(
+            json!({"state":"approved","scope":"anywhere","expiresAt":null}),
+        );
+        rejects::<PersonalAccessResult>(json!({"state":"approved","scope":"anywhere"}));
+        rejects::<PersonalAccessResult>(
+            json!({"state":"approved","scope":"other","expiresAt":null}),
+        );
+        rejects::<PersonalAccessParams>(
+            json!({"request":true,"privateTask":false,"decision":{"kind":"allow"}}),
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ use tokio::time::Instant;
 use crate::error::{Error, ErrorKind, Result};
 use crate::identity::Workload;
 use crate::link::Outbox;
+use crate::personal::access::Grant;
 use crate::policy::{Confinement, ResolvedPolicy};
 use crate::protocol::{
     AbsPath, Change, ChangeKind, MAX_CHANGES_PER_EVENT, MAX_WATCHES, WatchId, WatchStartParams,
@@ -99,6 +100,17 @@ impl WatchManager {
         confinement: Confinement,
         workload: Option<Arc<Workload>>,
     ) -> Result<()> {
+        self.start_guarded(params, confinement, workload, None)
+            .await
+    }
+
+    pub(crate) async fn start_guarded(
+        &self,
+        params: WatchStartParams,
+        confinement: Confinement,
+        workload: Option<Arc<Workload>>,
+        grant: Option<&Grant>,
+    ) -> Result<()> {
         let _starting = self.starting.lock().await;
         {
             let watches = lock(&self.watches);
@@ -150,6 +162,9 @@ impl WatchManager {
         // The task unregisters itself when its root goes away, so it is spawned under the lock
         // and cannot look before it is registered.
         let mut watches = lock(&self.watches);
+        if let Some(grant) = grant {
+            grant.check()?;
+        }
         let task = tokio::spawn(run(state, seen, lost, self.watches.clone(), serial));
         watches.insert(
             watch_id,
@@ -160,6 +175,11 @@ impl WatchManager {
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn stop_all(&self) {
+        let watches = std::mem::take(&mut *lock(&self.watches));
+        drop(watches);
     }
 
     pub fn stop(&self, watch_id: &WatchId) -> Result<()> {

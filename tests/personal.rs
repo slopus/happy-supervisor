@@ -134,6 +134,32 @@ impl App {
         assert_eq!(self.request(given).await, Ok(json!({})));
     }
 
+    async fn prompt(&mut self, cp: &ControlPlane, link: &str, private: bool) -> Json {
+        let pending = access(cp, true, private).await;
+        assert_eq!(pending["state"], "pending");
+        let event = self
+            .event(|e| e["event"] == "accessNeeded" && e["link"] == link)
+            .await;
+        assert_eq!(
+            event,
+            json!({"event":"accessNeeded","link":link,"requestId":pending["requestId"],
+            "privateTask":private,"expiresAt":pending["expiresAt"]})
+        );
+        event["requestId"].clone()
+    }
+
+    async fn decide(
+        &mut self,
+        link: &str,
+        request_id: &Json,
+        decision: Json,
+    ) -> Result<Json, Json> {
+        self.request(
+            json!({"op":"link.access","link":link,"requestId":request_id,"decision":decision}),
+        )
+        .await
+    }
+
     /// Closes stdin, as an app that exits does, and waits for the exit code.
     async fn close(mut self) -> Option<i32> {
         drop(self.stdin.take());
@@ -219,6 +245,16 @@ async fn call(cp: &ControlPlane, kind: &str, body: Json) -> Result<Json, Error> 
         .map(json)
 }
 
+async fn access(cp: &ControlPlane, request: bool, private: bool) -> Json {
+    // testkit::json omits nulls, but unlimited approval needs an explicit expiresAt: null.
+    let body = cbor(json!({"request":request,"privateTask":private}));
+    let result = tokio::time::timeout(WAIT, cp.command("personal.access", body))
+        .await
+        .unwrap()
+        .unwrap();
+    happy_supervisor::wire::from_value(result).unwrap()
+}
+
 async fn exec_ids(cp: &ControlPlane) -> Vec<String> {
     let listed = call(cp, "exec.list", json!({})).await.unwrap();
     listed["execs"]
@@ -249,7 +285,7 @@ async fn one_process_serves_two_control_planes_apart() {
     let installation_id = std::fs::read_to_string(private(&state).join("installation-id")).unwrap();
     assert_eq!(
         ready,
-        json!({ "event": "ready", "version": happy_supervisor::VERSION, "installationId": installation_id, "links": [] })
+        json!({ "event": "ready", "accessProtocol": 1, "version": happy_supervisor::VERSION, "installationId": installation_id, "links": [] })
     );
 
     // Each link is a node of its own, with the process's one installation ID, and joins nothing.
@@ -277,10 +313,25 @@ async fn one_process_serves_two_control_planes_apart() {
         json!({})
     );
 
+    // A decision is valid for exactly one pending link, even inside a shared process.
+    let ask_a = app.prompt(&a, "https://a.example", true).await;
+    let ask_b = app.prompt(&b, "b", false).await;
+    let allow = json!({"kind":"allow","scope":"private","expiresAt":null});
+    assert!(app.decide("b", &ask_a, allow.clone()).await.is_err());
+    app.decide("https://a.example", &ask_a, allow.clone())
+        .await
+        .unwrap();
+    assert_eq!(access(&b, false, false).await["state"], "pending");
+    assert_eq!(
+        access(&a, false, true).await,
+        json!({"state":"approved","scope":"private","expiresAt":null})
+    );
+    app.decide("b", &ask_b, allow).await.unwrap();
+
     // A link's processes are its own.
     let pid_file = dir.path().join("pid");
     let script = format!("echo $$ > {}; exec sleep 60", pid_file.display());
-    let sleep = json!({ "execId": "long", "argv": ["/bin/sh", "-c", script], "cwd": "/",
+    let sleep = json!({ "privateTask": true, "execId": "long", "argv": ["/bin/sh", "-c", script], "cwd": "/",
         "env": { "PATH": "/usr/bin:/bin" }, "access": { "mode": "raw" } });
     call(&a, "exec.start", sleep).await.unwrap();
     assert_eq!(exec_ids(&a).await, ["long"]);
@@ -296,7 +347,7 @@ async fn one_process_serves_two_control_planes_apart() {
     let err = call(
         &b,
         "exec.start",
-        json!({ "execId": "sys", "argv": ["/bin/true"], "cwd": "/",
+        json!({ "privateTask": true, "execId": "sys", "argv": ["/bin/true"], "cwd": "/",
             "env": {}, "access": { "mode": "system" } }),
     )
     .await
@@ -336,7 +387,7 @@ async fn one_process_serves_two_control_planes_apart() {
     let read = call(
         &a,
         "fs.read",
-        json!({ "path": b_settings, "access": everything }),
+        json!({ "privateTask": true, "path": b_settings, "access": everything }),
     )
     .await;
     let sandboxed =
@@ -357,7 +408,7 @@ async fn one_process_serves_two_control_planes_apart() {
     let auth = call(
         &a,
         "fs.read",
-        json!({ "path": home.join(".codex/auth.json"), "access": { "mode": "raw" } }),
+        json!({ "privateTask": true, "path": home.join(".codex/auth.json"), "access": { "mode": "raw" } }),
     )
     .await
     .unwrap();
@@ -365,7 +416,7 @@ async fn one_process_serves_two_control_planes_apart() {
         auth["data"],
         json!("h'7b224f50454e41495f4150495f4b4559223a22736b2d636f646578227d'")
     );
-    let shell = json!({ "execId": "env", "argv": ["/bin/sh", "-c", "printf '\\0HAPPY_ENV\\0'; env -0"],
+    let shell = json!({ "privateTask": true, "execId": "env", "argv": ["/bin/sh", "-c", "printf '\\0HAPPY_ENV\\0'; env -0"],
         "cwd": "/", "env": { "PATH": "/usr/bin:/bin", "OPENAI_API_KEY": "sk-shell" },
         "access": { "mode": "raw" } });
     call(&a, "exec.start", shell).await.unwrap();
@@ -380,9 +431,13 @@ async fn one_process_serves_two_control_planes_apart() {
         }
     };
     assert_eq!(exited.exit, ExitStatus::Exited { code: 0 });
-    let log = call(&a, "exec.log", json!({ "execId": "env" }))
-        .await
-        .unwrap();
+    let log = call(
+        &a,
+        "exec.log",
+        json!({ "privateTask": true, "execId": "env" }),
+    )
+    .await
+    .unwrap();
     let hex = log["data"].as_str().unwrap();
     let marker_and_key = "0048415050595f454e56004f50454e41495f4150495f4b45593d736b2d7368656c6c00";
     assert!(hex.contains(marker_and_key), "{hex}");
@@ -468,6 +523,16 @@ async fn one_process_serves_two_control_planes_apart() {
     assert_eq!(ready["links"][0]["state"], json!("connecting"));
     app.answer("b", b.issue_connect_token()).await;
     app.state("b", "connected").await;
+    assert_eq!(access(&b, false, false).await, json!({"state":"required"}));
+    assert!(
+        app.decide(
+            "b",
+            &ask_b,
+            json!({"kind":"allow","scope":"anywhere","expiresAt":null})
+        )
+        .await
+        .is_err()
+    );
     tokens.append(&mut app.tokens);
     nothing_secret_in(&state, &tokens);
     assert_eq!(app.close().await, Some(0));

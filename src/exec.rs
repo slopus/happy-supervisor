@@ -21,6 +21,7 @@ use self::log::{FileLog, Log, MemoryLog, SpilledLog};
 use crate::error::{Error, ErrorKind, Result};
 use crate::identity::Workload;
 use crate::link::Outbox;
+use crate::personal::access::Grant;
 use crate::policy::{Confinement, Network, ResolvedPolicy};
 use crate::process::{self, Tree};
 use crate::protocol::{
@@ -171,8 +172,19 @@ impl Io {
 /// (`sandbox::Plan::cgroup`), so bubblewrap and the helper do not count.
 #[derive(Clone, Copy)]
 struct Bounds<'a> {
+    grant: Option<&'a Grant>,
     limits: &'a Limits,
     cgroup: Option<&'a process::Cgroup>,
+}
+
+/// Owned by the launch thread, which outlives cancellation of the caller.
+struct Launch {
+    home: LogHome,
+    confinement: Confinement,
+    proxy: Option<CommandProxy>,
+    user: Option<Arc<Workload>>,
+    runtime: tokio::runtime::Handle,
+    grant: Option<Grant>,
 }
 
 /// A spawned child before it is registered.
@@ -212,6 +224,18 @@ impl ExecManager {
         proxy: Option<CommandProxy>,
         user: Option<Arc<Workload>>,
     ) -> Result<ExecStartResult> {
+        self.start_guarded(params, confinement, proxy, user, None)
+            .await
+    }
+
+    pub(crate) async fn start_guarded(
+        &self,
+        params: ExecStartParams,
+        confinement: Confinement,
+        proxy: Option<CommandProxy>,
+        user: Option<Arc<Workload>>,
+        grant: Option<Grant>,
+    ) -> Result<ExecStartResult> {
         let exec_id = params.exec_id.clone();
         let memory_reserved = match params.log {
             LogSpec::Memory { .. } => params.log.limit_bytes(),
@@ -233,11 +257,14 @@ impl ExecManager {
                 let exec_id = exec_id.clone();
                 move || match inner.launch(
                     params,
-                    home,
-                    &confinement,
-                    proxy,
-                    user.as_deref(),
-                    &runtime,
+                    Launch {
+                        home,
+                        confinement,
+                        proxy,
+                        user,
+                        runtime,
+                        grant,
+                    },
                 ) {
                     Ok((pid, waiter, child)) => {
                         let _ = sent.send(Ok(ExecStartResult { exec_id, pid }));
@@ -408,6 +435,10 @@ impl ExecManager {
 
     /// Kills every running command. Called when the supervisor exits normally.
     pub async fn shutdown(&self) {
+        self.kill_all();
+    }
+
+    pub(crate) fn kill_all(&self) {
         let table = lock(&self.inner.table);
         for entry in table.execs.values() {
             if let Phase::Running(running) = &entry.phase
@@ -519,12 +550,21 @@ impl Inner {
     fn launch(
         self: &Arc<Self>,
         params: ExecStartParams,
-        home: LogHome,
-        confinement: &Confinement,
-        proxy: Option<CommandProxy>,
-        workload: Option<&Workload>,
-        runtime: &tokio::runtime::Handle,
+        launch: Launch,
     ) -> Result<(u32, Waiter, Child)> {
+        let Launch {
+            home,
+            confinement,
+            proxy,
+            user,
+            runtime,
+            grant,
+        } = launch;
+        let confinement = &confinement;
+        let workload = user.as_deref();
+        if let Some(grant) = &grant {
+            grant.check()?;
+        }
         let ExecStartParams {
             exec_id,
             argv,
@@ -560,6 +600,7 @@ impl Inner {
         let log = open_log(&log, home, confinement, workload)?;
         let cgroup = process::Cgroup::create(&limits)?;
         let bounds = Bounds {
+            grant: grant.as_ref(),
             limits: &limits,
             cgroup: cgroup.as_ref(),
         };
@@ -658,6 +699,16 @@ impl Inner {
         let pid = child.id();
         let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let mut table = lock(&self.table);
+        // Expiry invalidates the grant before taking this same lock to kill registered
+        // processes. Either it sees the new child or we must reap it here.
+        if let Some(grant) = grant
+            && let Err(err) = grant.check()
+        {
+            drop(table);
+            let _ = tree.signal(KillSignal::Kill);
+            let _ = child.wait();
+            return Err(err);
+        }
         let waiter = Waiter {
             inner: self.clone(),
             exec_id: exec_id.clone(),
@@ -1057,6 +1108,9 @@ fn spawn_raw(
         pty.give_to(workload)?;
     }
     crate::identity::run_as(&mut command, workload, Some(cwd.as_path()))?;
+    if let Some(grant) = bounds.grant {
+        grant.check()?;
+    }
     let child = command.spawn().map_err(|err| {
         let message = format!("cannot run {}: {err}", program.display());
         Error::new(Error::from(err).kind, message)
@@ -1119,6 +1173,9 @@ fn spawn_sandboxed(
     };
     let prepared = crate::sandbox::prepare(&plan, &job)?;
     let frame = crate::helper::encode_job(&job);
+    if let Some(grant) = bounds.grant {
+        grant.check()?;
+    }
     let spawned = spawn_helper(prepared.command, &frame, io, workload, bounds.limits)?;
     Ok((
         spawned,

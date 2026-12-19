@@ -591,3 +591,307 @@ async fn a_second_personal_supervisor_is_refused_the_folder() {
     );
     assert_eq!(first.close().await, Some(0));
 }
+
+async fn connected(root: &Path) -> (App, ControlPlane) {
+    let cp = ControlPlane::start().await.unwrap();
+    let mut app = App::start(&root.join("state"), root);
+    let ready = app.line().await;
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["accessProtocol"], 1);
+    app.request(add(&cp, "a", "n_a")).await.unwrap();
+    app.state("a", "connected").await;
+    (app, cp)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+#[ignore = "ten minutes on the real binary; the gate also has a simulated-clock test"]
+async fn unanswered_request_times_out_on_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    let before = now_ms();
+    let id = app.prompt(&cp, "a", true).await;
+    let pending = access(&cp, false, true).await;
+    let end = pending["expiresAt"].as_u64().unwrap();
+    assert!((before + 600_000..=now_ms() + 600_000).contains(&end));
+    tokio::time::sleep(Duration::from_millis(end.saturating_sub(now_ms()) + 50)).await;
+    let allow = json!({"kind":"allow","scope":"private","expiresAt":null});
+    assert!(app.decide("a", &id, allow.clone()).await.is_err());
+    assert_eq!(access(&cp, false, true).await, json!({"state":"timedOut"}));
+    let retry = app.prompt(&cp, "a", true).await;
+    assert_ne!(retry, id);
+    app.decide("a", &retry, allow).await.unwrap();
+    assert_eq!(access(&cp, false, true).await["state"], "approved");
+    assert_eq!(app.close().await, Some(0));
+}
+
+fn start(id: &str) -> Json {
+    json!({"execId":id,"argv":["/bin/sleep","60"],"cwd":"/","env":{},"access":{"mode":"raw"},"privateTask":true})
+}
+
+async fn denied(cp: &ControlPlane, kind: &str, params: Json) {
+    assert_eq!(
+        call(cp, kind, params).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied,
+        "{kind}"
+    );
+}
+
+#[tokio::test]
+async fn approval_requires_one_matching_well_formed_host_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    assert_eq!(access(&cp, false, false).await, json!({"state":"required"}));
+    assert_eq!(exec_ids(&cp).await, Vec::<String>::new());
+    for body in [
+        json!({}),
+        json!({"request":true}),
+        json!({"request":true,"privateTask":1}),
+        json!([true, true]),
+        json!({"request":true,"privateTask":true,"decision":{"kind":"allow"}}),
+    ] {
+        assert_eq!(
+            call(&cp, "personal.access", body).await.unwrap_err().kind,
+            ErrorKind::InvalidParams
+        );
+    }
+    // Check every command while locked. Missing params would be invalid_params if dispatched.
+    for kind in [
+        "exec.start",
+        "exec.write",
+        "exec.resize",
+        "exec.log",
+        "fs.stat",
+        "fs.list",
+        "fs.read",
+        "fs.write",
+        "fs.mkdir",
+        "fs.remove",
+        "fs.rename",
+        "watch.start",
+        "tcp.open",
+        "node.update",
+        "node.upgrade",
+    ] {
+        denied(&cp, kind, json!({"privateTask":true})).await;
+    }
+    let mut legacy = start("legacy");
+    legacy.as_object_mut().unwrap().remove("privateTask");
+    denied(&cp, "exec.start", legacy.clone()).await;
+    denied(&cp, "exec.start", start("locked")).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = json!({"streamId":"u'0193a3b4-0000-7000-8000-000000000001'","host":"127.0.0.1","port":listener.local_addr().unwrap().port(),"privateTask":true});
+    denied(&cp, "tcp.open", port.clone()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(access(&cp, false, true).await, json!({"state":"required"}));
+    let (one, two) = tokio::join!(access(&cp, true, true), access(&cp, true, true));
+    assert_eq!(one, two);
+    let id = app.prompt(&cp, "a", true).await;
+    assert_eq!(one["requestId"], id);
+    let allow = json!({"kind":"allow","scope":"private","expiresAt":null});
+    assert_eq!(
+        call(
+            &cp,
+            "link.access",
+            json!({"link":"a","requestId":id,"decision":allow})
+        )
+        .await
+        .unwrap_err()
+        .kind,
+        ErrorKind::UnknownKind
+    );
+    for bad in [
+        json!({"kind":"allow","scope":"anywhere"}),
+        json!({"kind":"allow","expiresAt":null}),
+        json!({"kind":"allow","scope":"all","expiresAt":null}),
+        json!({"kind":"allow","scope":"anywhere","expiresAt":0}),
+        json!({"kind":"allow","scope":"anywhere","expiresAt":-1}),
+        json!({"kind":"allow","scope":"anywhere","expiresAt":"never"}),
+        json!({"kind":"allow","scope":"anywhere","expiresAt":null,"unexpected":true}),
+        json!({"kind":"later","scope":"private"}),
+        json!({"kind":"deny","expiresAt":null}),
+    ] {
+        assert_eq!(
+            app.decide("a", &id, bad).await.unwrap_err()["kind"],
+            "invalid_params"
+        );
+    }
+    // Use raw lines here. JSON maps would erase duplicate keys before transmission.
+    let valid = format!(
+        r#"{{"id":77,"op":"link.access","link":"a","requestId":{id},"decision":{{"kind":"allow","scope":"private","expiresAt":null}}}}"#
+    );
+    for (key, value) in [
+        ("id", "12"),
+        ("op", r#""link.remove""#),
+        ("link", r#""b""#),
+        ("requestId", r#""other""#),
+        ("decision", r#"{"kind":"deny"}"#),
+        ("kind", r#""deny""#),
+        ("scope", r#""anywhere""#),
+        ("expiresAt", "1"),
+    ] {
+        let line = valid.replace(
+            &format!(r#""{key}":"#),
+            &format!(r#""{key}":{value},"{key}":"#),
+        );
+        app.write(&line).await;
+        let reply = app.line().await;
+        assert_eq!(reply["error"]["kind"], "invalid_params", "{key}: {reply}");
+    }
+    assert_eq!(access(&cp, false, true).await, one);
+    denied(&cp, "exec.start", start("pending")).await;
+    app.decide("a", &id, json!({"kind":"later"})).await.unwrap();
+    assert_eq!(access(&cp, false, true).await, json!({"state":"declined"}));
+    let next = app.prompt(&cp, "a", false).await;
+    assert_ne!(id, next);
+    assert!(app.decide("a", &id, allow.clone()).await.is_err());
+    app.decide("a", &next, allow.clone()).await.unwrap();
+    assert!(
+        app.decide("a", &next, json!({"kind":"deny"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        access(&cp, true, false).await,
+        json!({"state":"approved","scope":"private","expiresAt":null})
+    );
+    denied(&cp, "exec.start", legacy).await;
+    for invalid in [
+        json!(false),
+        json!("true"),
+        json!(1),
+        Json::Null,
+        json!({"privateTask":true}),
+    ] {
+        let mut work = start("invalid");
+        work["privateTask"] = invalid;
+        denied(&cp, "exec.start", work).await;
+    }
+    let mut shared_port = port;
+    shared_port["privateTask"] = json!(false);
+    denied(&cp, "tcp.open", shared_port).await;
+    let mut duplicate = cbor(start("duplicate"));
+    duplicate
+        .as_map_mut()
+        .unwrap()
+        .push((cbor(json!("privateTask")), cbor(json!(true))));
+    assert_eq!(
+        cp.command("exec.start", duplicate).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    assert!(exec_ids(&cp).await.is_empty());
+    call(&cp, "exec.start", start("private")).await.unwrap();
+    assert_eq!(exec_ids(&cp).await, ["private"]);
+    assert_eq!(app.close().await, Some(0));
+}
+
+#[tokio::test]
+async fn permanent_denial_suppresses_future_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    let id = app.prompt(&cp, "a", false).await;
+    app.decide("a", &id, json!({"kind":"deny"})).await.unwrap();
+    assert_eq!(access(&cp, true, true).await, json!({"state":"denied"}));
+    assert_eq!(access(&cp, false, false).await, json!({"state":"denied"}));
+    assert!(
+        app.decide(
+            "a",
+            &id,
+            json!({"kind":"allow","scope":"anywhere","expiresAt":null})
+        )
+        .await
+        .is_err()
+    );
+    denied(&cp, "exec.start", start("denied")).await;
+    assert!(!app.events.iter().any(|e| e["event"] == "accessNeeded"));
+    assert_eq!(app.close().await, Some(0));
+}
+
+#[tokio::test]
+async fn expiry_stops_live_commands_ports_and_watches_then_allows_a_new_grant() {
+    use tokio::io::AsyncReadExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    let id = app.prompt(&cp, "a", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let end = now_ms() + 2_000;
+    app.decide(
+        "a",
+        &id,
+        json!({"kind":"allow","scope":"anywhere","expiresAt":end}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        access(&cp, false, false).await,
+        json!({"state":"approved","scope":"anywhere","expiresAt":end})
+    );
+    let mut work = start("running");
+    work["privateTask"] = json!(false);
+    let pid = call(&cp, "exec.start", work).await.unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    let watch = json!({"watchId":"changes","path":dir.path(),"access":{"mode":"raw"},"recursive":false,"privateTask":false});
+    call(&cp, "watch.start", watch.clone()).await.unwrap();
+    let port = json!({"streamId":"u'0193a3b4-0000-7000-8000-000000000002'","host":"127.0.0.1","port":listener.local_addr().unwrap().port(),"privateTask":false});
+    call(&cp, "tcp.open", port.clone()).await.unwrap();
+    let (mut peer, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Observe shutdown locally before the next control-plane command. Cleanup cannot wait for a poll.
+    let closed = tokio::time::timeout(Duration::from_secs(6), peer.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        closed.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    ));
+    assert!(now_ms() >= end);
+    let gone = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !gone() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("process killed and reaped");
+    assert_eq!(access(&cp, false, false).await, json!({"state":"expired"}));
+    assert_eq!(
+        call(&cp, "watch.stop", json!({"watchId":"changes"}))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+    denied(&cp, "tcp.open", port.clone()).await;
+    denied(&cp, "exec.start", start("expired")).await;
+    let retry = app.prompt(&cp, "a", false).await;
+    assert_ne!(id, retry);
+    app.decide(
+        "a",
+        &retry,
+        json!({"kind":"allow","scope":"anywhere","expiresAt":null}),
+    )
+    .await
+    .unwrap();
+    call(&cp, "exec.start", start("retry")).await.unwrap();
+    call(&cp, "watch.start", watch).await.unwrap();
+    call(&cp, "tcp.open", port).await.unwrap();
+    let _peer = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.close().await, Some(0));
+}

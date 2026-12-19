@@ -195,3 +195,133 @@ pub(crate) fn denied() -> Error {
         "this operation requires personal access for this task",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::ManualClock;
+
+    fn query(gate: &Gate, request: bool) -> State {
+        gate.query(
+            PersonalAccessParams {
+                request,
+                private_task: true,
+            },
+            || panic!("unexpected cleanup"),
+        )
+    }
+
+    fn pending(gate: &Gate) -> String {
+        let State::Pending { request_id, .. } = query(gate, true) else {
+            panic!("a new request")
+        };
+        request_id
+    }
+
+    #[test]
+    fn timeout_is_exact_and_cannot_be_extended_by_polling_or_a_late_answer() {
+        let clock = ManualClock::new(1234);
+        let mut gate = Gate::new(|_, _, _| {});
+        gate.clock = clock.clone();
+        let id = pending(&gate);
+        clock.advance(599_999);
+        assert_eq!(
+            query(&gate, true),
+            State::Pending {
+                request_id: id.clone(),
+                expires_at: 601_234
+            }
+        );
+        clock.advance(1);
+        assert!(
+            gate.decide(
+                &id,
+                Decision::Allow {
+                    scope: PersonalScope::Anywhere,
+                    expires_at: None
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(query(&gate, false), State::TimedOut {});
+        let next = pending(&gate);
+        assert_ne!(id, next);
+        assert!(gate.decide(&id, Decision::Deny {}).is_err());
+        gate.decide(&next, Decision::Deny {}).unwrap();
+        assert_eq!(query(&gate, true), State::Denied {});
+    }
+
+    #[tokio::test]
+    async fn wall_clock_jump_invalidates_queued_work_before_cleanup_and_retry() {
+        let clock = ManualClock::new(10);
+        let mut gate = Gate::new(|_, _, _| {});
+        gate.clock = clock.clone();
+        assert!(gate.grant().is_none());
+        let id = pending(&gate);
+        gate.decide(
+            &id,
+            Decision::Allow {
+                scope: PersonalScope::Anywhere,
+                expires_at: Some(100),
+            },
+        )
+        .unwrap();
+        let old = gate.grant().unwrap();
+        assert!(old.valid());
+        clock.advance(90);
+        assert!(!old.valid());
+        assert!(gate.grant().is_none());
+        let mut stopped = false;
+        let state = gate.query(
+            PersonalAccessParams {
+                request: true,
+                private_task: false,
+            },
+            || {
+                assert!(old.changed.has_changed().unwrap());
+                stopped = true;
+            },
+        );
+        assert!(stopped);
+        let State::Pending { request_id, .. } = state else {
+            panic!("a new request")
+        };
+        gate.decide(
+            &request_id,
+            Decision::Allow {
+                scope: PersonalScope::Private,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        assert!(gate.grant().unwrap().valid());
+        tokio::time::timeout(Duration::from_secs(1), old.revoked())
+            .await
+            .unwrap();
+        assert!(!old.valid());
+        gate.close();
+        assert!(gate.grant().is_none());
+    }
+
+    #[test]
+    fn racing_decisions_have_exactly_one_winner() {
+        let gate = Gate::new(|_, _, _| {});
+        let id = pending(&gate);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| gate.decide(&id, Decision::Deny {}));
+            let second = scope.spawn(|| {
+                gate.decide(
+                    &id,
+                    Decision::Allow {
+                        scope: PersonalScope::Anywhere,
+                        expires_at: None,
+                    },
+                )
+            });
+            let denied = first.join().unwrap().is_ok();
+            let allowed = second.join().unwrap().is_ok();
+            assert_ne!(denied, allowed);
+            assert_eq!(gate.grant().is_some(), allowed);
+        });
+    }
+}

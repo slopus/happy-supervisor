@@ -706,6 +706,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_nodes_do_not_implement_personal_access() {
+        let err = call(
+            "personal.access",
+            json!({"request":true,"privateTask":true}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::new(
+                ErrorKind::UnknownKind,
+                "unknown message kind `personal.access`"
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_kind() {
         assert_eq!(
             call("exec.nope", json!({})).await,

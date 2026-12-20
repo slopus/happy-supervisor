@@ -15,6 +15,8 @@ const SYSTEM: &str = "system";
 /// Personal mode's links, under `private/` and `public/` (personal.md, State directory).
 const LINKS: &str = "links";
 const LINK_SETTINGS: &str = "link.json";
+/// A personal link's approvals (personal.md, Approval).
+const LINK_ACCESS: &str = "access.json";
 /// A link's directory while `link.add` joins, renamed into place once it has joined.
 const STAGING: &str = ".staging-";
 
@@ -391,6 +393,28 @@ impl StateDir {
         let path = dir.join(LINK_SETTINGS);
         let json = serde_json::to_vec_pretty(settings).expect("link settings serialize");
         let temp = write_temp(&dir, &json, 0o600)?;
+        if let Err(err) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(io_error(&path, err));
+        }
+        sync_dir(&dir)
+    }
+
+    /// `access.json` of this link, or `None` when nothing was approved.
+    pub(crate) fn link_access(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.private_dir().join(LINK_ACCESS);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_error(&path, err)),
+        }
+    }
+
+    /// Replaces `access.json` of this link atomically and durably, owner-only.
+    pub(crate) fn store_link_access(&self, json: &[u8]) -> Result<()> {
+        let dir = self.private_dir();
+        let path = dir.join(LINK_ACCESS);
+        let temp = write_temp(&dir, json, 0o600)?;
         if let Err(err) = std::fs::rename(&temp, &path) {
             let _ = std::fs::remove_file(&temp);
             return Err(io_error(&path, err));

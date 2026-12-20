@@ -310,7 +310,7 @@ async fn one_process_serves_two_control_planes_apart() {
     assert_eq!(ready.info.name, "laptop for https://a.example");
     assert_eq!(
         serde_json::to_value(ready.info.personal).unwrap(),
-        json!({})
+        json!({"tasks": true})
     );
 
     // A decision is valid for exactly one pending link, even inside a shared process.
@@ -523,7 +523,11 @@ async fn one_process_serves_two_control_planes_apart() {
     assert_eq!(ready["links"][0]["state"], json!("connecting"));
     app.answer("b", b.issue_connect_token()).await;
     app.state("b", "connected").await;
-    assert_eq!(access(&b, false, false).await, json!({"state":"required"}));
+    // Approvals are kept with the link, and survive the restart.
+    assert_eq!(
+        access(&b, false, false).await,
+        json!({"state":"approved","scope":"private","expiresAt":null})
+    );
     assert!(
         app.decide(
             "b",
@@ -792,6 +796,61 @@ async fn approval_requires_one_matching_well_formed_host_decision() {
     assert!(exec_ids(&cp).await.is_empty());
     call(&cp, "exec.start", start("private")).await.unwrap();
     assert_eq!(exec_ids(&cp).await, ["private"]);
+    assert_eq!(app.close().await, Some(0));
+}
+
+async fn task_access(cp: &ControlPlane, private: bool, task: &str) -> Json {
+    let body = cbor(json!({"request":true,"privateTask":private,
+        "task":{"id":task,"name":format!("Task {task}")}}));
+    let result = tokio::time::timeout(WAIT, cp.command("personal.access", body))
+        .await
+        .unwrap()
+        .unwrap();
+    happy_supervisor::wire::from_value(result).unwrap()
+}
+
+#[tokio::test]
+async fn a_task_approval_covers_that_task_and_others_ask_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, cp) = connected(dir.path()).await;
+    let pending = task_access(&cp, false, "a").await;
+    let event = app
+        .event(|e| e["event"] == "accessNeeded" && e["link"] == "a")
+        .await;
+    assert_eq!(
+        event,
+        json!({"event":"accessNeeded","link":"a","requestId":pending["requestId"],
+        "privateTask":false,"task":{"id":"a","name":"Task a"},"expiresAt":pending["expiresAt"]})
+    );
+    app.decide(
+        "a",
+        &event["requestId"],
+        json!({"kind":"allow","scope":"task","expiresAt":null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        task_access(&cp, false, "a").await,
+        json!({"state":"approved","scope":"task","expiresAt":null})
+    );
+    let mut work = start("task-a");
+    work["privateTask"] = json!(false);
+    work["taskId"] = json!("a");
+    call(&cp, "exec.start", work.clone()).await.unwrap();
+    work["execId"] = json!("task-b");
+    work["taskId"] = json!("b");
+    denied(&cp, "exec.start", work.clone()).await;
+    work["taskId"] = json!(1);
+    denied(&cp, "exec.start", work).await;
+    assert_eq!(task_access(&cp, false, "b").await["state"], "pending");
+    // Forgetting approvals refuses the task again.
+    app.request(json!({"op":"link.revoke","link":"a"}))
+        .await
+        .unwrap();
+    let mut again = start("again");
+    again["privateTask"] = json!(false);
+    again["taskId"] = json!("a");
+    denied(&cp, "exec.start", again).await;
     assert_eq!(app.close().await, Some(0));
 }
 

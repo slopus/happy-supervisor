@@ -391,18 +391,32 @@ impl CommandKind {
 pub struct Empty {}
 
 /// On a personal link the control plane may ask, but only the app may decide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersonalAccessParams {
     pub request: bool,
     pub private_task: bool,
+    /// The task the work is for, from a control plane that NodeInfo's `personal.tasks` told it
+    /// may send one. Without it the link's one approval answers, as before tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<PersonalTask>,
 }
 
+/// The task an operation on a personal link works for, as the control plane names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersonalTask {
+    pub id: String,
+    pub name: String,
+}
+
+/// What an approval covers. `task` is that one task's alone (`personal.access` with `task`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PersonalScope {
     Private,
     Anywhere,
+    Task,
 }
 
 /// `personal.access` result. Timestamps are UTC epoch milliseconds.
@@ -2088,10 +2102,15 @@ pub struct NodeInfo {
     pub personal: Option<PersonalInfo>,
 }
 
-/// NodeInfo's `personal`: this node is one link of a personal supervisor (personal.md). It has
-/// no fields yet.
+/// NodeInfo's `personal`: this node is one link of a personal supervisor (personal.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersonalInfo {}
+#[serde(rename_all = "camelCase")]
+pub struct PersonalInfo {
+    /// It takes `task` in `personal.access` and `taskId` beside `privateTask`, and approves
+    /// each task on its own (api.md, `personal.access`). Absent on older nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tasks: bool,
+}
 
 /// NodeInfo's `limits`: which `exec.start` limits this node enforces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2388,6 +2407,10 @@ mod tests {
         "rules",
         // NodeInfo `personal`
         "personal",
+        "tasks",
+        "task",
+        "taskId",
+        "id",
         "privateTask",
         "request",
         "requestId",
@@ -2492,6 +2515,14 @@ mod tests {
     #[test]
     fn personal_access_examples() {
         round_trip::<PersonalAccessParams>(json!({"request":true,"privateTask":false}));
+        round_trip::<PersonalAccessParams>(json!({"request":true,"privateTask":false,
+            "task":{"id":"t1","name":"Fix the login"}}));
+        rejects::<PersonalAccessParams>(
+            json!({"request":true,"privateTask":false,"task":{"id":"t1"}}),
+        );
+        round_trip::<PersonalAccessResult>(
+            json!({"state":"approved","scope":"task","expiresAt":null}),
+        );
         for state in ["required", "denied", "declined", "timedOut", "expired"] {
             round_trip::<PersonalAccessResult>(json!({"state":state}));
         }
@@ -2736,7 +2767,7 @@ mod tests {
         let mut json = node_info_json();
         json["personal"] = json!({});
         let info: NodeInfo = round_trip(json);
-        assert_eq!(info.personal, Some(PersonalInfo {}));
+        assert_eq!(info.personal, Some(PersonalInfo { tasks: false }));
         assert_eq!(round_trip::<NodeInfo>(node_info_json()).personal, None);
     }
 

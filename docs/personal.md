@@ -63,19 +63,23 @@ across restarts: on start it connects every stored link again, asking the app fo
 
 ### Approval
 
-A link starts locked, including when restored from disk. Registration and reconnects never prompt.
+A new link starts locked. Registration and reconnects never prompt.
 A connect token opens the link and leaves the approval state unchanged. On first use the control
 plane requests access with `personal.access` (api.md). The supervisor writes `accessNeeded` to the
 app and accepts one matching `link.access` on stdin. Only the trusted host app should own that pipe.
 The control plane can ask for access but cannot grant it over the network.
 
-The app owns any saved decision, bound to the server, connection and signed-in member. On a fresh
-`accessNeeded` it may answer with the saved choice and original deadline if still applicable. The
-supervisor never stores decisions. Approvals survive a reconnect of the same running link. Pending
-requests time out after ten minutes. A permanent denial suppresses prompts until the link ends.
+An approval covers the link (`private` or `anywhere`) or, when the request named a task, that one
+task (`task`). Another task then asks again. The supervisor keeps live approvals in the link's
+`access.json`, so they survive a restart, and forgets them on `link.revoke` or `link.remove`. The
+app owns denials and any other saved decision, bound to the server, connection and signed-in
+member. On a fresh `accessNeeded` it may answer with a saved choice and the original deadline if
+still applicable. Pending requests time out after ten minutes; one request is open at a time,
+whichever task made it. A permanent denial suppresses prompts until the link ends.
 
 Deadlines are absolute UTC epoch milliseconds. Each protected operation checks its grant, including
-when dequeued. At expiry the supervisor kills managed process groups or jobs, stops watches and
+when dequeued. A task's approval ends by itself: its next operation is refused, and what it
+started keeps running. When the link's approval expires, is denied or revoked, the supervisor kills managed process groups or jobs, stops watches and
 cancels file helpers and resets streams on this link. It rechecks wall time during a finite grant, including after waking
 from sleep. A new grant never authorizes previously queued work. This cannot undo completed writes
 or changes made independently by programs launched with the user's permissions.
@@ -164,11 +168,18 @@ alternative decisions for the same request.
 { "id": 6, "op": "link.access", "link": "a", "requestId": "r1", "decision": { "kind": "deny" } }
 ```
 
-`private` permits private tasks only, `anywhere` both private and shared tasks. `expiresAt` must
+`private` permits private tasks only, `anywhere` both private and shared tasks, `task` only the
+task the request named (refused for a request without one). `expiresAt` must
 be a future integer millisecond timestamp representable exactly as a JavaScript safe integer,
 or explicit `null` for unlimited. `later` permits another request, `deny` refuses permanently.
 Success replies `{}`. An unknown link gives `not_found`. Mismatched, expired or replayed request
 IDs, malformed or duplicate fields and unknown scopes give `invalid_params` without granting access.
+
+#### `link.revoke`
+
+`{ "link": "https://cloud.happy.engineering" }`. Forgets the link's approvals, the kept ones
+included, and stops the work running under them. The next use asks again. Replies `{}`.
+`not_found` for an unknown link.
 
 #### `link.remove`
 
@@ -201,6 +212,7 @@ An event has `event` instead of `id`:
 { "event": "link", "link": { …link… } }
 { "event": "tokenNeeded", "link": "https://cloud.happy.engineering" }
 { "event": "accessNeeded", "link": "a", "requestId": "r1", "privateTask": false, "expiresAt": 1763496600000 }
+{ "event": "accessNeeded", "link": "a", "requestId": "r2", "privateTask": false, "task": { "id": "t1", "name": "Fix the login" }, "expiresAt": 1763496600000 }
 { "event": "linkRemoved", "link": "https://cloud.happy.engineering" }
 ```
 
@@ -209,7 +221,8 @@ An event has `event` instead of `id`:
   Each stored link starts `connecting`, and asks for a token.
 * `link` comes when a link is added, and each time its state or `lastError` changes.
 * `tokenNeeded` asks for a connect token with `link.token` (Connect tokens).
-* `accessNeeded` gives the first requesting task’s context and the deadline to answer with `link.access`.
+* `accessNeeded` gives the first requesting task’s context, its `task` (ID and name) when the
+  control plane named one, and the deadline to answer with `link.access`.
 * `linkRemoved` comes when `link.remove` removed it.
 
 ## State directory
@@ -221,6 +234,7 @@ An event has `event` instead of `id`:
     installation-id
     links/<dir>/                one per link, <dir> a cuid2 the supervisor picks
       link.json                 { "link": "…", "endpoint": "wss://…", "nodeId": "n_…", "name": "…" }
+      access.json               live approvals: { "link": { "scope": …, "expiresAt": … }, "tasks": { "<task ID>": <expiresAt> } }
       net/                      isolated networking's proxy sockets (Linux)
   public/
     links/<dir>/ca-bundle.pem   the platform's roots and this process's CA certificate

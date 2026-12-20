@@ -90,6 +90,9 @@ enum Op {
     },
     #[serde(rename = "link.remove")]
     Remove { link: String },
+    /// Forgets the link's approvals (personal.md, Approval).
+    #[serde(rename = "link.revoke")]
+    Revoke { link: String },
     #[serde(rename = "link.list")]
     List {},
 }
@@ -241,14 +244,29 @@ impl Hub {
         };
         let access = {
             let (lines, link) = (self.lines.downgrade(), settings.link.clone());
-            Arc::new(Gate::new(move |request_id, private_task, expires_at| {
-                if let Some(lines) = lines.upgrade() {
-                    let _ = lines.send(json!({
-                        "event": "accessNeeded", "link": link, "requestId": request_id,
-                        "privateTask": private_task, "expiresAt": expires_at
-                    }));
-                }
-            }))
+            // Unreadable approvals approve nothing: the next use asks again.
+            let saved = state.link_access().ok().flatten();
+            let store = state.clone();
+            Arc::new(Gate::new(
+                saved.as_deref(),
+                move |asked| {
+                    if let Some(lines) = lines.upgrade() {
+                        let mut event = json!({
+                            "event": "accessNeeded", "link": link, "requestId": asked.request_id,
+                            "privateTask": asked.private_task, "expiresAt": asked.expires_at
+                        });
+                        if let Some(task) = asked.task {
+                            event["task"] = json!(task);
+                        }
+                        let _ = lines.send(event);
+                    }
+                },
+                move |bytes| {
+                    if let Err(err) = store.store_link_access(bytes) {
+                        tracing::warn!("could not keep this link's approvals: {err}");
+                    }
+                },
+            ))
         };
         let app = client::AppAuth {
             endpoint: settings.endpoint.clone(),
@@ -355,6 +373,12 @@ impl Hub {
                 let links = lock(&self.links);
                 let running = links.get(&link).ok_or_else(|| unknown(&link))?;
                 running.access.decide(&request_id, decision)?;
+                Ok(json!({}))
+            }
+            Op::Revoke { link } => {
+                let links = lock(&self.links);
+                let running = links.get(&link).ok_or_else(|| unknown(&link))?;
+                running.access.reset();
                 Ok(json!({}))
             }
             Op::Remove { link } => {

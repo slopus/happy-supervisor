@@ -14,15 +14,15 @@ use crate::exec::TunnelRoute;
 use crate::fs::{self, FsRequest};
 use crate::identity::{Identity, System, Workload};
 use crate::link::Outbox;
-use crate::personal::access::{Gate, Grant, denied};
+use crate::personal::access::{Gate, Grant, Grants, denied};
 use crate::policy::{Confinement, Network, ResolvedPolicy};
 use crate::protocol::{
     Access, CommandKind, Empty, ExecId, ExecKillParams, ExecListResult, ExecLogParams,
     ExecResizeParams, ExecStartParams, ExecSummary, ExecWriteParams, FsMkdirParams, FsPathParams,
     FsReadParams, FsRemoveParams, FsRenameParams, FsWriteParams, NodeInfo, NodeUpdate, NodeUpgrade,
-    PersonalAccessParams, PersonalInfo, PersonalScope, ProxyMessage, ProxySpec, SandboxInfo,
-    SystemMonitorSample, TcpMessage, TcpOpenParams, TcpTarget, Value, WatchId, WatchStartParams,
-    WatchStopParams, WithAccess,
+    PersonalAccessParams, PersonalInfo, ProxyMessage, ProxySpec, SandboxInfo, SystemMonitorSample,
+    TcpMessage, TcpOpenParams, TcpTarget, Value, WatchId, WatchStartParams, WatchStopParams,
+    WithAccess,
 };
 use crate::proxy::egress::{self, CommandProxy, CommandProxyConfig, ListenOn};
 use crate::proxy::{NodeCa, ProxyManager};
@@ -124,8 +124,8 @@ impl Node {
         self
     }
 
-    pub(crate) fn grant(&self) -> Option<Grant> {
-        self.personal.as_ref()?.grant()
+    pub(crate) fn grants(&self) -> Option<Grants> {
+        self.personal.as_ref()?.grants()
     }
 
     fn stop_work(&self) {
@@ -151,7 +151,10 @@ impl Node {
         let name = self.name.clone();
         let sandbox = self.sandbox.clone();
         let identity = self.identity.clone();
-        let personal = self.personal.is_some().then_some(PersonalInfo {});
+        let personal = self
+            .personal
+            .is_some()
+            .then_some(PersonalInfo { tasks: true });
         tokio::task::spawn_blocking(move || {
             let mut info =
                 crate::node_info::collect(&installation_id, name.as_deref(), &sandbox, &identity);
@@ -393,7 +396,7 @@ fn open_sockets_to_sandbox(proxy: &CommandProxy) -> Result<()> {
 /// drops one it cannot parse, and `proxy.request`, which only the node sends. Any other kind,
 /// including an event the node does not know, is `unknown_kind` (api.md, Errors).
 pub async fn dispatch(node: &Node, kind: &str, body: Value) -> Option<Result<Value>> {
-    dispatch_received(node, kind, body, node.grant()).await
+    dispatch_received(node, kind, body, node.grants()).await
 }
 
 /// The driver snapshots the grant before queuing a message in its lane. A message queued
@@ -402,12 +405,12 @@ pub(crate) async fn dispatch_received(
     node: &Node,
     kind: &str,
     body: Value,
-    grant: Option<Grant>,
+    grants: Option<Grants>,
 ) -> Option<Result<Value>> {
     if !TcpMessage::KINDS.contains(&kind) && !ProxyMessage::KINDS.contains(&kind) {
-        return Some(command(node, kind, body, grant).await);
+        return Some(command(node, kind, body, grants).await);
     }
-    if node.personal.is_some() && !grant.is_some_and(|g| g.valid()) {
+    if node.personal.is_some() && !grants.is_some_and(|g| g.any_valid()) {
         return None;
     }
     if TcpMessage::KINDS.contains(&kind) {
@@ -427,7 +430,7 @@ pub(crate) async fn dispatch_received(
     None
 }
 
-async fn command(node: &Node, kind: &str, body: Value, grant: Option<Grant>) -> Result<Value> {
+async fn command(node: &Node, kind: &str, body: Value, grants: Option<Grants>) -> Result<Value> {
     let kind = CommandKind::from_name(kind).ok_or_else(|| {
         Error::new(
             ErrorKind::UnknownKind,
@@ -437,10 +440,17 @@ async fn command(node: &Node, kind: &str, body: Value, grant: Option<Grant>) -> 
     if let Some(gate) = &node.personal {
         match kind {
             CommandKind::PersonalAccess => {
-                if !matches!(&body, Value::Map(fields) if fields.iter().all(|(_, v)| matches!(v, Value::Bool(_))))
-                {
+                // Duplicate keys collapse in serde, so refuse them on the original map.
+                let well_formed = matches!(&body, Value::Map(fields)
+                if fields.iter().all(|(key, value)| match key.as_text() {
+                    Some("task") => matches!(value, Value::Map(_)),
+                    _ => matches!(value, Value::Bool(_)),
+                }) && fields.iter().enumerate().all(|(i, (key, _))| {
+                    fields[..i].iter().all(|(earlier, _)| earlier != key)
+                }));
+                if !well_formed {
                     return Err(Error::invalid_params(
-                        "personal.access needs request and privateTask booleans",
+                        "personal.access needs request and privateTask booleans, and may name a task",
                     ));
                 }
                 let params: PersonalAccessParams = parse(body)?;
@@ -458,12 +468,12 @@ async fn command(node: &Node, kind: &str, body: Value, grant: Option<Grant>) -> 
                 ));
             }
             _ => {
-                let grant = grant.ok_or_else(denied)?;
-                grant.check()?;
                 let private_task = private_task(&body)?;
-                if grant.scope == PersonalScope::Private && !private_task {
-                    return Err(denied());
-                }
+                let task = task_id(&body)?;
+                let grant = grants
+                    .and_then(|grants| grants.for_work(private_task, task.as_deref()))
+                    .ok_or_else(denied)?;
+                grant.check()?;
                 let result = tokio::select! {
                     biased;
                     () = grant.revoked() => return Err(denied()),
@@ -486,6 +496,20 @@ fn private_task(body: &Value) -> Result<bool> {
         .filter(|(key, _)| key.as_text() == Some("privateTask"));
     match (task.next(), task.next()) {
         (Some((_, Value::Bool(private))), None) => Ok(*private),
+        _ => Err(denied()),
+    }
+}
+
+/// `taskId` beside `privateTask`, from a control plane that knows this node approves tasks.
+/// Absent is no task; repeated or not text refuses, as `privateTask` does.
+fn task_id(body: &Value) -> Result<Option<String>> {
+    let fields = body.as_map().ok_or_else(denied)?;
+    let mut task = fields
+        .iter()
+        .filter(|(key, _)| key.as_text() == Some("taskId"));
+    match (task.next(), task.next()) {
+        (None, _) => Ok(None),
+        (Some((_, Value::Text(id))), None) => Ok(Some(id.clone())),
         _ => Err(denied()),
     }
 }

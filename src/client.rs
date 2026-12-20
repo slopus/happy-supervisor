@@ -23,7 +23,7 @@ use crate::link::{
     Clock, Incoming, Lane, LostReason, NodeIdentity, Outbox, Role, Session, SystemClock, lane_of,
 };
 use crate::personal::LinkState;
-use crate::personal::access::{Gate, Grant};
+use crate::personal::access::{Gate, Grants};
 use crate::protocol::{ByeReason, MsgId, SessionId, Value};
 use crate::state::StateDir;
 use crate::ws::{DEAD_AFTER, Dialed, Event, PING_EVERY, Socket};
@@ -310,7 +310,7 @@ async fn signal() {
 }
 
 type Handler = Pin<Box<dyn Future<Output = Option<Lane>> + Send>>;
-type Received = (MsgId, String, Value, Option<Grant>);
+type Received = (MsgId, String, Value, Option<Grants>);
 
 /// Runs every received message through `dispatch` and queues the replies. Each handler is a
 /// task of its own, so handlers run in parallel and replies may come back in any order (api.md,
@@ -715,7 +715,7 @@ impl Driver {
                 false
             }
             Incoming::Message { id, kind, body } => {
-                let _ = self.handlers.send((id, kind, body, self.node.grant()));
+                let _ = self.handlers.send((id, kind, body, self.node.grants()));
                 false
             }
             Incoming::Reply { to, .. } => {

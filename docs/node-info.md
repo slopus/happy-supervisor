@@ -202,10 +202,11 @@ and name. Nothing else of the supervisor's environment is reported.
 
 ### `personal`
 
-`{}`, present only on a node in personal mode (personal.md): a supervisor an app runs as the
-signed-in user, linked to several control planes. It is absent on any other node. Its work runs
-as that user, so raw `fs.read` and `exec.start` reach the user's own files and programs. Newer
-than the key registry, so it travels as text.
+`{ "tasks": true }`, present only on a node in personal mode (personal.md): a supervisor an app
+runs as the signed-in user, linked to several control planes. It is absent on any other node. Its
+work runs as that user, so raw `fs.read` and `exec.start` reach the user's own files and
+programs. Newer than the key registry, so it travels as text. `tasks` says the node approves each
+task on its own (api.md, `personal.access`); older personal nodes send `{}`.
 
 ### `collectedAtMs`
 

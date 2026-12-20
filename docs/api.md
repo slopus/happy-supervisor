@@ -614,10 +614,13 @@ sandboxing replies to sandboxed commands with `sandbox_unavailable`. It never fa
 
 Only personal nodes implement this command. Service nodes and older binaries reply `unknown_kind`.
 On a personal node, a control plane that cannot confirm approval must refuse the operation.
-Params are two required booleans. The command and new fields travel as text (Key registry).
+Params are two required booleans and, from a control plane that NodeInfo's `personal.tasks`
+told it may, the `task` the work is for. The command and new fields travel as text (Key
+registry).
 
 ```json
 { "request": true, "privateTask": false }
+{ "request": true, "privateTask": false, "task": { "id": "t1", "name": "Fix the login" } }
 ```
 
 The result is one of these shapes. Times are UTC epoch milliseconds.
@@ -627,6 +630,7 @@ The result is one of these shapes. Times are UTC epoch milliseconds.
 { "state": "pending", "requestId": "r1", "expiresAt": 1763496600000 }
 { "state": "approved", "scope": "private", "expiresAt": 1763524800000 }
 { "state": "approved", "scope": "anywhere", "expiresAt": null }
+{ "state": "approved", "scope": "task", "expiresAt": null }
 { "state": "denied" }
 { "state": "declined" }
 { "state": "timedOut" }
@@ -637,13 +641,16 @@ The result is one of these shapes. Times are UTC epoch milliseconds.
 It starts a ten-minute request from `required`, `declined` (not now), `timedOut` or `expired`,
 notifies the app once and returns immediately. Concurrent requests share the first pending ID
 and deadline. `denied` is permanent. A live approval is returned unchanged even when its scope
-excludes this task. Only the app can answer, over the private control channel (personal.md).
+excludes this task. With `task`, a link approval that covers it answers (`anywhere`, or `private`
+for a private task), else that task's own: a task without one starts a request of its own, and
+the app may approve just that task (`scope: "task"`). Only the app can answer, over the private control channel (personal.md).
 An explicit `null` expiry means unlimited. Each supervisor start and each new link starts locked.
 
 The trusted control plane classifies each task and adds **one top-level `privateTask` boolean**
 to the normal params of `exec.start`, `exec.write`, `exec.resize`, `exec.log`, every `fs.*`,
-`watch.start` and `tcp.open` on personal links. The node independently checks the grant on each
-operation. `private` requires `true`, and `anywhere` accepts either boolean. Missing, repeated or
+`watch.start` and `tcp.open` on personal links, and, to a node with `personal.tasks`, one
+top-level `taskId` string. The node independently checks the grant on each operation. `private`
+requires `true`, `anywhere` accepts either boolean, and `task` requires that `taskId`. Missing, repeated or
 malformed context, missing approval or a scope mismatch gives `permission_denied`. All existing
 policy checks still apply. `node.info`, `node.monitor`, `exec.list`, `exec.kill`, `watch.stop`
 and stream events keep their existing shapes and need no task flag.

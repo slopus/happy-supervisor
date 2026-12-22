@@ -114,7 +114,7 @@ pub struct Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Service {
-    /// macOS: CoreSimulator, for `xcrun simctl` and `xcodebuild test` on an iOS simulator.
+    /// macOS: CoreSimulator, for `xcrun simctl` alone. `xcodebuild test` is not covered.
     Simulators,
 }
 

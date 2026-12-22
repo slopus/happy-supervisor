@@ -171,7 +171,7 @@ Mach service, a socket): the supervisor owns that list.
 
 | Service | Platform | What it opens |
 |---|---|---|
-| `simulators` | macOS | CoreSimulator, for `xcrun simctl` and `xcodebuild test` with an iOS simulator as its `-destination`: the Mach services and the IOKit class in `src/sandbox/macos/simulators.sbpl`. |
+| `simulators` | macOS | CoreSimulator, for `xcrun simctl` only: the Mach and XPC services in `src/sandbox/macos/simulators.sbpl`. `xcodebuild test` on a simulator still needs full access. |
 
 **A service is an escape from the sandbox. Grant it only where the command could as well run
 raw.** CoreSimulator runs outside the sandbox, as the work user, and does what `simctl` asks:
@@ -184,8 +184,10 @@ they still stop accidents. The supervisor's private state directory is protected
 permissions where the node has a workload user (below), and by nothing otherwise.
 
 * It opens no path. `simctl` also writes `~/Library/Developer/CoreSimulator` and
-  `~/Library/Logs/CoreSimulator`, and `xcodebuild` its DerivedData, so the policy allows those
-  itself, and `writeTemp` for `xcrun`.
+  `~/Library/Logs/CoreSimulator`, so the policy allows those itself, and `writeTemp` for `xcrun`.
+* It does not cover `xcodebuild test`, which hangs under it: that also needs Xcode's own
+  instruments services and to send SIGKILL to processes outside the sandbox, which would let a
+  granted command kill any process of the work user.
 * A node grants only the services its NodeInfo `sandbox.services` lists (node-info.md). Any other,
   so every one on Linux and Windows, is `invalid_params`, and nothing runs. A node older
   than the field refuses it as an unknown key (api.md, Key registry), so send it only to a node

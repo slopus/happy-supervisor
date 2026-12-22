@@ -1,14 +1,14 @@
-; The `simulators` service (policy.md, Services): what `xcrun simctl` and `xcodebuild test` ask of
-; CoreSimulator. It is a way out of the sandbox: these services run outside it, as the work user.
+; The `simulators` service (policy.md, Services): what `xcrun simctl` asks of CoreSimulator. It is
+; a way out of the sandbox: these services run outside it, as the work user.
 ;
-; UNVERIFIED: a candidate list, not yet run on a Mac. Do not release it before
-; tests/sandbox_macos.rs `simulators_need_the_service` passes on one and each entry is shown to be
-; needed.
+; Each entry was shown to be needed, by removing it alone, on macOS 27.2.1 (arm64) with Xcode 27.2.
+; Screenshots and recordings need no more than these. `xcodebuild test` needs more than
+; `simctl` does, and is left out on purpose (policy.md).
 (allow mach-lookup
-  ; Creates, boots, installs on and deletes devices, for every simctl command.
+  ; Every simctl command.
   (global-name "com.apple.CoreSimulator.CoreSimulatorService")
-  ; Mounts the simulator runtimes' disk images (Xcode 15 and later).
-  (global-name "com.apple.CoreSimulator.simdiskimaged"))
-; `simctl io screenshot` reads the device's screen from an IOSurface.
-(allow iokit-open
-  (iokit-registry-entry-class "IOSurfaceRootUserClient"))
+  ; Finds the simulator runtimes, which are disk images: `create` and `boot` fail without it.
+  (global-name "com.apple.CoreSimulator.simdiskimaged")
+  ; Checks that a runtime can start: `create` fails without it, and `list` calls every device
+  ; unavailable. It is an XPC service inside CoreSimulator.framework, not a launchd one.
+  (xpc-service-name "com.apple.CoreSimulator.SimLaunchHost-arm64"))

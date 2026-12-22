@@ -1011,16 +1011,22 @@ fn simulators_need_the_service() {
 
     let runtimes: serde_json::Value =
         serde_json::from_str(&simctl(&["list", "runtimes", "available", "-j"])).unwrap();
-    let runtime = runtimes["runtimes"]
+    // An iPhone Duo has two displays, and `screenshot` does not choose between them.
+    let (runtime, kind) = runtimes["runtimes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|runtime| runtime["platform"] == "iOS")
-        .expect("an iOS runtime");
-    let kind = runtime["supportedDeviceTypes"][0]["identifier"]
-        .as_str()
-        .unwrap();
-    let runtime = runtime["identifier"].as_str().unwrap();
+        .filter(|runtime| runtime["platform"] == "iOS")
+        .flat_map(|runtime| {
+            let kinds = runtime["supportedDeviceTypes"].as_array().unwrap();
+            kinds.iter().map(move |kind| (runtime, kind))
+        })
+        .map(|(runtime, kind)| {
+            let id = |value: &serde_json::Value| value["identifier"].as_str().unwrap().to_string();
+            (id(runtime), id(kind))
+        })
+        .find(|(_, kind)| !kind.ends_with(".iPhone-Duo"))
+        .expect("an iOS runtime for a device with one display");
     let name = format!("hs-sandbox-{}", std::process::id());
     let create = format!("xcrun simctl create {name} {kind} {runtime}");
 
@@ -1045,8 +1051,18 @@ fn simulators_need_the_service() {
     assert_eq!(png[..4], *b"\x89PNG");
 
     // The command's own files and network stay as the policy has them.
-    let outside = tree.show("outside/new");
-    assert_eq!(in_sandbox(&granted, format!("echo x > {outside}")), Denied);
+    // The tree is in a temp directory, which `auto` may write, so this uses the user's cache one.
+    let cache = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_CACHE_DIR")
+        .output()
+        .unwrap();
+    let cache = String::from_utf8(cache.stdout).unwrap();
+    let outside = Path::new(cache.trim()).join(&name);
+    std::fs::write(&outside, "").expect("writable outside the sandbox");
+    std::fs::remove_file(&outside).unwrap();
+    let write = format!("echo x > {}", outside.display());
+    assert_eq!(in_sandbox(&granted, write), Denied);
+    assert!(!outside.exists());
     let key = tree.show("state/credentials.json");
     assert_eq!(in_sandbox(&granted, format!("cat {key}")), Denied);
     let listener = idle_listener();

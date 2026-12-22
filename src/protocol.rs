@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::error::Error;
 pub use crate::policy::Policy;
+use crate::policy::Service;
 pub use crate::wire::Value;
 
 /// The largest WebSocket message, after decompression (api.md, Limits).
@@ -2235,6 +2236,8 @@ pub struct SandboxInfo {
     pub baseline_read: Vec<String>,
     /// What the sandbox does not enforce here, one sentence each. Empty when unavailable.
     pub gaps: Vec<String>,
+    /// The `services` a policy may name here (policy.md, Services). Empty when unavailable.
+    pub services: Vec<Service>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2262,6 +2265,25 @@ impl SandboxInfo {
             SandboxStatus::Unavailable { reason } => Err(Error::sandbox_unavailable(reason)),
         }
     }
+
+    /// `Ok` when this node can grant every one of `services`, else the `invalid_params` to
+    /// answer.
+    pub fn require_services(&self, services: &[Service]) -> crate::Result<()> {
+        match services.iter().find(|s| !self.services.contains(s)) {
+            None => Ok(()),
+            Some(service) => Err(Error::invalid_params(format!(
+                "this node cannot grant a sandbox the service `{}`",
+                service.name()
+            ))),
+        }
+    }
+
+    /// Grants no service from now on, and drops the gaps they brought.
+    pub fn withhold_services(&mut self) {
+        for service in std::mem::take(&mut self.services) {
+            self.gaps.retain(|gap| gap != service.gap());
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2276,6 +2298,9 @@ struct SandboxInfoWire {
     baseline_read: Vec<String>,
     #[serde(default)]
     gaps: Vec<String>,
+    /// Names, so a control plane reads the report of a node newer than itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    services: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2306,6 +2331,11 @@ impl From<SandboxInfo> for SandboxInfoWire {
             version,
             baseline_read: info.baseline_read,
             gaps: info.gaps,
+            services: info
+                .services
+                .iter()
+                .map(|service| service.name().to_owned())
+                .collect(),
         }
     }
 }
@@ -2345,6 +2375,11 @@ impl TryFrom<SandboxInfoWire> for SandboxInfo {
             status,
             baseline_read: wire.baseline_read,
             gaps: wire.gaps,
+            services: wire
+                .services
+                .iter()
+                .filter_map(|name| Service::from_name(name))
+                .collect(),
         })
     }
 }
@@ -2364,6 +2399,7 @@ mod tests {
     const NOT_YET_NUMBERED: &[&str] = &[
         "beneath",
         "file",
+        "services",
         "boot",
         "bootVersion",
         "running",
@@ -2818,6 +2854,24 @@ mod tests {
             json!({ "mechanism": "windows", "available": false, "reason": "run happy-supervisor install-sandbox as an administrator", "baselineRead": [], "gaps": [] }),
         );
         assert_eq!(restricted.mechanism, Mechanism::Windows);
+        let simulators = json!({ "mechanism": "seatbelt", "available": true, "reason": null, "baselineRead": ["/usr"], "gaps": [Service::Simulators.gap(), "another"], "services": ["simulators"] });
+        let mut mac: SandboxInfo = round_trip(simulators.clone());
+        assert_eq!(mac.services, [Service::Simulators]);
+        assert_eq!(mac.require_services(&[Service::Simulators]), Ok(()));
+        // A service this side does not know is left out, not an error.
+        let mut newer = simulators;
+        newer["services"] = json!(["later", "simulators"]);
+        let newer: SandboxInfo = from_cbor(&to_cbor(&cbor(newer))).unwrap();
+        assert_eq!(newer.services, [Service::Simulators]);
+        mac.withhold_services();
+        assert_eq!((mac.services.len(), mac.gaps.len()), (0, 1));
+        assert_eq!(mac.require_services(&[]), Ok(()));
+        assert_eq!(
+            mac.require_services(&[Service::Simulators]),
+            Err(Error::invalid_params(
+                "this node cannot grant a sandbox the service `simulators`"
+            ))
+        );
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "seatbelt", "version": "1", "available": true, "reason": null, "baselineRead": [] })).contains("version is set for a mechanism other than bubblewrap"));
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "bubblewrap", "available": true, "reason": "x", "baselineRead": [] })).contains("an available sandbox has a reason"));
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "bubblewrap", "available": false, "reason": null, "baselineRead": [] })).contains("an unavailable sandbox has no reason"));

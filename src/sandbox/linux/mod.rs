@@ -561,6 +561,7 @@ pub fn probe() -> SandboxInfo {
         status,
         baseline_read: super::baseline_read(),
         gaps,
+        services: Vec::new(),
     }
 }
 
@@ -575,6 +576,7 @@ fn run_true(bwrap: &Bwrap) -> Result<()> {
         })?;
     let policy = Policy {
         write_temp: false,
+        services: Vec::new(),
         read: RuleSet {
             default: Default::Deny,
             allow: super::baseline_read()

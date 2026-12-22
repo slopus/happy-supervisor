@@ -34,7 +34,8 @@ happy-supervisor personal --state-dir <app data>/supervisor --multi-link
   works for an ordinary user: bubblewrap on Linux (unprivileged user namespaces), Seatbelt on
   macOS, and on Windows once `install-sandbox` has run. NodeInfo `sandbox` reports what this
   process can enforce, as it does for `run`. `system` access is refused (NodeInfo
-  `identity.system` is `null`). `node.update` and `node.upgrade` reply `permission_denied`: the
+  `identity.system` is `null`), and so is a policy that names `services` (policy.md; NodeInfo
+  `sandbox.services` is omitted). `node.update` and `node.upgrade` reply `permission_denied`: the
   app supplies the endpoint and tokens, and updates the binary by stopping it and starting the
   new one on the same state directory.
 * A missing sandbox never stops a link. On Linux without bubblewrap, or with user namespaces

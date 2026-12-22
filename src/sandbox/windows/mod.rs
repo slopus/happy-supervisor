@@ -72,6 +72,7 @@ pub fn probe() -> SandboxInfo {
         status,
         baseline_read: super::baseline_read(),
         gaps,
+        services: Vec::new(),
     }
 }
 

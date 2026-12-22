@@ -10,6 +10,7 @@ fn unavailable_sandbox() -> SandboxInfo {
         },
         baseline_read: vec!["/usr".to_string()],
         gaps: vec![],
+        services: vec![],
     }
 }
 

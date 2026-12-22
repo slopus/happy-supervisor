@@ -12,7 +12,9 @@ use std::process::Stdio;
 
 use happy_supervisor::ErrorKind;
 use happy_supervisor::helper::{self, Job, JobOp};
-use happy_supervisor::policy::{Default, HostRules, Network, Policy, ResolvedPolicy, RuleSet};
+use happy_supervisor::policy::{
+    Default, HostRules, Network, Policy, ResolvedPolicy, RuleSet, Service,
+};
 use happy_supervisor::protocol::{AbsPath, Argv, Mechanism, SandboxStatus};
 use happy_supervisor::sandbox::{self, Endpoint, NetPlan, Plan};
 
@@ -58,6 +60,7 @@ fn paths(list: &[&Path]) -> Vec<PathBuf> {
 fn policy() -> P {
     P(Policy {
         write_temp: false,
+        services: Vec::new(),
         read: RuleSet {
             default: Default::Deny,
             allow: sandbox::baseline_read()
@@ -177,6 +180,10 @@ fn run(policy: &P, state: &Path, proxies: Proxies, argv: &[&str]) -> Outcome {
     let (mut status_reader, status_writer) = std::io::pipe().unwrap();
     let status_fd = status_writer.as_raw_fd();
     let mut command = sandbox::prepare(&plan, &job).unwrap().command;
+    // Its arguments are `-p <profile> <helper> __sandbox`.
+    if let Some(path) = std::env::var_os("HS_PROFILE") {
+        std::fs::write(path, command.get_args().nth(1).unwrap().as_encoded_bytes()).unwrap();
+    }
     // SAFETY: install_status_fd is async-signal-safe and runs in the forked child.
     unsafe {
         command.pre_exec(move || helper::install_status_fd(status_fd));
@@ -935,5 +942,137 @@ fn probe_runs_a_sandboxed_true() {
     assert_eq!(info.mechanism, Mechanism::Seatbelt);
     assert_eq!(info.status, SandboxStatus::Available);
     assert_eq!(info.baseline_read, sandbox::baseline_read());
-    assert_eq!(info.gaps.len(), 2);
+    assert_eq!(info.gaps.len(), 3);
+    assert_eq!(info.gaps[2], Service::Simulators.gap());
+    assert_eq!(info.services, [Service::Simulators]);
+}
+
+/// Runs `xcrun simctl` with `args` outside any sandbox.
+fn simctl(args: &[&str]) -> String {
+    let output = std::process::Command::new("/usr/bin/xcrun")
+        .arg("simctl")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "simctl {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// Deletes the simulator it names, also when the test fails.
+struct Simulator(String);
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        for verb in ["shutdown", "delete"] {
+            let _ = std::process::Command::new("/usr/bin/xcrun")
+                .args(["simctl", verb, &self.0])
+                .output();
+        }
+    }
+}
+
+/// What a control plane gives an Auto command: it reads everything, writes its home, `/tmp` and
+/// the user's temp directory, and has no network.
+fn auto(home: &Path) -> P {
+    let mut policy = policy()
+        .read_default_allow()
+        .write_allow(&[home, Path::new("/private/tmp")])
+        .isolated()
+        .net(true, true);
+    policy.0.write_temp = true;
+    policy
+}
+
+/// Needs Xcode with an iOS runtime, and boots a simulator: run it on its own with
+/// `cargo test --all-features --test sandbox_macos simulators -- --ignored --nocapture`.
+/// `HS_SIMULATOR_APP` names a simulator build of an app to install.
+#[test]
+#[ignore = "boots an iOS simulator"]
+fn simulators_need_the_service() {
+    let tree = Tree::new();
+    let state = tree.path("state");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let proxies = Proxies {
+        http: "127.0.0.1:9".parse().unwrap(),
+        socks: "127.0.0.1:9".parse().unwrap(),
+    };
+    let plain = auto(&home);
+    let mut granted = plain.clone();
+    granted.0.services = vec![Service::Simulators];
+    let in_sandbox = |policy: &P, script: String| {
+        let script = sh(format!("export HOME={}; {script}", home.display()));
+        let argv: Vec<&str> = script.iter().map(String::as_str).collect();
+        run(policy, &state, proxies, &argv)
+    };
+    let must = |script: String| match in_sandbox(&granted, script.clone()) {
+        Outcome::Ok(out) => out.trim().to_string(),
+        other => panic!("{script}: {other:?}"),
+    };
+
+    let runtimes: serde_json::Value =
+        serde_json::from_str(&simctl(&["list", "runtimes", "available", "-j"])).unwrap();
+    let runtime = runtimes["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|runtime| runtime["platform"] == "iOS")
+        .expect("an iOS runtime");
+    let kind = runtime["supportedDeviceTypes"][0]["identifier"]
+        .as_str()
+        .unwrap();
+    let runtime = runtime["identifier"].as_str().unwrap();
+    let name = format!("hs-sandbox-{}", std::process::id());
+    let create = format!("xcrun simctl create {name} {kind} {runtime}");
+
+    let refused = in_sandbox(&plain, create.clone());
+    println!("without the service: {refused:?}");
+    assert!(!matches!(refused, Outcome::Ok(_)), "{refused:?}");
+    assert!(!simctl(&["list", "devices"]).contains(&name));
+
+    let device = Simulator(must(create));
+    let udid = &device.0;
+    must(format!("xcrun simctl boot {udid}"));
+    must(format!("xcrun simctl bootstatus {udid}"));
+    if let Ok(app) = std::env::var("HS_SIMULATOR_APP") {
+        must(format!("xcrun simctl install {udid} '{app}'"));
+        let id = format!("$(plutil -extract CFBundleIdentifier raw '{app}/Info.plist')");
+        must(format!("xcrun simctl launch {udid} {id}"));
+    }
+    let shot = format!("/private/tmp/{name}.png");
+    must(format!("xcrun simctl io {udid} screenshot {shot}"));
+    let png = std::fs::read(&shot).unwrap();
+    std::fs::remove_file(&shot).unwrap();
+    assert_eq!(png[..4], *b"\x89PNG");
+
+    // The command's own files and network stay as the policy has them.
+    let outside = tree.show("outside/new");
+    assert_eq!(in_sandbox(&granted, format!("echo x > {outside}")), Denied);
+    let key = tree.show("state/credentials.json");
+    assert_eq!(in_sandbox(&granted, format!("cat {key}")), Denied);
+    let listener = idle_listener();
+    let port = listener.local_addr().unwrap().port();
+    let connect = perl(TCP_CONNECT, port);
+    let connect: Vec<&str> = connect.iter().map(String::as_str).collect();
+    assert_eq!(run(&granted, &state, proxies, &connect), Denied);
+
+    must(format!("xcrun simctl shutdown {udid}"));
+    must(format!("xcrun simctl delete {udid}"));
+    assert!(!simctl(&["list", "devices"]).contains(&name));
+}
+
+/// Runs `HS_SCRIPT` under the policy in the file `HS_POLICY`, to try one by hand. `HS_PROFILE`
+/// names a file to write its Seatbelt profile to, which `sandbox-exec -f` then takes.
+#[test]
+#[ignore = "runs what HS_POLICY and HS_SCRIPT say"]
+fn by_hand() {
+    let tree = Tree::new();
+    let proxies = Proxies {
+        http: "127.0.0.1:9".parse().unwrap(),
+        socks: "127.0.0.1:9".parse().unwrap(),
+    };
+    let policy = std::fs::read(std::env::var_os("HS_POLICY").unwrap()).unwrap();
+    let policy = P(serde_json::from_slice(&policy).unwrap());
+    let script = sh(std::env::var("HS_SCRIPT").unwrap());
+    let script: Vec<&str> = script.iter().map(String::as_str).collect();
+    println!("{:#?}", run(&policy, &tree.path("state"), proxies, &script));
 }

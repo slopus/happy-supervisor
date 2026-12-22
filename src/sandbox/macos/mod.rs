@@ -14,13 +14,17 @@ use std::process::Command;
 use super::{Endpoint, NetPlan, Plan, Prepared};
 use crate::error::{Error, Result};
 use crate::helper::Job;
-use crate::policy::{Default, Network, ResolvedPolicy};
+use crate::policy::{Default, Network, ResolvedPolicy, Service};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 const BASE: &str = include_str!("base.sbpl");
 const DEVICES: &str = include_str!("devices.sbpl");
 const NETWORK_SERVICES: &str = include_str!("network.sbpl");
+const SIMULATORS: &str = include_str!("simulators.sbpl");
+
+/// The services a policy may name here (policy.md, Services).
+const SERVICES: [Service; 1] = [Service::Simulators];
 
 /// Reading a path also lets the command map it executable and run it.
 const READ_OPS: &str = "file-read* file-map-executable process-exec";
@@ -42,18 +46,27 @@ const GAPS: [&str; 2] = [
 #[cfg(target_os = "macos")]
 pub fn probe() -> crate::protocol::SandboxInfo {
     use crate::protocol::{Mechanism, SandboxInfo, SandboxStatus};
-    let (status, gaps) = match run_true() {
+    let (status, gaps, services) = match run_true() {
         Ok(()) => (
             SandboxStatus::Available,
-            GAPS.iter().map(|gap| gap.to_string()).collect(),
+            GAPS.into_iter()
+                .chain(SERVICES.map(Service::gap))
+                .map(str::to_string)
+                .collect(),
+            SERVICES.to_vec(),
         ),
-        Err(reason) => (SandboxStatus::Unavailable { reason }, Vec::new()),
+        Err(reason) => (
+            SandboxStatus::Unavailable { reason },
+            Vec::new(),
+            Vec::new(),
+        ),
     };
     SandboxInfo {
         mechanism: Mechanism::Seatbelt,
         status,
         baseline_read: super::baseline_read(),
         gaps,
+        services,
     }
 }
 
@@ -75,6 +88,7 @@ fn run_true() -> std::result::Result<(), String> {
     let io = |err: std::io::Error| err.to_string();
     let policy = Policy {
         write_temp: false,
+        services: Vec::new(),
         read: rules(Default::Deny, &["/usr/bin/true"], &[]),
         write: rules(Default::Deny, &[], &[]),
         network: Network::Host {
@@ -307,6 +321,12 @@ fn profile(policy: &ResolvedPolicy, net: Net, helper: &Path) -> Result<String> {
     out.push('\n');
     out.push_str(NETWORK_SERVICES);
     out.push('\n');
+    for service in policy.services() {
+        out.push_str(match service {
+            Service::Simulators => SIMULATORS,
+        });
+        out.push('\n');
+    }
     network(&mut out, net);
 
     out.push_str("\n; fixed denies, last so nothing above reopens them\n");
@@ -424,6 +444,7 @@ mod tests {
     fn repo_policy() -> ResolvedPolicy {
         let policy = Policy {
             write_temp: false,
+            services: Vec::new(),
             read: rules(
                 Default::Deny,
                 &["/usr", "/Users/me/repo"],
@@ -504,6 +525,34 @@ mod tests {
     }
 
     #[test]
+    fn a_service_adds_its_rules_and_changes_nothing_else() {
+        let text = |services: Vec<Service>| {
+            let policy = Policy {
+                write_temp: false,
+                services,
+                read: rules(Default::Deny, &["/usr"], &[]),
+                write: rules(Default::Deny, &[], &[]),
+                network: Network::Host {
+                    local_bind: false,
+                    unix_sockets: false,
+                },
+            };
+            let policy = ResolvedPolicy::resolve(&policy, Path::new("/Users/me/.happy")).unwrap();
+            profile(&policy, isolated(false, false), Path::new("/hs")).unwrap()
+        };
+        let plain = text(Vec::new());
+        assert!(!plain.contains("CoreSimulator"));
+        let granted = text(vec![Service::Simulators]);
+        assert_eq!(granted.replacen(&format!("{SIMULATORS}\n"), "", 1), plain);
+        // It opens services only: no path, no program and no socket.
+        for line in SIMULATORS.lines().filter(|l| !l.starts_with(';')) {
+            for op in ["file-", "process-", "network", "(default"] {
+                assert!(!line.contains(op), "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn allow_defaults_with_deny_holes() {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap();
@@ -511,6 +560,7 @@ mod tests {
         let at = |rel: &str| home.join(rel).to_str().unwrap().to_string();
         let policy = Policy {
             write_temp: false,
+            services: Vec::new(),
             read: rules(Default::Allow, &[&at(".ssh/known_hosts")], &[&at(".ssh")]),
             write: rules(Default::Allow, &[&at(".ssh/known_hosts")], &[&at(".ssh")]),
             network: Network::Host {
@@ -683,6 +733,7 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let policy = Policy {
             write_temp: false,
+            services: Vec::new(),
             read: rules(Default::Allow, &[], &[]),
             write: rules(
                 Default::Deny,

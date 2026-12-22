@@ -1,0 +1,14 @@
+; The `simulators` service (policy.md, Services): what `xcrun simctl` and `xcodebuild test` ask of
+; CoreSimulator. It is a way out of the sandbox: these services run outside it, as the work user.
+;
+; UNVERIFIED: a candidate list, not yet run on a Mac. Do not release it before
+; tests/sandbox_macos.rs `simulators_need_the_service` passes on one and each entry is shown to be
+; needed.
+(allow mach-lookup
+  ; Creates, boots, installs on and deletes devices, for every simctl command.
+  (global-name "com.apple.CoreSimulator.CoreSimulatorService")
+  ; Mounts the simulator runtimes' disk images (Xcode 15 and later).
+  (global-name "com.apple.CoreSimulator.simdiskimaged"))
+; `simctl io screenshot` reads the device's screen from an IOSurface.
+(allow iokit-open
+  (iokit-registry-entry-class "IOSurfaceRootUserClient"))

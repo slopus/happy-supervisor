@@ -591,7 +591,9 @@ Every exec, file and watch command carries `access`. It is one of three shapes:
 ```
 
 `filesystem.writeTemp: true`, optional, also makes the work user's temp directory writable
-(policy.md, `writeTemp`).
+(policy.md, `writeTemp`). `services: ["simulators"]` in the policy, optional, lets the command use
+CoreSimulator, which is an escape from the sandbox (policy.md, Services). Send it only to a node
+whose NodeInfo `sandbox.services` lists it; any other replies `invalid_params`.
 
 `raw` runs with the supervisor's full rights, or with its workload user's when it has one
 (policy.md, Workload user; NodeInfo `identity`). `sandboxed` runs confined by the policy,

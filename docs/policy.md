@@ -22,7 +22,7 @@ Seatbelt on macOS, and a restricted token with ACLs and a firewall on Windows.
 }
 ```
 
-Every field shown is required except `filesystem.writeTemp` (below). There is no implicit grant
+Every field shown is required. `filesystem.writeTemp` and `services` (both below) are optional. There is no implicit grant
 and no implicit denial except the two fixed rules in "Fixed rules".
 
 ## Filesystem
@@ -158,6 +158,41 @@ How isolated networking works (proxy.md, "Egress proxy"):
 * Hosts listed in the command's credential `proxy.hosts` (proxy.md) go to the control plane, which
   can inject credentials. They must also pass `egress` step 1; their addresses are the control
   plane's to resolve and check.
+
+## Services
+
+```json
+{ "filesystem": { … }, "network": { … }, "services": ["simulators"] }
+```
+
+`services` is optional and defaults to `[]`. It names services outside the sandbox that the
+operation may use, from a closed set. A policy never names what the operating system calls them (a
+Mach service, a socket): the supervisor owns that list.
+
+| Service | Platform | What it opens |
+|---|---|---|
+| `simulators` | macOS | CoreSimulator, for `xcrun simctl` and `xcodebuild test` with an iOS simulator as its `-destination`: the Mach services and the IOKit class in `src/sandbox/macos/simulators.sbpl`. |
+
+**A service is an escape from the sandbox. Grant it only where the command could as well run
+raw.** CoreSimulator runs outside the sandbox, as the work user, and does what `simctl` asks:
+`simctl spawn` runs a program in the simulator's environment, but on the host and under no policy,
+and an app installed in a simulator is a host process too. Through them a command can
+read and write any file the work user can and reach any host, whatever `filesystem` and `network`
+say. Seatbelt sees only that the command talks to CoreSimulator, so it cannot allow
+`simctl boot` and refuse `simctl spawn`. The rules still hold for the command's own processes, so
+they still stop accidents. The supervisor's private state directory is protected by its
+permissions where the node has a workload user (below), and by nothing otherwise.
+
+* It opens no path. `simctl` also writes `~/Library/Developer/CoreSimulator` and
+  `~/Library/Logs/CoreSimulator`, and `xcodebuild` its DerivedData, so the policy allows those
+  itself, and `writeTemp` for `xcrun`.
+* A node grants only the services its NodeInfo `sandbox.services` lists (node-info.md). Any other,
+  so every one on Linux and Windows, is `invalid_params`, and nothing runs. A node older
+  than the field refuses it as an unknown key (api.md, Key registry), so send it only to a node
+  that lists the service.
+* The probe of a node that can grant one lists the escape in `gaps`.
+* A personal node (personal.md) lists none and refuses all: its work user is the person.
+* It is newer than the key registry, so it travels as text.
 
 ## What each platform requires
 

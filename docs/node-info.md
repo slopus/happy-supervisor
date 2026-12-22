@@ -157,6 +157,7 @@ What this node can enforce for `{ "mode": "sandboxed" }` commands (policy.md).
 | `reason` | string \| null | Why it is unavailable, in one sentence (for example "bwrap is not on PATH", or "unprivileged user namespaces are disabled"). |
 | `baselineRead` | array of paths | Existing system paths that ordinary programs need to read on this machine. The supervisor never adds these to a policy itself. |
 | `gaps` | array of strings | What this node's sandbox does not enforce, one sentence each, so the control plane can see it without knowing kernels. The Linux list depends on the kernel. Empty when `available` is false. |
+| `services` | array of strings | The `services` a policy may name here (policy.md, Services): `["simulators"]` on macOS. Omitted when there are none: on Linux and Windows, on a personal node, when `available` is false, and on a node older than the field, which refuses a policy that names one. A control plane ignores a name it does not know. Newer than the key registry, so it travels as text. |
 
 `baselineRead` by platform, keeping only paths that exist:
 

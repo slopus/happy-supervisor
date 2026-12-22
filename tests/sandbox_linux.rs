@@ -79,6 +79,7 @@ impl Tree {
     fn resolve(&self, read: RuleSet, write: RuleSet, network: Network) -> ResolvedPolicy {
         let policy = Policy {
             write_temp: false,
+            services: Vec::new(),
             read,
             write,
             network,

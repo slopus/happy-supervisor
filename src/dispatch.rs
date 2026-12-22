@@ -121,6 +121,8 @@ impl Node {
 
     pub(crate) fn with_gate(mut self, access: Arc<Gate>) -> Node {
         self.personal = Some(access);
+        // A service is a way out of the sandbox, and here it leads to the person's own files.
+        self.sandbox.withhold_services();
         self
     }
 
@@ -225,6 +227,7 @@ impl Node {
             }
             Access::Sandboxed { policy } => {
                 self.sandbox.require_available()?;
+                self.sandbox.require_services(&policy.services)?;
                 let hidden = self.state.hidden_dir();
                 let temp = policy
                     .write_temp
@@ -666,14 +669,18 @@ mod tests {
 
     /// A node in a fresh state directory, which lives as long as the returned guard.
     fn node() -> (Node, tempfile::TempDir) {
-        let sandbox = SandboxInfo {
+        node_with(SandboxInfo {
             mechanism: Mechanism::None,
             status: SandboxStatus::Unavailable {
                 reason: "no sandbox in this test".to_string(),
             },
             baseline_read: vec![],
             gaps: vec![],
-        };
+            services: vec![],
+        })
+    }
+
+    fn node_with(sandbox: SandboxInfo) -> (Node, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::at(dir.path().to_path_buf());
         std::fs::create_dir(state.private_dir()).unwrap();
@@ -818,5 +825,48 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, Error::sandbox_unavailable("no sandbox in this test"));
+    }
+
+    #[tokio::test]
+    async fn a_service_is_granted_only_where_the_node_lists_it() {
+        use crate::policy::Service;
+        let available = |services: Vec<Service>| SandboxInfo {
+            mechanism: Mechanism::Seatbelt,
+            status: SandboxStatus::Available,
+            baseline_read: vec![],
+            gaps: services.iter().map(|s| s.gap().to_string()).collect(),
+            services,
+        };
+        let access: Access = crate::wire::from_value(cbor(json!({
+            "mode": "sandboxed",
+            "policy": {
+                "filesystem": {
+                    "read": { "default": "allow", "allow": [], "deny": [] },
+                    "write": { "default": "deny", "allow": [], "deny": [] }
+                },
+                "network": { "mode": "host", "localBind": false, "unixSockets": false },
+                "services": ["simulators"]
+            }
+        })))
+        .unwrap();
+        let refused =
+            Error::invalid_params("this node cannot grant a sandbox the service `simulators`");
+        let confined = async |node: &Node| node.confine(access.clone(), String::new).await;
+
+        let (node, _dir) = node_with(available(vec![Service::Simulators]));
+        let Confinement::Sandboxed(policy) = confined(&node).await.unwrap().confinement else {
+            panic!("not sandboxed");
+        };
+        assert_eq!(policy.services(), [Service::Simulators]);
+
+        let (node, _dir) = node_with(available(vec![]));
+        assert_eq!(confined(&node).await.err(), Some(refused.clone()));
+
+        // A personal node withholds it, whatever its platform can grant.
+        let (node, _dir) = node_with(available(vec![Service::Simulators]));
+        let node = node.personal();
+        assert_eq!(confined(&node).await.err(), Some(refused));
+        let info = node.info().await.unwrap().sandbox;
+        assert_eq!((info.services, info.gaps), (vec![], vec![]));
     }
 }

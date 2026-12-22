@@ -104,6 +104,42 @@ pub struct Policy {
     /// is writable, as if it were in `write.allow`. Nothing where the node reports none.
     pub write_temp: bool,
     pub network: Network,
+    /// Services outside the sandbox the operation may use (policy.md, Services). Each is an
+    /// escape, so a node grants only what its NodeInfo `sandbox.services` lists.
+    pub services: Vec<Service>,
+}
+
+/// A named set of services outside the sandbox (policy.md, Services). What one opens is the
+/// backend's to know, so no policy ever names a Mach service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Service {
+    /// macOS: CoreSimulator, for `xcrun simctl` and `xcodebuild test` on an iOS simulator.
+    Simulators,
+}
+
+impl Service {
+    /// Its name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::Simulators => "simulators",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Service> {
+        [Service::Simulators]
+            .into_iter()
+            .find(|service| service.name() == name)
+    }
+
+    /// What a node that can grant it says in its `gaps`.
+    pub fn gap(self) -> &'static str {
+        match self {
+            Service::Simulators => {
+                "a command granted the simulators service can leave the sandbox: CoreSimulator runs outside it as the work user, and simctl can have it run programs and read and write files there"
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +147,9 @@ pub struct Policy {
 struct PolicyWire {
     filesystem: FilesystemWire,
     network: Network,
+    /// Optional, and omitted when empty: a node older than the field refuses it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    services: Vec<Service>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +175,7 @@ impl TryFrom<PolicyWire> for Policy {
             write: wire.filesystem.write,
             write_temp: wire.filesystem.write_temp,
             network: wire.network,
+            services: wire.services,
         };
         policy.validate()?;
         Ok(policy)
@@ -151,6 +191,7 @@ impl From<Policy> for PolicyWire {
                 write_temp: policy.write_temp,
             },
             network: policy.network,
+            services: policy.services,
         }
     }
 }
@@ -540,6 +581,7 @@ pub struct ResolvedPolicy {
     read: Rules,
     write: Rules,
     network: Network,
+    services: Vec<Service>,
     state_dir: PathBuf,
     layers: Vec<Layer>,
 }
@@ -564,6 +606,7 @@ impl ResolvedPolicy {
             read,
             write,
             network: policy.network.clone(),
+            services: policy.services.clone(),
             state_dir,
             layers: Vec::new(),
         };
@@ -615,6 +658,11 @@ impl ResolvedPolicy {
 
     pub fn network(&self) -> &Network {
         &self.network
+    }
+
+    /// The services outside the sandbox the operation may use.
+    pub fn services(&self) -> &[Service] {
+        &self.services
     }
 
     /// The canonical state directory. Never readable or writable, whatever the policy says.
@@ -716,6 +764,7 @@ where
     readable.extend(write.iter().cloned());
     Policy {
         write_temp: false,
+        services: Vec::new(),
         read: RuleSet {
             default: Default::Deny,
             allow: readable,
@@ -748,6 +797,7 @@ mod tests {
     fn policy(read: RuleSet, write: RuleSet) -> Policy {
         Policy {
             write_temp: false,
+            services: Vec::new(),
             read,
             write,
             network: host_network(),
@@ -862,6 +912,7 @@ mod tests {
             parsed,
             Policy {
                 write_temp: false,
+                services: Vec::new(),
                 read: rules(Default::Allow, &[], &["/home/me/.ssh", "/home/me/.aws"]),
                 write: rules(
                     Default::Deny,
@@ -891,6 +942,21 @@ mod tests {
         let parsed: Policy = serde_json::from_value(with_temp.clone()).unwrap();
         assert!(parsed.write_temp);
         assert_eq!(serde_json::to_value(&parsed).unwrap(), with_temp);
+
+        // So is `services`, whose names are a closed set.
+        let mut with_services = literal.clone();
+        with_services["services"] = serde_json::json!(["simulators"]);
+        let parsed: Policy = serde_json::from_value(with_services.clone()).unwrap();
+        assert_eq!(parsed.services, [Service::Simulators]);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with_services);
+        with_services["services"] =
+            serde_json::json!(["com.apple.CoreSimulator.CoreSimulatorService"]);
+        assert!(
+            serde_json::from_value::<Policy>(with_services)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown variant `com.apple.CoreSimulator.CoreSimulatorService`")
+        );
 
         let host: Network = serde_json::from_value(
             serde_json::json!({ "mode": "host", "localBind": true, "unixSockets": true }),

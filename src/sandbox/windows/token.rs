@@ -111,6 +111,11 @@ pub(super) fn restricted(base: &OwnedHandle, spec: &TokenSpec) -> io::Result<Own
         .map(|sid| Sid::parse(sid))
         .collect::<io::Result<Vec<_>>>()?;
     sids.extend(logon_sid(base)?);
+    if std::path::Path::new(r"C:\ProgramData\happy-probe\account-sid").exists() {
+        let buf = information(base, TokenUser)?;
+        // SAFETY: TokenUser fills the buffer with a TOKEN_USER whose SID points into it.
+        sids.push(unsafe { Sid::copy((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid) });
+    }
     let restrict: Vec<SID_AND_ATTRIBUTES> = sids
         .iter()
         .map(|sid| SID_AND_ATTRIBUTES {

@@ -229,170 +229,64 @@ fn fill(ws: &Path) {
     .unwrap();
 }
 
-/// Which missing variables make ordinary commands slow: each one left out in turn, then only
-/// those whose absence was slow.
+/// The environment NodeInfo reports, as it is.
 #[test]
 fn environment() {
     let mut p = Probe::new();
     fill(&p.ws());
-    let reported = p.env.clone();
-    let script = || powershell("Get-Content mine.txt; 'x' | Out-String");
+    println!("PROBE names | {:?}", p.env.keys().collect::<Vec<_>>());
     runtime().block_on(async {
-        p.env = with(&reported, MISSING);
-        p.run("raw", "all variables", script(), None).await;
-        let mut needed = vec!["PATHEXT"];
-        for left_out in MISSING {
-            let names: Vec<&str> = MISSING.iter().copied().filter(|n| n != left_out).collect();
-            p.env = with(&reported, &names);
-            let label = format!("all but {left_out}");
-            if p.run("raw", &label, script(), None).await > Duration::from_secs(5) {
-                needed.push(left_out);
-            }
-        }
-        p.env = with(&reported, &needed);
-        p.run("raw", &format!("only {needed:?}"), script(), None)
-            .await;
-        for pair in [
-            ["LOCALAPPDATA", "PSModulePath"],
-            ["LOCALAPPDATA", "APPDATA"],
-            ["PSModulePath", "ProgramFiles"],
-            ["LOCALAPPDATA", "ProgramFiles"],
+        for (label, script) in [
+            (
+                "reported environment",
+                "Get-Content mine.txt; git --version; node --version; whoami",
+            ),
+            ("reported environment, node", "node child.js"),
         ] {
-            p.env = with(&reported, &pair);
-            p.run("raw", &format!("only {pair:?}"), script(), None)
-                .await;
+            p.run("raw", label, powershell(script), None).await;
         }
     });
 }
 
-/// The sandbox with a workspace in the person's profile and one outside it, a home of its own,
-/// and the workspace set by the script.
+/// Node starting programs in the sandbox, without and with the account's own SID among the
+/// restricting ones.
 #[test]
-fn sandboxed_places() {
+fn node_children() {
     let shared = PathBuf::from(std::env::var("ProgramData").unwrap()).join("happy-probe");
     std::fs::create_dir_all(&shared).unwrap();
-    for (place, base) in [("profile", std::env::temp_dir()), ("ProgramData", shared)] {
-        let mut p = Probe::new_in(&base);
+    let switch = shared.join("account-sid");
+    for on in [false, true] {
+        if on {
+            std::fs::write(&switch, "").unwrap();
+        }
+        let mut p = Probe::new_in(&shared);
         let ws = p.ws();
         fill(&ws);
-        p.env = with(&p.env, MISSING);
         let home = p.root.join("home");
-        for (name, dir) in [
-            ("USERPROFILE", home.clone()),
-            ("HOME", home.clone()),
-            ("APPDATA", home.join(r"AppData\Roaming")),
-            ("LOCALAPPDATA", home.join(r"AppData\Local")),
-        ] {
-            std::fs::create_dir_all(&dir).unwrap();
-            p.env.insert(name.into(), dir.to_str().unwrap().into());
+        for name in ["USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"] {
+            p.env.insert(name.into(), home.to_str().unwrap().into());
         }
-        let there = format!(
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Set-Location -LiteralPath '{}'; ",
-            ws.display()
-        );
-        let outside = p.root.join("outside").join("x.txt");
-        let rows: Vec<(&str, String)> = vec![
-            ("folder it starts in", "(Get-Location).Path".into()),
-            (
-                "folder once set",
-                format!("{there}(Get-Location).Path; 'caf\u{e9} \u{2713}'"),
-            ),
-            (
-                "write and read",
-                format!("{there}'x' | Set-Content new.txt; Get-Content new.txt, mine.txt"),
-            ),
-            (
-                "write git config",
-                format!("{there}'x' | Add-Content .git/config; 'done'"),
-            ),
-            (
-                "write outside",
-                format!(
-                    "'x' | Set-Content '{0}'; Test-Path '{0}'",
-                    outside.display()
-                ),
-            ),
-            ("git status", format!("{there}git status --short")),
-            (
-                "git status, folder trusted",
-                format!("{there}git -c safe.directory=* status --short"),
-            ),
-            (
-                "git commit in a new repository",
-                format!(
-                    "{there}git init -q made; Set-Location made; 'a' | Set-Content a; git add a; git -c user.name=a -c user.email=a@example.com commit -qm one; git log --oneline"
-                ),
-            ),
-            ("node starts git and cmd", format!("{there}node child.js")),
-            ("python starts git", format!("{there}python child.py")),
-            ("node over https", format!("{there}node fetch.js")),
-            (
-                "git over https with OpenSSL",
-                format!(
-                    "{there}git -c http.sslBackend=openssl ls-remote https://github.com/octocat/Hello-World refs/heads/master"
-                ),
-            ),
-            (
-                "npm install",
-                format!(
-                    "{there}New-Item -ItemType Directory pkg | Out-Null; Set-Location pkg; npm.cmd init -y | Out-Null; npm.cmd install left-pad --no-audit --no-fund; Test-Path node_modules/left-pad"
-                ),
-            ),
-        ];
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"a","version":"1.0.0","scripts":{"hi":"echo from npm run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("inherit.js"),
+            "const r=require('child_process').spawnSync('git',['--version'],{stdio:'inherit'});console.log(r.status,r.error&&r.error.code)",
+        )
+        .unwrap();
         runtime().block_on(async {
-            let cmd = |script: &str| {
-                let root = std::env::var("SystemRoot").unwrap();
-                vec![
-                    format!(r"{root}\System32\cmd.exe"),
-                    "/d".into(),
-                    "/c".into(),
-                    script.into(),
-                ]
-            };
-            p.run(
-                "sandboxed",
-                &format!("{place}: cmd folder"),
-                cmd("cd"),
-                None,
-            )
-            .await;
-            for (label, script) in &rows {
+            for script in ["node child.js", "node inherit.js", "npm.cmd run hi"] {
                 p.run(
                     "sandboxed",
-                    &format!("{place}: {label}"),
+                    &format!("account SID {on}: {script}"),
                     powershell(script),
                     None,
                 )
                 .await;
             }
         });
-        let config = std::fs::read_to_string(ws.join(".git").join("config")).unwrap();
-        println!(
-            "PROBE check | {place}: git config changed: {}",
-            config.contains("\nx")
-        );
     }
-}
-
-/// Variables a signed-in person's programs have and NodeInfo `defaultEnv` leaves out.
-const MISSING: &[&str] = &[
-    "PATHEXT",
-    "PSModulePath",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "ProgramData",
-    "ProgramFiles",
-    "ComSpec",
-    "SystemDrive",
-    "windir",
-];
-
-fn with(env: &BTreeMap<String, String>, names: &[&str]) -> BTreeMap<String, String> {
-    let mut env = env.clone();
-    for name in names {
-        if let Ok(value) = std::env::var(name) {
-            env.insert(name.to_string(), value);
-        }
-    }
-    env
+    std::fs::remove_file(&switch).unwrap();
 }

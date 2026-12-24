@@ -13,16 +13,35 @@ public static class Net {
 }
 '@
 $fill = 'Q7mZ2kWv9TqL4nRc8JyF3dGp6KtU5wEe7BzM'
-$cases = [ordered]@{
-  'control, no part of the name' = "${fill}aA1!"
-  'contains sbx'                 = "${fill}sbxaA1!"
-  'contains sBX'                 = "${fill}sBXaA1!"
-  'contains h01'                 = "${fill}h01aA1!"
-  'contains happy'               = "${fill}happyaA1!"
-  'contains bx- only'            = "${fill}bx7aA1!"
+$cases = @(
+  @('control, no part of the name', "${fill}aA1!"),
+  @('contains sbx', "${fill}sbxaA1!"),
+  @('contains sBX', "${fill}sBXaA1!"),
+  @('contains h01', "${fill}h01aA1!"),
+  @('contains happy', "${fill}happyaA1!"),
+  @('contains bx only', "${fill}bx7aA1!")
+)
+foreach ($case in $cases) {
+  $codes = 1..3 | ForEach-Object { [Net]::Add('happy-sbx-h01', $case[1]) }
+  "PROBE password | $($case[0]) | $($codes -join ',')"
 }
-foreach ($case in $cases.GetEnumerator()) {
-  $codes = 1..3 | ForEach-Object { [Net]::Add('happy-sbx-h01', $case.Value) }
-  "PROBE password | $($case.Key) | $($codes -join ',')"
+# Passwords made as install-sandbox makes them. Every account is deleted again at once.
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$tries = 3000; $refused = 0; $codes = @{}
+for ($i = 0; $i -lt $tries; $i++) {
+  $rng.GetBytes($bytes)
+  $password = [Convert]::ToBase64String($bytes) + 'aA1!'
+  $code = [Net]::Add('happy-sbx-h01', $password)
+  $codes["$code"] = 1 + $codes["$code"]
+  if ($code -ne 0) {
+    $refused++
+    $parts = @('happy', 'sbx', 'h01') | Where-Object { $password -match $_ }
+    "PROBE password | refused with $code, contains: $($parts -join ' ')"
+  } else {
+    foreach ($part in 'happy', 'sbx', 'h01') { if ($password -match $part) { "PROBE password | accepted although it contains $part" } }
+  }
 }
+"PROBE password | $refused of $tries random passwords refused; codes $(($codes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
 net accounts | Select-String 'password' | ForEach-Object { "PROBE policy | $_" }
+exit 0

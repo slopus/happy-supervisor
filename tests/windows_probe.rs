@@ -122,10 +122,19 @@ impl Probe {
             _ => self.sandboxed(),
         };
         let started = Instant::now();
-        if let Err(err) = self.exec.start(params, confinement, None, None).await {
-            println!("PROBE {mode} | {label} | not started: {err}");
-            return;
+        let start = self.exec.start(params, confinement, None, None);
+        match tokio::time::timeout(Duration::from_secs(120), start).await {
+            Err(_) => {
+                println!("PROBE {mode} | {label} | not started within 120 s");
+                return;
+            }
+            Ok(Err(err)) => {
+                println!("PROBE {mode} | {label} | not started: {err}");
+                return;
+            }
+            Ok(Ok(_)) => {}
         }
+        let launch = started.elapsed();
         if let Some(data) = stdin {
             let sent = self
                 .exec
@@ -139,8 +148,8 @@ impl Probe {
                 println!("PROBE {mode} | {label} | stdin: {err}");
             }
         }
-        let mut exit = "still running after 90 s".to_string();
-        while started.elapsed() < Duration::from_secs(90) {
+        let mut exit = "still running after 60 s".to_string();
+        while started.elapsed() < Duration::from_secs(60) {
             let state = self
                 .exec
                 .list()
@@ -168,7 +177,7 @@ impl Probe {
         if shown.chars().count() > 500 {
             shown = shown.chars().take(500).collect::<String>() + "...";
         }
-        println!("PROBE {mode} | {label} | {exit} in {took:.0?} | {shown:?}");
+        println!("PROBE {mode} | {label} | {exit} in {took:.0?} (start {launch:.0?}) | {shown:?}");
     }
 }
 
@@ -247,7 +256,24 @@ fn commands() {
         ),
         ("npm", "npm.cmd view left-pad version 2>&1 | Out-String".into()),
     ];
+    let reported = p.env.clone();
+    let full = with(&reported, MISSING);
     runtime().block_on(async {
+        // Which missing variable makes ordinary commands slow, and which hides programs.
+        for name in MISSING {
+            p.env = with(&reported, &[name]);
+            let label = format!("reported environment plus {name}");
+            p.run(
+                "raw",
+                &label,
+                powershell(
+                    "Get-Content mine.txt; (Get-Command git -ErrorAction SilentlyContinue).Source",
+                ),
+                None,
+            )
+            .await;
+        }
+        p.env = full.clone();
         for mode in ["raw", "sandboxed"] {
             for (label, script) in &rows {
                 p.run(mode, label, powershell(script), None).await;
@@ -276,11 +302,35 @@ fn commands() {
     });
 }
 
+/// Variables a signed-in person's programs have and NodeInfo `defaultEnv` leaves out.
+const MISSING: &[&str] = &[
+    "PATHEXT",
+    "PSModulePath",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ComSpec",
+    "SystemDrive",
+    "windir",
+];
+
+fn with(env: &BTreeMap<String, String>, names: &[&str]) -> BTreeMap<String, String> {
+    let mut env = env.clone();
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_string(), value);
+        }
+    }
+    env
+}
+
 /// Run by `windowless`, in a process started the way an app would start the supervisor.
 #[test]
 #[ignore]
 fn inner_console() {
     let mut p = Probe::new();
+    p.env = with(&p.env, MISSING);
     runtime().block_on(async {
         for mode in ["raw", "sandboxed"] {
             p.run(mode, "console window", powershell(CONSOLE), None)

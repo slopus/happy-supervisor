@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,6 +28,7 @@ jobs:
         shell: powershell
         run: ./probe/password.ps1
       - name: install the sandbox
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false

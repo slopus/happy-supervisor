@@ -101,6 +101,18 @@ fn default_env(identity: &Identity) -> BTreeMap<String, String> {
             "TEMP",
             "TMP",
             "SystemRoot",
+            // Without PATHEXT nothing finds `git` or `node` by name, and without PSModulePath
+            // Windows PowerShell searches the disk for its own cmdlets, for about 20 seconds.
+            "PATHEXT",
+            "PSModulePath",
+            "ComSpec",
+            "SystemDrive",
+            "windir",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "APPDATA",
+            "LOCALAPPDATA",
         ]
     } else {
         &["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"]

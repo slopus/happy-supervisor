@@ -198,7 +198,9 @@ The environment a command would usually get on this machine, for the control pla
 `exec.start`. It holds `PATH`, `HOME` (`USERPROFILE` on Windows), `USER` (`USERNAME` on
 Windows), `LANG` and `TMPDIR` (`TEMP` and `TMP` on Windows) when set in the supervisor's
 environment, `SHELL` (the user's login shell) on Unix without a workload user, and also
-`SystemRoot` on Windows. With a workload user, `HOME` and `USER` are that user's home directory
+`SystemRoot` on Windows, with what Windows programs expect there: `PATHEXT`, `PSModulePath`,
+`ComSpec`, `SystemDrive`, `windir`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`,
+`APPDATA` and `LOCALAPPDATA`. With a workload user, `HOME` and `USER` are that user's home directory
 and name. Nothing else of the supervisor's environment is reported.
 
 ### `personal`

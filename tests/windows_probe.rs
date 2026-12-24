@@ -44,10 +44,14 @@ struct Probe {
 
 impl Probe {
     fn new() -> Probe {
+        Probe::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(base: &Path) -> Probe {
         helper::set_exe(PathBuf::from(BIN));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
         let root = happy_supervisor::policy::canonicalize(dir.path()).unwrap();
-        for sub in ["ws", "tmp", "state", "outside"] {
+        for sub in ["ws", "tmp", "state", "outside", "home"] {
             std::fs::create_dir(root.join(sub)).unwrap();
         }
         let info = Command::new(BIN)
@@ -83,7 +87,7 @@ impl Probe {
 
     /// Reads anywhere the account may; writes the workspace and temp, never `.git/config`.
     fn sandboxed(&self) -> Confinement {
-        let mine = vec![self.ws(), self.root.join("tmp")];
+        let mine = vec![self.ws(), self.root.join("tmp"), self.root.join("home")];
         let policy = Policy {
             write_temp: false,
             services: Vec::new(),
@@ -105,7 +109,13 @@ impl Probe {
         Confinement::Sandboxed(ResolvedPolicy::resolve(&policy, &self.root.join("state")).unwrap())
     }
 
-    async fn run(&mut self, mode: &str, label: &str, argv: Vec<String>, stdin: Option<&str>) {
+    async fn run(
+        &mut self,
+        mode: &str,
+        label: &str,
+        argv: Vec<String>,
+        stdin: Option<&str>,
+    ) -> Duration {
         self.next += 1;
         let text = format!("p{}", self.next);
         let id = || ExecId::try_from(text.as_str()).unwrap();
@@ -126,11 +136,11 @@ impl Probe {
         match tokio::time::timeout(Duration::from_secs(120), start).await {
             Err(_) => {
                 println!("PROBE {mode} | {label} | not started within 120 s");
-                return;
+                return started.elapsed();
             }
             Ok(Err(err)) => {
                 println!("PROBE {mode} | {label} | not started: {err}");
-                return;
+                return started.elapsed();
             }
             Ok(Ok(_)) => {}
         }
@@ -178,6 +188,7 @@ impl Probe {
             shown = shown.chars().take(500).collect::<String>() + "...";
         }
         println!("PROBE {mode} | {label} | {exit} in {took:.0?} (start {launch:.0?}) | {shown:?}");
+        took
     }
 }
 
@@ -195,11 +206,8 @@ fn git(dir: &Path, args: &[&str]) {
     }
 }
 
-#[test]
-fn commands() {
-    let mut p = Probe::new();
-    let ws = p.ws();
-    git(&ws, &["init", "-q"]);
+fn fill(ws: &Path) {
+    git(ws, &["init", "-q"]);
     std::fs::write(ws.join("mine.txt"), "mine\n").unwrap();
     std::fs::write(
         ws.join("child.js"),
@@ -219,87 +227,151 @@ fn commands() {
         "import subprocess\nprint(subprocess.run(['git','--version'],capture_output=True,text=True))\n",
     )
     .unwrap();
-    let outside = p.root.join("outside").join("x.txt");
-    let rows: Vec<(&str, String)> = vec![
-        (
-            "who, language mode, folder",
-            "whoami; $ExecutionContext.SessionState.LanguageMode; (Get-Location).Path; $PSVersionTable.PSVersion.ToString()".into(),
-        ),
-        ("console window", CONSOLE.into()),
-        ("unicode, default", "'caf\u{e9} \u{2713} \u{65e5}\u{672c}'".into()),
-        (
-            "unicode, UTF-8 output set",
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); 'caf\u{e9} \u{2713} \u{65e5}\u{672c}'".into(),
-        ),
-        ("exit code", "exit 3".into()),
-        ("write in the workspace", "'x' | Set-Content new.txt; Get-Content new.txt, mine.txt".into()),
-        ("write git config", "'x' | Add-Content .git/config; 'written'".into()),
-        (
-            "write outside",
-            format!("'x' | Set-Content '{}'; Test-Path '{}'", outside.display(), outside.display()),
-        ),
-        (
-            "read the person's folder",
-            "(Get-ChildItem $env:USERPROFILE -ErrorAction Stop | Measure-Object).Count".into(),
-        ),
-        ("git in a repository the person made", "git status --short 2>&1 | Out-String".into()),
-        ("node starts git and cmd", "node child.js 2>&1 | Out-String".into()),
-        ("python starts git", "python child.py 2>&1 | Out-String".into()),
-        ("node over https", "node fetch.js 2>&1 | Out-String".into()),
-        (
-            "PowerShell over https",
-            "$ProgressPreference='SilentlyContinue'; try { (Invoke-WebRequest -UseBasicParsing https://example.com).StatusCode } catch { $_.Exception.Message }".into(),
-        ),
-        (
-            "git over https",
-            "git ls-remote https://github.com/octocat/Hello-World refs/heads/master 2>&1 | Out-String".into(),
-        ),
-        ("npm", "npm.cmd view left-pad version 2>&1 | Out-String".into()),
-    ];
+}
+
+/// Which missing variables make ordinary commands slow: each one left out in turn, then only
+/// those whose absence was slow.
+#[test]
+fn environment() {
+    let mut p = Probe::new();
+    fill(&p.ws());
     let reported = p.env.clone();
-    let full = with(&reported, MISSING);
+    let script = || powershell("Get-Content mine.txt; 'x' | Out-String");
     runtime().block_on(async {
-        // Which missing variable makes ordinary commands slow, and which hides programs.
-        for name in MISSING {
-            p.env = with(&reported, &[name]);
-            let label = format!("reported environment plus {name}");
-            p.run(
-                "raw",
-                &label,
-                powershell(
-                    "Get-Content mine.txt; (Get-Command git -ErrorAction SilentlyContinue).Source",
+        p.env = with(&reported, MISSING);
+        p.run("raw", "all variables", script(), None).await;
+        let mut needed = vec!["PATHEXT"];
+        for left_out in MISSING {
+            let names: Vec<&str> = MISSING.iter().copied().filter(|n| n != left_out).collect();
+            p.env = with(&reported, &names);
+            let label = format!("all but {left_out}");
+            if p.run("raw", &label, script(), None).await > Duration::from_secs(5) {
+                needed.push(left_out);
+            }
+        }
+        p.env = with(&reported, &needed);
+        p.run("raw", &format!("only {needed:?}"), script(), None)
+            .await;
+        for pair in [
+            ["LOCALAPPDATA", "PSModulePath"],
+            ["LOCALAPPDATA", "APPDATA"],
+            ["PSModulePath", "ProgramFiles"],
+            ["LOCALAPPDATA", "ProgramFiles"],
+        ] {
+            p.env = with(&reported, &pair);
+            p.run("raw", &format!("only {pair:?}"), script(), None)
+                .await;
+        }
+    });
+}
+
+/// The sandbox with a workspace in the person's profile and one outside it, a home of its own,
+/// and the workspace set by the script.
+#[test]
+fn sandboxed_places() {
+    let shared = PathBuf::from(std::env::var("ProgramData").unwrap()).join("happy-probe");
+    std::fs::create_dir_all(&shared).unwrap();
+    for (place, base) in [("profile", std::env::temp_dir()), ("ProgramData", shared)] {
+        let mut p = Probe::new_in(&base);
+        let ws = p.ws();
+        fill(&ws);
+        p.env = with(&p.env, MISSING);
+        let home = p.root.join("home");
+        for (name, dir) in [
+            ("USERPROFILE", home.clone()),
+            ("HOME", home.clone()),
+            ("APPDATA", home.join(r"AppData\Roaming")),
+            ("LOCALAPPDATA", home.join(r"AppData\Local")),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            p.env.insert(name.into(), dir.to_str().unwrap().into());
+        }
+        let there = format!(
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Set-Location -LiteralPath '{}'; ",
+            ws.display()
+        );
+        let outside = p.root.join("outside").join("x.txt");
+        let rows: Vec<(&str, String)> = vec![
+            ("folder it starts in", "(Get-Location).Path".into()),
+            (
+                "folder once set",
+                format!("{there}(Get-Location).Path; 'caf\u{e9} \u{2713}'"),
+            ),
+            (
+                "write and read",
+                format!("{there}'x' | Set-Content new.txt; Get-Content new.txt, mine.txt"),
+            ),
+            (
+                "write git config",
+                format!("{there}'x' | Add-Content .git/config; 'done'"),
+            ),
+            (
+                "write outside",
+                format!(
+                    "'x' | Set-Content '{0}'; Test-Path '{0}'",
+                    outside.display()
                 ),
+            ),
+            ("git status", format!("{there}git status --short")),
+            (
+                "git status, folder trusted",
+                format!("{there}git -c safe.directory=* status --short"),
+            ),
+            (
+                "git commit in a new repository",
+                format!(
+                    "{there}git init -q made; Set-Location made; 'a' | Set-Content a; git add a; git -c user.name=a -c user.email=a@example.com commit -qm one; git log --oneline"
+                ),
+            ),
+            ("node starts git and cmd", format!("{there}node child.js")),
+            ("python starts git", format!("{there}python child.py")),
+            ("node over https", format!("{there}node fetch.js")),
+            (
+                "git over https with OpenSSL",
+                format!(
+                    "{there}git -c http.sslBackend=openssl ls-remote https://github.com/octocat/Hello-World refs/heads/master"
+                ),
+            ),
+            (
+                "npm install",
+                format!(
+                    "{there}New-Item -ItemType Directory pkg | Out-Null; Set-Location pkg; npm.cmd init -y | Out-Null; npm.cmd install left-pad --no-audit --no-fund; Test-Path node_modules/left-pad"
+                ),
+            ),
+        ];
+        runtime().block_on(async {
+            let cmd = |script: &str| {
+                let root = std::env::var("SystemRoot").unwrap();
+                vec![
+                    format!(r"{root}\System32\cmd.exe"),
+                    "/d".into(),
+                    "/c".into(),
+                    script.into(),
+                ]
+            };
+            p.run(
+                "sandboxed",
+                &format!("{place}: cmd folder"),
+                cmd("cd"),
                 None,
             )
             .await;
-        }
-        p.env = full.clone();
-        for mode in ["raw", "sandboxed"] {
             for (label, script) in &rows {
-                p.run(mode, label, powershell(script), None).await;
+                p.run(
+                    "sandboxed",
+                    &format!("{place}: {label}"),
+                    powershell(script),
+                    None,
+                )
+                .await;
             }
-            p.run(
-                mode,
-                "stdin",
-                powershell("[Console]::In.ReadToEnd().Trim() + '!'"),
-                Some("typed\r\n"),
-            )
-            .await;
-        }
-        for (folders, total) in [(20, 2_000), (180, 20_000)] {
-            for folder in 0..folders {
-                let dir = ws.join(format!("big{total}")).join(format!("d{folder}"));
-                std::fs::create_dir_all(&dir).unwrap();
-                for file in 0..100 {
-                    std::fs::write(dir.join(format!("f{file}")), "x").unwrap();
-                }
-            }
-            for turn in ["first", "second"] {
-                let label = format!("about {total} files in the workspace, {turn} command");
-                p.run("sandboxed", &label, powershell("'ok'"), None).await;
-            }
-        }
-    });
+        });
+        let config = std::fs::read_to_string(ws.join(".git").join("config")).unwrap();
+        println!(
+            "PROBE check | {place}: git config changed: {}",
+            config.contains("\nx")
+        );
+    }
 }
 
 /// Variables a signed-in person's programs have and NodeInfo `defaultEnv` leaves out.
@@ -323,44 +395,4 @@ fn with(env: &BTreeMap<String, String>, names: &[&str]) -> BTreeMap<String, Stri
         }
     }
     env
-}
-
-/// Run by `windowless`, in a process started the way an app would start the supervisor.
-#[test]
-#[ignore]
-fn inner_console() {
-    let mut p = Probe::new();
-    p.env = with(&p.env, MISSING);
-    runtime().block_on(async {
-        for mode in ["raw", "sandboxed"] {
-            p.run(mode, "console window", powershell(CONSOLE), None)
-                .await;
-        }
-    });
-}
-
-#[test]
-fn windowless() {
-    for (name, flags) in [
-        ("CREATE_NO_WINDOW", 0x0800_0000u32),
-        ("DETACHED_PROCESS", 0x0000_0008),
-    ] {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["inner_console", "--exact", "--ignored", "--nocapture"])
-            .creation_flags(flags)
-            .output()
-            .unwrap();
-        for line in String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|line| line.contains("PROBE"))
-        {
-            println!("{line} (parent {name})");
-        }
-        if !out.status.success() {
-            println!(
-                "PROBE inner {name} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
 }

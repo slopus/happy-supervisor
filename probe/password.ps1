@@ -31,7 +31,7 @@ $bytes = New-Object byte[] 32
 $tries = 3000; $refused = 0; $codes = @{}
 for ($i = 0; $i -lt $tries; $i++) {
   $rng.GetBytes($bytes)
-  $password = [Convert]::ToBase64String($bytes) + 'aA1!'
+  $password = [BitConverter]::ToString($bytes).Replace('-', '') + 'aA1!'
   $code = [Net]::Add('happy-sbx-h01', $password)
   $codes["$code"] = 1 + $codes["$code"]
   if ($code -ne 0) {
@@ -42,6 +42,6 @@ for ($i = 0; $i -lt $tries; $i++) {
     foreach ($part in 'happy', 'sbx', 'h01') { if ($password -match $part) { "PROBE password | accepted although it contains $part" } }
   }
 }
-"PROBE password | $refused of $tries random passwords refused; codes $(($codes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+"PROBE password | $refused of $tries random hex passwords refused; codes $(($codes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
 net accounts | Select-String 'password' | ForEach-Object { "PROBE policy | $_" }
 exit 0

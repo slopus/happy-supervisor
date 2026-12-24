@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: build
-        run: cargo test --all-features --test windows_probe --test sandbox_windows --no-run
+        run: cargo test --all-features --lib --test windows_probe --no-run
       - name: password theory
         shell: powershell
         run: ./probe/password.ps1
@@ -38,9 +38,19 @@ jobs:
             if ($LASTEXITCODE -eq 0) { exit 0 }
           }
           exit 1
-      - name: node info
+      - name: install again and again
         if: ${{ !cancelled() }}
-        run: cargo run -q --all-features -- info --state-dir "$env:RUNNER_TEMP/state"
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($try in 1..30) {
+            cargo run -q --all-features -- install-sandbox | Out-Null
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          "PROBE install | $failed of 30 more installs failed"
+      - name: unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --all-features --lib sandbox::windows
       - name: probe
         if: ${{ !cancelled() }}
         run: cargo test --all-features --test windows_probe -- --nocapture --test-threads=1

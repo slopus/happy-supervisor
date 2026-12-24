@@ -372,11 +372,15 @@ fn lock_down(dir: &std::path::Path) -> io::Result<()> {
     })
 }
 
-/// 32 random bytes as base64, plus characters from each class Windows' complexity rule wants.
+/// 32 random bytes in uppercase hex, plus characters from each class Windows' complexity rule
+/// wants. The rule also refuses a password holding any part of the account's name (`happy`,
+/// `sbx`, `h01`, in any case), which base64 did now and then; hex has no `h`, `s`, `n`, `i` or
+/// `l`, one of which every part needs.
 fn new_password() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     random(&mut bytes)?;
-    Ok(format!("{}aA1!", BASE64.encode(bytes)))
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    Ok(format!("{hex}aA1!"))
 }
 
 fn ensure_user(name: &str, password: &str) -> io::Result<()> {
@@ -553,6 +557,26 @@ mod tests {
             format!("{}-files", account_name(NetProfile::Isolated, 99)).len(),
             19
         );
+    }
+
+    /// Every character a password may hold, against every part of every account's name.
+    #[test]
+    fn no_password_can_hold_a_part_of_an_account_name() {
+        let password = new_password().unwrap();
+        assert_eq!(password.len(), 68);
+        let (hex, suffix) = password.split_at(64);
+        assert_eq!(suffix, "aA1!");
+        assert!(hex.chars().all(|c| "0123456789ABCDEF".contains(c)));
+        for net in NetProfile::ALL {
+            for slot in 1..=99 {
+                for part in account_name(net, slot).split('-') {
+                    assert!(
+                        part.chars().any(|c| !"0123456789abcdef!".contains(c)),
+                        "{part}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

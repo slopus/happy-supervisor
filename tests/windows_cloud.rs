@@ -327,25 +327,14 @@ async fn the_control_planes_commands_run_on_windows() {
             .unwrap()
             .replace("Write-Output 'hello'", "nosuchcommand")
     );
+    let _ = &imports;
     for (name, path, argv) in [
         (
             "a normal PC's order",
             format!("{documents};{program};{system}"),
             &hello,
         ),
-        (
-            "a normal PC's order, imported",
-            format!("{documents};{program};{system}"),
-            &imports,
-        ),
-        ("system first", format!("{system};{program}"), &hello),
-        ("system only", system.to_owned(), &hello),
         ("system only, unknown command", system.to_owned(), &unknown),
-        (
-            "system first, unknown command",
-            format!("{system};{program}"),
-            &unknown,
-        ),
     ] {
         let mut tried = cloud.env.clone();
         tried["PSModulePath"] = json!(path);

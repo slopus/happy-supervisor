@@ -144,6 +144,7 @@ async fn the_control_planes_commands_run_on_windows() {
         ("NO_PROXY", "localhost,127.0.0.1,::1"),
         ("no_proxy", "localhost,127.0.0.1,::1"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        ("PYTHONIOENCODING", "utf-8"),
         ("GIT_CONFIG_COUNT", "2"),
         (
             "GIT_CONFIG_KEY_0",
@@ -308,6 +309,55 @@ async fn the_control_planes_commands_run_on_windows() {
         );
     }
 
+    // Which module path makes PowerShell slow to find its own commands.
+    let system = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules";
+    let program = r"C:\Program Files\WindowsPowerShell\Modules";
+    let documents =
+        env["USERPROFILE"].as_str().unwrap().to_owned() + r"\Documents\WindowsPowerShell\Modules";
+    let hello = cases[0]["argv"].clone();
+    let mut imports = hello.clone();
+    imports[5] = json!(format!(
+        "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Utility\", \"$PSHOME\\Modules\\Microsoft.PowerShell.Management\"\n{}",
+        hello[5].as_str().unwrap()
+    ));
+    let mut unknown = hello.clone();
+    unknown[5] = json!(
+        hello[5]
+            .as_str()
+            .unwrap()
+            .replace("Write-Output 'hello'", "nosuchcommand")
+    );
+    for (name, path, argv) in [
+        (
+            "a normal PC's order",
+            format!("{documents};{program};{system}"),
+            &hello,
+        ),
+        (
+            "a normal PC's order, imported",
+            format!("{documents};{program};{system}"),
+            &imports,
+        ),
+        ("system first", format!("{system};{program}"), &hello),
+        ("system only", system.to_owned(), &hello),
+        ("system only, unknown command", system.to_owned(), &unknown),
+        (
+            "system first, unknown command",
+            format!("{system};{program}"),
+            &unknown,
+        ),
+    ] {
+        let mut tried = cloud.env.clone();
+        tried["PSModulePath"] = json!(path);
+        for _ in 0..2 {
+            let (code, _, took) = cloud.run(name, argv, tried.clone()).await;
+            println!(
+                "CLOUD time | {name} | exit {code} in {} ms",
+                took.as_millis()
+            );
+        }
+    }
+
     // An older supervisor's report, as the control plane completes it.
     let mut old = cloud.env.clone();
     for name in [
@@ -332,7 +382,7 @@ async fn the_control_planes_commands_run_on_windows() {
         ("ProgramData", r"C:\ProgramData".into()),
         ("ProgramFiles", r"C:\Program Files".into()),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into()),
-        ("PSModulePath", r"C:\Program Files\WindowsPowerShell\Modules;C:\Windows\System32\WindowsPowerShell\v1.0\Modules".into()),
+        ("PSModulePath", r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules;C:\Program Files\WindowsPowerShell\Modules".into()),
         ("APPDATA", format!(r"{profile}\AppData\Roaming")),
         ("LOCALAPPDATA", format!(r"{profile}\AppData\Local")),
     ] {

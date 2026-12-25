@@ -67,7 +67,7 @@ impl Cloud {
                 "exec.start",
                 json!({
                     "execId": id, "argv": argv, "cwd": self.work, "env": env, "stdin": true,
-                    "timeout": {"ms": 60_000, "action": "background"},
+                    "timeout": {"ms": 60_000, "action": {"kind": "background"}},
                     "log": {"kind": "memory", "limitBytes": 16 << 20},
                     "proxy": {"token": "t", "hosts": ["git-relay.happy.invalid"]},
                     "access": {"mode": "raw"},
@@ -365,7 +365,7 @@ async fn the_control_planes_commands_run_on_windows() {
     let start = |id: &str, argv: Value, env: &Value| {
         json!({
             "execId": id, "argv": argv, "cwd": work, "env": env, "stdin": true,
-            "timeout": {"ms": 1000, "action": "background"},
+            "timeout": {"ms": 1000, "action": {"kind": "background"}},
             "log": {"kind": "memory"}, "access": {"mode": "raw"},
         })
     };

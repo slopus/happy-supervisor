@@ -538,6 +538,26 @@ id_type!(WatchId, "watchId");
 pub struct AbsPath(String);
 
 impl AbsPath {
+    /// A path for the node it is sent to, whose system need not be this one's: `/…`, or a drive
+    /// path, `C:/…` or `C:\…`. For a control plane, which runs on Linux and serves Windows nodes.
+    /// Parsing from the wire stays this system's own, so a node still refuses the other kind.
+    pub fn for_node(path: impl Into<String>) -> Result<Self, Error> {
+        let path = path.into();
+        let drive = matches!(
+            path.as_bytes(),
+            [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+        );
+        if !path.starts_with('/') && !drive {
+            return Err(Error::invalid_params(format!(
+                "path {path:?} is not absolute"
+            )));
+        }
+        if path.contains('\0') {
+            return Err(Error::invalid_params(format!("path {path:?} contains NUL")));
+        }
+        Ok(AbsPath(path))
+    }
+
     pub fn as_path(&self) -> &Path {
         Path::new(&self.0)
     }
@@ -2546,6 +2566,18 @@ mod tests {
           "defaultEnv": { "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/me", "USER": "me", "LANG": "C.UTF-8" },
           "collectedAtMs": 1763496000000u64
         })
+    }
+
+    #[test]
+    fn a_control_plane_names_a_path_of_either_system() {
+        for good in ["/", "/home/me", "C:/Users/me", r"c:\Users\me", "C:/"] {
+            assert_eq!(AbsPath::for_node(good).unwrap().as_str(), good);
+        }
+        for bad in ["", "me", "C:", "C:me", "1:/x", "../x", "C:/a\0b"] {
+            assert!(AbsPath::for_node(bad).is_err(), "{bad:?}");
+        }
+        // The wire's own reading is this system's.
+        assert_eq!(AbsPath::try_from("C:/Users/me").is_ok(), cfg!(windows));
     }
 
     #[test]

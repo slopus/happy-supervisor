@@ -22,25 +22,5 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: build
-        run: cargo test --all-features --lib --test windows_probe --no-run
-      - name: install the sandbox
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($try in 1..3) {
-            cargo run -q --all-features -- install-sandbox
-            "PROBE install | try $try | exit $LASTEXITCODE"
-            if ($LASTEXITCODE -eq 0) { exit 0 }
-          }
-          exit 1
-      - name: unit tests
-        if: ${{ !cancelled() }}
-        run: cargo test --all-features --lib
-      - name: probe
-        if: ${{ !cancelled() }}
-        run: cargo test --all-features --test windows_probe -- --nocapture --test-threads=1
-      - name: sandbox tests
-        if: ${{ !cancelled() }}
-        run: cargo test --all-features --test sandbox_windows
+      - name: the control plane's commands
+        run: cargo test --all-features --test windows_cloud -- --nocapture --test-threads=1

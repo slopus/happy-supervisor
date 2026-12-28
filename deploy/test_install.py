@@ -775,6 +775,7 @@ class PowerShellInstallTests(unittest.TestCase):
         self.env = {'PATH': f'{self.stub}:/usr/bin:/bin', 'HOME': str(self.root),
                     'MOCK_ROOT': str(self.root), 'TMPDIR': str(self.root),
                     'ProgramFiles': str(self.program_files), 'ProgramData': str(self.program_data),
+                    'SystemRoot': str(self.root / 'Windows'),
                     'LOCALAPPDATA': str(self.local), 'PROCESSOR_ARCHITECTURE': 'AMD64',
                     'HAPPY_INSTALL_BASE': BASE, 'POWERSHELL_TELEMETRY_OPTOUT': '1'}
 
@@ -807,8 +808,10 @@ class PowerShellInstallTests(unittest.TestCase):
         self.assertIn(['icacls', str(self.boot_dir), '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
                        '*S-1-5-32-544:(OI)(CI)F', f'*{PS_WINDOWS}:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX'], events)
         self.assertLess(events.index(install), events.index(self.exec('install-sandbox')))
-        self.assertIn(['Register-ScheduledTask', 'happy-supervisor', str(self.boot),
-                       f'run --dir "{self.boot_dir}" --base "{BASE}" -- run --state-dir "{self.state}"',
+        # Boot is a console program: conhost --headless keeps its window off the user's screen.
+        self.assertIn(['Register-ScheduledTask', 'happy-supervisor',
+                       str(self.root / 'Windows/System32/conhost.exe'),
+                       f'--headless "{self.boot}" run --dir "{self.boot_dir}" --base "{BASE}" -- run --state-dir "{self.state}"',
                        'BOX\\me', 'Limited'], events)
         self.assertEqual(events[-1], ['Start-ScheduledTask', 'happy-supervisor'])
         self.assertEqual((self.dir / 'happy-supervisor.cmd').read_text(),

@@ -156,10 +156,12 @@ try {
         Invoke-Supervisor $join
     }
 
-    # Boot, as this user at logon, not elevated, hidden, and restarted after a failure.
+    # Boot, as this user at logon, not elevated, and restarted after a failure. Boot is a console
+    # program, and -Hidden only hides the task in the scheduler's list: conhost --headless gives it,
+    # and the supervisor it starts, a console without a window on this user's screen.
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $action = New-ScheduledTaskAction -Execute $boot `
-        -Argument "run --dir `"$bootDir`" --base `"$base`" -- run --state-dir `"$state`""
+    $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\conhost.exe') `
+        -Argument "--headless `"$boot`" run --dir `"$bootDir`" --base `"$base`" -- run --state-dir `"$state`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $settings = New-ScheduledTaskSettingsSet -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

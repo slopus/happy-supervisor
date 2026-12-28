@@ -53,7 +53,8 @@ $env:HAPPY_JOIN_URL='…'; $env:HAPPY_JOIN_TOKEN='…'; irm https://get.happy.en
   when bubblewrap is missing, which it cannot install. NodeInfo reports `root: false,
   workloadUser: null`.
 * **Windows**, in an elevated PowerShell signed in as the user it runs as: `install-sandbox`, then
-  a scheduled task that runs boot, and boot the supervisor, as that user at logon, not elevated.
+  a scheduled task that runs boot, and boot the supervisor, as that user at logon, not elevated
+  and without a console window.
 
 On every platform the service is happy-supervisor-boot (docs/boot.md). It runs the supervisor and
 changes its version when the control plane asks (api.md, `node.upgrade`). The installers download

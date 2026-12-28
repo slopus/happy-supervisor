@@ -110,9 +110,10 @@ pub(super) fn access(path: &Path, token: HANDLE) -> io::Result<Access> {
 /// Seeing that a folder is there, and going through it: nothing of what it holds.
 const PASS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
 
-/// Whether `token` may pass through the folder at `path`.
+/// Whether `token` may see that the folder at `path` is there. Not whether it may go through:
+/// every account may on Windows, also where [`Ace::DenyRead`] says otherwise.
 pub(super) fn passes(path: &Path, token: HANDLE) -> io::Result<bool> {
-    Ok(granted(path, token)? & PASS == PASS)
+    Ok(granted(path, token)? & FILE_READ_ATTRIBUTES != 0)
 }
 
 fn granted(path: &Path, token: HANDLE) -> io::Result<u32> {

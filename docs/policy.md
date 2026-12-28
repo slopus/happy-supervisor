@@ -288,7 +288,8 @@ command had, since Windows writes an ACL change into every file below a folder, 
 command changes only what differs: a command runs as the free account that already has what it
 needs, else as an unused one, and an account given to another policy first loses the rest, with
 the files it made, which become the supervisor account's. Until then it owns them, and an owner
-may change a file's permissions, also where `write.deny` covers it. Each
+may change a file's permissions, also where `write.deny` covers it. A granted folder that someone
+renames keeps its ACEs under its new name, where no later command finds them to revoke. Each
 folder above a readable path also lets the account see it and pass through, not list it, because
 PowerShell looks at every parent. So `read.default: "deny"` is not
 exact on Windows: the command can still read what any local user can, such as the Windows and

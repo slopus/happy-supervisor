@@ -8,7 +8,7 @@
 //! changes: a holder killed halfway through a large folder leaves one that is done over.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead as _, Seek as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -168,10 +168,9 @@ impl Lease {
             Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(None),
             Err(err) => return Err(err),
         };
-        let entries = io::BufReader::new(&journal)
-            .lines()
-            .map(|line| line.map(|line| Entry::parse(&line)))
-            .collect::<io::Result<_>>()?;
+        let mut bytes = Vec::new();
+        (&journal).read_to_end(&mut bytes)?;
+        let entries = parse(&bytes);
         Ok(Some(Lease {
             slot: slot.clone(),
             group: Sid::parse(&slot.group_sid)?,
@@ -184,8 +183,11 @@ impl Lease {
     /// probably somebody else's, and taking it costs them.
     fn rank(&self, wants: &[Entry], used: SystemTime) -> (bool, usize, SystemTime) {
         let elses = |entry: &Entry| {
-            let below = |want: &Entry| !want.here() && entry.path.starts_with(&want.path);
-            !entry.here() && !wants.iter().any(below) && entry.path.exists()
+            let covers = |want: &Entry| {
+                *want == *entry
+                    || matches!(want.mark.as_str(), "w" | "r") && entry.path.starts_with(&want.path)
+            };
+            !entry.here() && !wants.iter().any(covers) && entry.path.exists()
         };
         let missing = wants
             .iter()
@@ -209,14 +211,16 @@ impl Lease {
         if others.is_empty() {
             return Ok(());
         }
-        let _changing = changing(dir)?;
-        let (account, me) = (install::sid_of(&self.slot.account)?, token::current_user()?);
         others.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
+        let changing = changing(dir)?;
         for entry in &others {
             entry.revoke(&self.group)?;
-            if !entry.here() {
-                acl::take_back(&entry.path, &account, &me);
-            }
+        }
+        // Looks at every file, which no other command need wait for.
+        drop(changing);
+        let (account, me) = (install::sid_of(&self.slot.account)?, token::current_user()?);
+        for entry in others.iter().filter(|entry| !entry.here()) {
+            acl::take_back(&entry.path, &account, &me);
         }
         self.entries.retain(|entry| entry.mark != entry.changing());
         self.save()
@@ -229,8 +233,10 @@ impl Lease {
         grant: Grant,
         change: impl FnOnce(&Sid) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.entries.retain(|entry| entry.path != path);
         let done = Entry::new(path, grant);
+        // A denied folder may be one to pass through too.
+        self.entries
+            .retain(|entry| entry.path != path || entry.here() != done.here());
         self.entries.push(Entry {
             mark: done.changing().to_owned(),
             ..done.clone()
@@ -242,26 +248,44 @@ impl Lease {
         self.save()
     }
 
-    /// Writes the journal over the old one, which is cut to length after: killed in between, it
-    /// says too much, never too little.
+    /// Writes the journal over the old one, ended by [`END`]: killed before the rest is cut off,
+    /// the rest is not read.
     fn save(&mut self) -> io::Result<()> {
         let mut text = String::new();
         for entry in &self.entries {
             text += &line(entry)?;
         }
+        text.push(END);
         self.journal.rewind()?;
         self.journal.write_all(text.as_bytes())?;
         self.journal.set_len(text.len() as u64)?;
         self.journal.sync_data()
     }
 
-    /// Revokes everything `slot` has, as uninstalling does. Not one in use.
+    /// Revokes everything `slot` has, as uninstalling does. A command that was just stopped gets
+    /// a moment to end.
     pub(super) fn clear(slot: &Slot, dir: &Path) -> io::Result<()> {
-        match Lease::open(slot, dir)? {
-            Some(mut lease) => lease.keep(dir, &[]),
-            None => Ok(()),
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(mut lease) = Lease::open(slot, dir)? {
+                return lease.keep(dir, &[]);
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::other("a command still runs in the sandbox"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Ends the journal. No path holds it.
+const END: char = '\0';
+
+/// An older supervisor's journal has no [`END`].
+fn parse(journal: &[u8]) -> Vec<Entry> {
+    let journal = journal.split(|&byte| byte == END as u8).next();
+    let text = String::from_utf8_lossy(journal.unwrap_or_default());
+    text.lines().map(Entry::parse).collect()
 }
 
 fn line(entry: &Entry) -> io::Result<String> {
@@ -296,9 +320,12 @@ mod tests {
         });
         for grant in [read, Grant::Pass] {
             let entry = Entry::new(Path::new(r"C:\a b\c"), grant);
-            assert_eq!(Entry::parse(line(&entry).unwrap().trim_end()), entry);
+            // What a longer journal left behind, cut inside a character.
+            let mut journal = (line(&entry).unwrap() + "\0").into_bytes();
+            journal.extend(b"\xad\nw C:\\old\n");
+            assert_eq!(parse(&journal), [entry]);
         }
-        let old = Entry::parse(r"C:\a b\c");
+        let old = parse(b"C:\\a b\\c\n").remove(0);
         assert_eq!(
             (old.mark.as_str(), &*old.path),
             (CHANGING, Path::new(r"C:\a b\c"))

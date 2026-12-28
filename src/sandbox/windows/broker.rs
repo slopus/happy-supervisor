@@ -160,7 +160,7 @@ fn wants(job: &Job, placeholders: &[PathBuf]) -> io::Result<Vec<(PathBuf, Grant)
         .iter()
         .filter(|(_, want)| want.read)
         .flat_map(|(path, _)| path.ancestors().skip(1))
-        .filter(|path| !trees.iter().any(|(tree, _)| tree == path))
+        .filter(|path| !trees.iter().any(|(tree, want)| want.read && tree == path))
         .map(Path::to_path_buf)
         .collect();
     let passed = passed.into_iter().map(|path| (path, Grant::Pass));

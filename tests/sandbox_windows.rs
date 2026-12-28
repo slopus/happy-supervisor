@@ -58,6 +58,7 @@ struct Grants {
     write: Vec<PathBuf>,
     write_deny: Vec<PathBuf>,
     write_default: Default,
+    read_default: Default,
     net: Net,
     local_bind: bool,
     /// Written, and named by TEMP and TMP.
@@ -74,6 +75,7 @@ fn grants(read: &[&Path], write: &[&Path]) -> Grants {
         write: owned(write),
         write_deny: Vec::new(),
         write_default: Default::Deny,
+        read_default: Default::Deny,
         net: Net::Host,
         local_bind: false,
         temp: None,
@@ -123,7 +125,7 @@ impl Grants {
         Policy {
             write_temp: false,
             services: Vec::new(),
-            read: rules(Default::Deny, &self.read, &self.read_deny),
+            read: rules(self.read_default, &self.read, &self.read_deny),
             write: rules(self.write_default, &self.write, &self.write_deny),
             network: match self.net {
                 Net::Host => Network::Host {
@@ -371,7 +373,7 @@ fn the_probe_reports_an_installed_sandbox() {
     let info = sandbox::probe();
     assert_eq!(info.status, SandboxStatus::Available);
     assert_eq!(info.mechanism, Mechanism::Windows);
-    assert_eq!(info.gaps.len(), 14);
+    assert_eq!(info.gaps.len(), 15);
     assert_eq!(sandbox::windows::proxy_ports(), Some(47800..=47999));
 }
 
@@ -824,6 +826,66 @@ fn accounts_that_go_round_never_keep_another_policys_folder() {
     seen.dedup();
     assert_eq!(seen.len(), held, "an account holds one policy's folder");
     assert!(held < folders.len(), "some account went round");
+}
+
+/// Agents' workspaces as Happy Cloud lays them out and states them: below a denied folder, with
+/// reads allowed by default. PowerShell works in its own, also when the person's whole folder is
+/// allowed around the denied one, each agent keeps its account, and neither sees the other's.
+#[test]
+fn workspaces_below_a_denied_folder() {
+    let _serial = serial();
+    for everything in [false, true] {
+        let tree = Tree::new();
+        let state = tree.path("state");
+        let of = |name: &str| {
+            let work = tree.path(&format!("cloud/work/{name}"));
+            std::fs::create_dir_all(work.join("tmp")).unwrap();
+            std::fs::write(work.join("mine.txt"), "mine\n").unwrap();
+            let mut policy = grants(&[], &[&work]).isolated().local_bind();
+            if everything {
+                policy.read.push(tree.root.clone());
+                policy.write.push(tree.root.clone());
+            }
+            policy.read_default = Default::Allow;
+            for hidden in [tree.path("cloud"), tree.path("cloud/work")] {
+                policy = policy.read_deny(&hidden).write_deny(&hidden);
+            }
+            policy.temp = Some(work.join("tmp"));
+            (work, policy)
+        };
+        let agents = [of("a"), of("b")];
+        let proxy = Endpoint::Tcp(
+            bind_in(sandbox::windows::proxy_ports().unwrap())
+                .local_addr()
+                .unwrap(),
+        );
+        let sh = |policy: &Grants, script: String| {
+            let net = NetPlan {
+                http: proxy.clone(),
+                socks: proxy.clone(),
+            };
+            run(policy, &state, Some(net), &powershell(&script))
+        };
+        let mut accounts = Vec::new();
+        for round in 0..2 {
+            for (i, (work, policy)) in agents.iter().enumerate() {
+                let script = format!(
+                    "$ErrorActionPreference = 'Stop'; Set-Location -LiteralPath '{}'; 'x' > made.txt; Get-Content made.txt",
+                    work.display()
+                );
+                let (outcome, output) = sh(policy, script);
+                assert_eq!(outcome, ok("x\n"), "{everything} {round} {i}: {output}");
+                let other = agents[1 - i].0.join("mine.txt");
+                let (outcome, output) = sh(policy, format!("Get-Content '{}'", other.display()));
+                assert_eq!(outcome, Denied, "{everything} {round} {i}: {output}");
+                accounts.push(groups(&work.join("mine.txt")));
+            }
+        }
+        if !everything {
+            assert_eq!(accounts[..2], accounts[2..], "each keeps its account");
+            assert_ne!(accounts[0], accounts[1]);
+        }
+    }
 }
 
 /// PowerShell looks at every folder on the way to its own; under the user's temp directory the

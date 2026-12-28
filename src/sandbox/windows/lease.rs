@@ -88,12 +88,12 @@ impl Entry {
     }
 
     fn revoke(&self, group: &Sid) -> io::Result<()> {
-        let revoked = if self.here() {
-            acl::revoke_here(&self.path, group)
-        } else {
-            acl::revoke(&self.path, group)
-        };
-        match revoked {
+        if self.here() {
+            // One that is not this account's to change was not changed either (broker.rs).
+            let _ = acl::revoke_here(&self.path, group);
+            return Ok(());
+        }
+        match acl::revoke(&self.path, group) {
             Err(err) if self.path.exists() => Err(err),
             _ => Ok(()),
         }
@@ -109,8 +109,8 @@ pub(super) struct Lease {
 
 impl Lease {
     /// Takes a free slot for a command that wants `wants`, waiting up to a minute for one: the
-    /// one that already has most of it and no other folder, else an unused one, else the closest
-    /// one unused for longest. What the slot has besides is revoked.
+    /// one that already has most of it and no other folder, else an unused one, else the one
+    /// unused for longest. What the slot has besides is revoked.
     pub(super) fn acquire(
         install: &Install,
         dir: &Path,
@@ -179,21 +179,16 @@ impl Lease {
         }))
     }
 
-    /// How good the slot is for `wants`, lowest first. One that has a folder outside of them is
-    /// probably somebody else's, and taking it costs them.
+    /// How good the slot is for `wants`, lowest first. One that would lose something is probably
+    /// somebody else's, and taking it costs them, and time.
     fn rank(&self, wants: &[Entry], used: SystemTime) -> (bool, usize, SystemTime) {
-        let elses = |entry: &Entry| {
-            let covers = |want: &Entry| {
-                *want == *entry
-                    || matches!(want.mark.as_str(), "w" | "r") && entry.path.starts_with(&want.path)
-            };
-            !entry.here() && !wants.iter().any(covers) && entry.path.exists()
-        };
+        let elses = |entry: &Entry| !entry.here() && !wants.contains(entry) && entry.path.exists();
+        let other = self.entries.iter().any(elses);
         let missing = wants
             .iter()
             .filter(|want| !self.entries.contains(want))
             .count();
-        (self.entries.iter().any(elses), missing, used)
+        (other, if other { 0 } else { missing }, used)
     }
 
     /// Revokes every entry that is not one of `wants`, deepest first.

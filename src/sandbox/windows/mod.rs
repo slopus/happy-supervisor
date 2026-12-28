@@ -57,7 +57,8 @@ const GAPS: &[&str] = &[
     "processes started through system services (WMI, Task Scheduler) leave the Job Object",
     "the sandbox can read the supervisor binary, which it runs as",
     "the sandbox shares the supervisor's window station and desktop",
-    "a command can change the permissions of a file it made, also where write.deny covers it; an account given to another policy no longer owns what it made, except a file made so that the supervisor's account may not open it",
+    "a command can change the permissions of a file it made, also where write.deny covers it; an account given to another policy no longer owns what it made, except a file made so that the supervisor's account may not open it, and keeps what such a file's own ACL gives it by name",
+    "a command can turn a granted folder it emptied into a link, and a later command is then given what the link points to",
     "a granted folder, or a file from one, that someone renames or moves on the same volume keeps its ACEs, so a later command run as that account can still reach it there",
 ];
 

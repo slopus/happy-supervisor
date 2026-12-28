@@ -98,6 +98,11 @@ impl Grants {
         self
     }
 
+    fn read_anywhere(mut self) -> Grants {
+        self.read_default = Default::Allow;
+        self
+    }
+
     fn isolated(mut self) -> Grants {
         self.net = Net::Isolated;
         self
@@ -374,7 +379,7 @@ fn the_probe_reports_an_installed_sandbox() {
     let info = sandbox::probe();
     assert_eq!(info.status, SandboxStatus::Available);
     assert_eq!(info.mechanism, Mechanism::Windows);
-    assert_eq!(info.gaps.len(), 15);
+    assert_eq!(info.gaps.len(), 16);
     assert_eq!(sandbox::windows::proxy_ports(), Some(47800..=47999));
 }
 
@@ -437,6 +442,14 @@ fn policy_combinations_and_their_outcomes() {
         (
             "read: the deny around that deeper allow",
             grants(&[&t("outside/inner")], &[]).read_deny(&t("outside")),
+            cmd(format!("type {}", p("outside/secret.txt"))),
+            Denied,
+        ),
+        (
+            "read: denied writing gives no reading, though reads are allowed by default",
+            grants(&[], &[&t("out")])
+                .read_anywhere()
+                .write_deny(&t("outside")),
             cmd(format!("type {}", p("outside/secret.txt"))),
             Denied,
         ),
@@ -847,7 +860,7 @@ fn workspaces_below_a_denied_folder() {
                 policy.read.push(tree.root.clone());
                 policy.write.push(tree.root.clone());
             }
-            policy.read_default = Default::Allow;
+            policy = policy.read_anywhere();
             for hidden in [tree.path("cloud"), tree.path("cloud/work")] {
                 policy = policy.read_deny(&hidden).write_deny(&hidden);
             }

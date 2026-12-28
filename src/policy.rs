@@ -636,6 +636,12 @@ impl ResolvedPolicy {
         self.read.allows(path) || self.write.allows(path)
     }
 
+    /// Whether an entry lets an operation read `path`, a canonical path, not only the default.
+    #[cfg(windows)]
+    pub(crate) fn lists_reading(&self, path: &Path) -> bool {
+        self.read.entry(path) == Some(true) || self.write.entry(path) == Some(true)
+    }
+
     /// Whether the policy lets an operation write `path`, a canonical path.
     pub fn can_write(&self, path: &Path) -> bool {
         self.write.allows(path)

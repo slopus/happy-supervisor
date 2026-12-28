@@ -188,11 +188,19 @@ fn confine_and_launch(
             .map_err(|err| Error::sandbox_unavailable(err.to_string()))?;
         let check = token::impersonation(&token::restricted(&account, &spec)?)?;
         let check = check.as_raw_handle() as HANDLE;
+        let exe = std::env::current_exe()?;
         let mut changing = None;
         for (path, grant) in wants {
             // The ACL as it is decides, not the journal: a folder may have been made again.
             let aces = match grant {
-                Grant::Tree(want) => acl::aces(*want, acl::access(path, check)?),
+                Grant::Tree(want) => {
+                    let has = acl::access(path, check)?;
+                    // Where only the default lets it read, it reads what every account may: a
+                    // path that is denied writing is not given to it for that.
+                    let listed = *path == exe || job.policy.lists_reading(path);
+                    let read = want.read && (has.read || listed);
+                    acl::aces(Access { read, ..*want }, has)
+                }
                 Grant::Pass if acl::passes(path, check)? => continue,
                 Grant::Pass => Vec::new(),
             };

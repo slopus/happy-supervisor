@@ -931,7 +931,9 @@ A backgrounded process that later exits reports `exited` or `signaled` as usual.
 `exec.exit` is sent after the last `exec.output` of the process, and is never dropped.
 `logBytes` is the total output the process produced. After the process exits, the node waits
 for its stdout and stderr to close, or for them to stay silent for 100 ms, since processes it
-left behind may hold them open. Output those leftovers write later is neither sent nor logged.
+left behind may hold them open. Output those leftovers write later is neither sent nor logged. On
+Windows a leftover that keeps writing keeps the process running, so `exec.kill` and the timeout
+still end it, and what is left is ended with the process.
 
 ### `exec.timedOut` (event)
 

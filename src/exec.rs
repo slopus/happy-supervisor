@@ -872,6 +872,10 @@ impl Waiter {
         if let Err(err) = process::wait_exit(&child) {
             tracing::warn!("waiting for {} failed: {err}", self.exec_id);
         }
+        // Once reaped, a process group's ID may be another's. A Job Object stays this command's,
+        // and what is left in it may hold the pipes for as long as it writes, so a stop or a
+        // timeout still reaches it.
+        #[cfg(unix)]
         if let Some(running) = lock(&self.inner.table).running(&self.exec_id, &self.output) {
             running.reaping = true;
         }

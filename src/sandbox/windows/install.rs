@@ -15,6 +15,9 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
     UF_PASSWD_CANT_CHANGE, UF_SCRIPT, USER_INFO_1, USER_INFO_1003, USER_PRIV_USER,
 };
 use windows_sys::Win32::Security::{LookupAccountNameW, LookupAccountSidW, SID_NAME_USE};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, REG_DWORD, RegDeleteKeyValueW, RegSetKeyValueW,
+};
 
 use super::net;
 use super::win::{Sid, check, check_code, protect, random, unprotect, wide};
@@ -244,6 +247,7 @@ fn install(accounts: usize, proxy_ports: RangeInclusive<u16>) -> io::Result<Stri
             let group = format!("{account}-files");
             let password = new_password()?;
             ensure_user(&account, &password)?;
+            hide(&account)?;
             ensure_group(&group, "happy-supervisor sandbox file access, one account")?;
             let account_sid = sid_of(&account)?;
             let net_groups = net.groups().iter().map(|&i| NET_GROUPS[i]);
@@ -309,6 +313,7 @@ fn uninstall() -> io::Result<String> {
     for account in accounts {
         ignore_missing(delete_user(&account))?;
         ignore_missing(delete_group(&format!("{account}-files")))?;
+        unhide(&account)?;
     }
     for name in NET_GROUPS {
         ignore_missing(delete_group(name))?;
@@ -387,6 +392,41 @@ fn new_password() -> io::Result<String> {
     random(&mut bytes)?;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
     Ok(format!("{hex}aA1!"))
+}
+
+/// Accounts named here with 0 are left off the sign-in screen.
+const HIDDEN: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList";
+
+/// Keeps `account` off the computer's sign-in screen, which lists every member of Users.
+fn hide(account: &str) -> io::Result<()> {
+    let shown = 0u32;
+    // SAFETY: NUL-terminated strings and a DWORD of the size passed.
+    check_code(unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(HIDDEN).as_ptr(),
+            wide(account).as_ptr(),
+            REG_DWORD,
+            (&raw const shown).cast(),
+            size_of::<u32>() as u32,
+        )
+    })
+}
+
+fn unhide(account: &str) -> io::Result<()> {
+    // SAFETY: NUL-terminated strings.
+    let removed = check_code(unsafe {
+        RegDeleteKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(HIDDEN).as_ptr(),
+            wide(account).as_ptr(),
+        )
+    });
+    match removed {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 fn ensure_user(name: &str, password: &str) -> io::Result<()> {

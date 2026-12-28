@@ -109,6 +109,10 @@ speaks the channel takes the end of stdin as its signal to stop (`bye` with `shu
 every platform. After 5 s, boot sends `SIGTERM` on Unix, for a supervisor that does not read the
 channel. After 5 s more, boot kills it.
 
+On Windows boot stops the supervisor and exits when the console it was started on goes away. The
+scheduled task starts boot on a console without a window (`conhost.exe --headless`), and stopping
+the task ends only that.
+
 An upgrade restarts the supervisor. The supervisor kills its commands when it exits (architecture.md,
 Process lifetime), so the control plane should ask for an upgrade only when the node is idle. The
 new supervisor starts a new session (api.md, Lost sessions).

@@ -126,8 +126,16 @@ pub fn run(config: Config) -> Result<i32, String> {
         pending: None,
         restart_at: None,
     };
+    #[cfg(windows)]
+    let on_console = has_console();
     boot.start()?;
     loop {
+        // Stopping the scheduled task ends only the console it started boot on (deploy/install.ps1).
+        #[cfg(windows)]
+        if on_console && !has_console() {
+            boot.stop();
+            return Ok(0);
+        }
         match incoming.recv_timeout(Duration::from_millis(100)) {
             Ok(event) => boot.handle(event),
             Err(RecvTimeoutError::Timeout) => {}
@@ -137,6 +145,17 @@ pub fn run(config: Config) -> Result<i32, String> {
             return Ok(code);
         }
     }
+}
+
+/// Whether this process has a console that still answers.
+#[cfg(windows)]
+fn has_console() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleCP() -> u32;
+    }
+    // SAFETY: no arguments; 0 without a console.
+    unsafe { GetConsoleCP() != 0 }
 }
 
 impl Boot {
@@ -689,5 +708,89 @@ while read -r line; do echo "1.0.0 $line" >> "$LOG"; exit 3; done"#,
         // Downloaded again: the file is as released, without the line the first run added.
         let script = std::fs::read_to_string(&binary).unwrap();
         assert!(script.ends_with("exit 3; done\n"), "{script}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::fetch::tests::Server;
+    use crate::testkit::Signer;
+
+    const DIR: &str = "HAPPY_BOOT_TEST_DIR";
+
+    fn dir() -> PathBuf {
+        std::env::var_os(DIR).expect("run by the test").into()
+    }
+
+    /// The arguments that run the ignored test `name` of this program.
+    fn only(name: &str) -> [String; 4] {
+        [
+            format!("supervise::windows_tests::{name}"),
+            "--exact".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ]
+    }
+
+    /// The scheduled task's boot: stopping the task ends its `conhost.exe` alone.
+    #[test]
+    fn boot_and_its_supervisor_stop_with_the_console_they_were_started_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut console = Command::new("conhost.exe")
+            .arg("--headless")
+            .arg(std::env::current_exe().unwrap())
+            .args(only("as_boot"))
+            .env(DIR, dir.path())
+            // It ends at the end of its input, which the scheduled task gives it none of.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let within = |file: &str, seconds: u64| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < deadline {
+                if dir.path().join(file).exists() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(within("supervisor-started", 60));
+        assert!(!within("boot-stopped", 3), "it runs while its console does");
+        console.kill().unwrap();
+        console.wait().unwrap();
+        assert!(within("supervisor-stopped", 20) && within("boot-stopped", 20));
+    }
+
+    #[test]
+    #[ignore = "a process of the test above"]
+    fn as_boot() {
+        let (server, signer) = (Server::start(), Signer::new());
+        let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        server.release(&signer, "1.0.0", &program);
+        let store = Store::open(dir().join("boot"), vec![signer.public()]).unwrap();
+        let args = only("as_supervisor").map(Into::into).to_vec();
+        let config = Config::new(store, Fetcher::new(&server.base).unwrap(), args);
+        config
+            .fetcher
+            .fetch(&config.store, "1.0.0", |_| {})
+            .unwrap();
+        let state = store::State {
+            current: Some("1.0.0".into()),
+            previous: None,
+        };
+        config.store.save(&state).unwrap();
+        assert_eq!(run(config), Ok(0));
+        std::fs::write(dir().join("boot-stopped"), "").unwrap();
+    }
+
+    #[test]
+    #[ignore = "a process of the test above"]
+    fn as_supervisor() {
+        std::fs::write(dir().join("supervisor-started"), "").unwrap();
+        for _ in std::io::stdin().lines() {}
+        std::fs::write(dir().join("supervisor-stopped"), "").unwrap();
     }
 }

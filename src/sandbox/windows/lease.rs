@@ -1,14 +1,18 @@
-//! Exclusive use of one sandbox account. The lease file doubles as the journal of the paths
-//! whose ACL names the slot's group: it is held open without sharing for the lease's lifetime,
-//! and the next holder of a slot whose last holder died (a killed exec) revokes what it lists.
+//! Exclusive use of one sandbox account. An account's folder permissions stay when its lease ends:
+//! Windows writes an inherited ACE into every file below a folder, seconds for a large one, so a
+//! command that finds its own there changes nothing. The lease file, held open without sharing
+//! for the lease's lifetime, is the journal of the paths whose ACL names the slot's group. Whoever
+//! leases the slot next first revokes what it does not want itself, so an account only ever
+//! reaches what the command it runs may reach. A path is journaled as [`CHANGING`] while its ACL
+//! changes: a holder killed halfway through a large folder leaves one that is done over.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead as _, Seek as _, Write as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use super::acl;
+use super::acl::{self, Access};
 use super::install::{Install, NetProfile, Slot};
 use super::win::Sid;
 
@@ -16,36 +20,121 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// How long an operation waits for a free account before it fails.
 const WAIT: Duration = Duration::from_secs(60);
 
+/// What a slot's group has at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
+    /// The folder and everything below it, or the file.
+    Tree(Access),
+    /// The folder alone, to pass through on the way to a grant below it.
+    Pass,
+}
+
+impl Grant {
+    fn mark(self) -> &'static str {
+        match self {
+            Grant::Pass => "^",
+            Grant::Tree(Access { read, write }) => match (read, write) {
+                (_, true) => "w",
+                (true, false) => "r",
+                (false, false) => "-",
+            },
+        }
+    }
+}
+
+/// The marks of a path whose ACL is being changed, and of a folder where only its own is: no
+/// grant's, so never one to keep.
+const CHANGING: &str = "?";
+const CHANGING_HERE: &str = "?^";
+
+/// One journal line, `<mark> <path>`. A line without a mark is an older supervisor's, and as
+/// good as [`CHANGING`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    mark: String,
+    path: PathBuf,
+}
+
+impl Entry {
+    fn new(path: &Path, grant: Grant) -> Entry {
+        Entry {
+            mark: grant.mark().to_owned(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn parse(line: &str) -> Entry {
+        let (mark, path) = match line.split_once(' ') {
+            Some((mark @ ("^" | "w" | "r" | "-" | CHANGING | CHANGING_HERE), path)) => (mark, path),
+            _ => (CHANGING, line),
+        };
+        Entry {
+            mark: mark.to_owned(),
+            path: path.into(),
+        }
+    }
+
+    /// Its mark while its ACL changes. Revoking a folder's own ACE as if it reached below would
+    /// rewrite everything in it, which may be the person's whole profile.
+    fn changing(&self) -> &'static str {
+        match self.mark.as_str() {
+            "^" | CHANGING_HERE => CHANGING_HERE,
+            _ => CHANGING,
+        }
+    }
+
+    fn revoke(&self, group: &Sid) -> io::Result<()> {
+        let revoked = if self.changing() == CHANGING_HERE {
+            acl::revoke_here(&self.path, group)
+        } else {
+            acl::revoke(&self.path, group)
+        };
+        match revoked {
+            Err(err) if self.path.exists() => Err(err),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(super) struct Lease {
     pub slot: Slot,
     pub group: Sid,
     journal: File,
-    paths: Vec<PathBuf>,
+    entries: Vec<Entry>,
 }
 
 impl Lease {
-    /// Takes the first free slot, waiting up to a minute for one.
-    pub(super) fn acquire(install: &Install, dir: &Path, net: NetProfile) -> io::Result<Lease> {
+    /// Takes a free slot for a command that wants `wants`, waiting up to a minute for one: the
+    /// one that already has most of it and nothing else, else an unused one, else the closest one
+    /// unused for longest. What the slot has besides is revoked.
+    pub(super) fn acquire(
+        install: &Install,
+        dir: &Path,
+        net: NetProfile,
+        wants: &[(PathBuf, Grant)],
+    ) -> io::Result<Lease> {
         let deadline = Instant::now() + WAIT;
         let slots: Vec<&Slot> = install
             .slots
             .iter()
             .filter(|slot| slot.net == net)
             .collect();
+        let wants: Vec<Entry> = wants
+            .iter()
+            .map(|(path, grant)| Entry::new(path, *grant))
+            .collect();
         loop {
+            let mut free = Vec::new();
             for slot in &slots {
-                let opened = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .share_mode(0)
-                    .open(dir.join(format!("lease-{}", slot.account)));
-                match opened {
-                    Ok(journal) => return Lease::take((*slot).clone(), journal),
-                    Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
-                    Err(err) => return Err(err),
+                if let Some(lease) = Lease::open(slot, dir)? {
+                    let used = lease.journal.metadata()?.modified()?;
+                    free.push((lease.rank(&wants, used), lease));
                 }
+            }
+            // The others are free again once dropped here.
+            if let Some((_, mut lease)) = free.into_iter().min_by_key(|(rank, _)| *rank) {
+                lease.keep(dir, &wants)?;
+                return Ok(lease);
             }
             if Instant::now() > deadline {
                 return Err(io::Error::new(
@@ -61,47 +150,150 @@ impl Lease {
         }
     }
 
-    fn take(slot: Slot, journal: File) -> io::Result<Lease> {
-        let group = Sid::parse(&slot.group_sid)?;
-        let mut lease = Lease {
-            slot,
-            group,
-            journal,
-            paths: Vec::new(),
+    /// The slot's journal, or `None` while another operation holds it.
+    fn open(slot: &Slot, dir: &Path) -> io::Result<Option<Lease>> {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(format!("lease-{}", slot.account)));
+        let journal = match opened {
+            Ok(journal) => journal,
+            Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(None),
+            Err(err) => return Err(err),
         };
-        let stale: Vec<PathBuf> = io::BufReader::new(&lease.journal)
+        let entries = io::BufReader::new(&journal)
             .lines()
-            .map(|line| line.map(PathBuf::from))
+            .map(|line| line.map(|line| Entry::parse(&line)))
             .collect::<io::Result<_>>()?;
-        lease.paths = stale;
-        lease.revoke_all()?;
-        Ok(lease)
+        Ok(Some(Lease {
+            slot: slot.clone(),
+            group: Sid::parse(&slot.group_sid)?,
+            journal,
+            entries,
+        }))
     }
 
-    /// Notes `path` before its ACL changes, so a holder that dies mid-change is cleaned up too.
-    pub(super) fn record(&mut self, path: &Path) -> io::Result<()> {
-        let line = path
-            .to_str()
-            .ok_or_else(|| io::Error::other(format!("{} is not UTF-8", path.display())))?;
-        writeln!(self.journal, "{line}")?;
-        self.journal.sync_data()?;
-        self.paths.push(path.to_path_buf());
-        Ok(())
+    /// How good the slot is for `wants`, lowest first. One with anything else is probably
+    /// somebody else's, and taking it costs them.
+    fn rank(&self, wants: &[Entry], used: SystemTime) -> (bool, usize, SystemTime) {
+        let other = self
+            .entries
+            .iter()
+            .any(|entry| !wants.contains(entry) && entry.path.exists());
+        let missing = wants
+            .iter()
+            .filter(|want| !self.entries.contains(want))
+            .count();
+        (other, missing, used)
     }
 
-    /// Revokes every ACE this lease added, deepest first, and empties the journal.
-    pub(super) fn revoke_all(&mut self) -> io::Result<()> {
-        let mut paths = std::mem::take(&mut self.paths);
-        paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        paths.dedup();
-        for path in &paths {
-            match acl::revoke(path, &self.group) {
-                Err(err) if path.exists() => return Err(err),
-                _ => {}
+    /// Revokes every entry that is not one of `wants`, deepest first.
+    fn keep(&mut self, dir: &Path, wants: &[Entry]) -> io::Result<()> {
+        self.entries.retain(|entry| entry.path.exists());
+        let mut others = Vec::new();
+        for entry in &mut self.entries {
+            if !wants.contains(entry) {
+                others.push(entry.clone());
+                entry.mark = entry.changing().to_owned();
             }
         }
-        self.journal.set_len(0)?;
+        // Also what makes the slot the one used last.
+        self.save()?;
+        if others.is_empty() {
+            return Ok(());
+        }
+        let _changing = changing(dir)?;
+        others.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
+        for entry in &others {
+            entry.revoke(&self.group)?;
+        }
+        self.entries.retain(|entry| entry.mark != entry.changing());
+        self.save()
+    }
+
+    /// Changes the ACL at `path` with `change`, journaled before and after.
+    pub(super) fn change(
+        &mut self,
+        path: &Path,
+        grant: Grant,
+        change: impl FnOnce(&Sid) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.entries.retain(|entry| entry.path != path);
+        let done = Entry::new(path, grant);
+        self.entries.push(Entry {
+            mark: done.changing().to_owned(),
+            ..done.clone()
+        });
+        self.save()?;
+        change(&self.group)?;
+        self.entries.pop();
+        self.entries.push(done);
+        self.save()
+    }
+
+    /// Writes the journal over the old one, which is cut to length after: killed in between, it
+    /// says too much, never too little.
+    fn save(&mut self) -> io::Result<()> {
+        let mut text = String::new();
+        for entry in &self.entries {
+            text += &line(entry)?;
+        }
         self.journal.rewind()?;
+        self.journal.write_all(text.as_bytes())?;
+        self.journal.set_len(text.len() as u64)?;
         self.journal.sync_data()
+    }
+
+    /// Revokes everything `slot` has, as uninstalling does. Not one in use.
+    pub(super) fn clear(slot: &Slot, dir: &Path) -> io::Result<()> {
+        match Lease::open(slot, dir)? {
+            Some(mut lease) => lease.keep(dir, &[]),
+            None => Ok(()),
+        }
+    }
+}
+
+fn line(entry: &Entry) -> io::Result<String> {
+    let path = entry
+        .path
+        .to_str()
+        .ok_or_else(|| io::Error::other(format!("{} is not UTF-8", entry.path.display())))?;
+    Ok(format!("{} {path}\n", entry.mark))
+}
+
+/// Held while ACLs change: two accounts given the same folder at once would each read its ACL
+/// and write back one without the other's change.
+pub(super) fn changing(dir: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("acl.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_lines_read_back_and_an_older_one_matches_nothing() {
+        let read = Grant::Tree(Access {
+            read: true,
+            write: false,
+        });
+        for grant in [read, Grant::Pass] {
+            let entry = Entry::new(Path::new(r"C:\a b\c"), grant);
+            assert_eq!(Entry::parse(line(&entry).unwrap().trim_end()), entry);
+        }
+        let old = Entry::parse(r"C:\a b\c");
+        assert_eq!(
+            (old.mark.as_str(), &*old.path),
+            (CHANGING, Path::new(r"C:\a b\c"))
+        );
     }
 }

@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::acl::{self, Access};
 use super::install::{self, Install};
-use super::lease::Lease;
+use super::lease::{self, Grant, Lease};
 use super::token::{self, TokenSpec};
 use super::win::{check, owned, wide};
 use crate::error::{Error, ErrorKind, Result};
@@ -134,28 +134,47 @@ fn run(
         Err(err) => return Err((unavailable(err), status)),
     };
     let net = install::NetProfile::of(job.policy.network());
-    let mut lease = match Lease::acquire(&install, &install::dir(), net) {
+    let wants = match wants(job, placeholders) {
+        Ok(wants) => wants,
+        Err(err) => return Err((unavailable(err), status)),
+    };
+    let mut lease = match Lease::acquire(&install, &install::dir(), net, &wants) {
         Ok(lease) => lease,
         Err(err) => return Err((unavailable(err), status)),
     };
-    let result = confine_and_launch(&install, &mut lease, job, placeholders, status, stdin);
-    // The runner and the command have exited (or never started): nothing uses the ACEs now.
-    let revoked = lease.revoke_all();
-    match (result, revoked) {
-        (Ok(code), Ok(())) => Ok(code),
-        (Ok(code), Err(err)) => {
-            eprintln!("happy-supervisor __sandbox: cannot revoke the sandbox's ACEs: {err}");
-            Ok(code)
-        }
-        (Err(failed), _) => Err(failed),
-    }
+    confine_and_launch(&install, &mut lease, job, &wants, status, stdin)
+}
+
+/// What the command's account is to have, and where: the policy's paths, the helper itself, and
+/// the way to each granted path, which Windows shells look at folder by folder.
+fn wants(job: &Job, placeholders: &[PathBuf]) -> io::Result<Vec<(PathBuf, Grant)>> {
+    let mut trees = super::targets(job.policy.layers(), placeholders);
+    trees.push((
+        std::env::current_exe()?,
+        Access {
+            read: true,
+            write: false,
+        },
+    ));
+    let passed: std::collections::BTreeSet<PathBuf> = trees
+        .iter()
+        .filter(|(_, want)| want.read)
+        .flat_map(|(path, _)| path.ancestors().skip(1))
+        .filter(|path| !trees.iter().any(|(tree, _)| tree == path))
+        .map(Path::to_path_buf)
+        .collect();
+    let passed = passed.into_iter().map(|path| (path, Grant::Pass));
+    let trees = trees
+        .into_iter()
+        .map(|(path, want)| (path, Grant::Tree(want)));
+    Ok(trees.chain(passed).collect())
 }
 
 fn confine_and_launch(
     install: &Install,
     lease: &mut Lease,
     job: &Job,
-    placeholders: &[PathBuf],
+    wants: &[(PathBuf, Grant)],
     status: Option<File>,
     stdin: File,
 ) -> std::result::Result<u32, Failed> {
@@ -168,24 +187,34 @@ fn confine_and_launch(
         let account = token::logon(&lease.slot.account, &password)
             .map_err(|err| Error::sandbox_unavailable(err.to_string()))?;
         let check = token::impersonation(&token::restricted(&account, &spec)?)?;
-        let exe = std::env::current_exe()?;
-        let mut targets = super::targets(job.policy.layers(), placeholders);
-        targets.push((
-            exe,
-            Access {
-                read: true,
-                write: false,
-            },
-        ));
-        for (path, want) in targets {
-            let has = acl::access(&path, check.as_raw_handle() as HANDLE)?;
-            let aces = acl::aces(want, has);
-            if aces.is_empty() {
+        let check = check.as_raw_handle() as HANDLE;
+        let mut changing = None;
+        for (path, grant) in wants {
+            // The ACL as it is decides, not the journal: a folder may have been made again.
+            let aces = match grant {
+                Grant::Tree(want) => acl::aces(*want, acl::access(path, check)?),
+                Grant::Pass if acl::passes(path, check)? => continue,
+                Grant::Pass => Vec::new(),
+            };
+            if aces.is_empty() && *grant != Grant::Pass {
                 continue;
             }
-            lease.record(&path)?;
-            acl::add(&path, &lease.group, &aces).map_err(|err| cannot_enforce(&path, err))?;
+            if changing.is_none() {
+                changing = Some(lease::changing(&install::dir())?);
+            }
+            lease
+                .change(path, *grant, |group| match grant {
+                    Grant::Tree(_) => acl::add(path, group, &aces),
+                    // Programs reach the folder without it, all but the shells that look at each
+                    // parent; one that is not this account's to change is left alone.
+                    Grant::Pass => {
+                        let _ = acl::pass(path, group);
+                        Ok(())
+                    }
+                })
+                .map_err(|err| cannot_enforce(path, err))?;
         }
+        drop(changing);
         Ok((password, spec))
     })();
     let (password, spec) = match prepared {

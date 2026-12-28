@@ -196,8 +196,7 @@ fn powershell(script: &str) -> Vec<String> {
 
 const TCP_LISTEN: &str = "$ErrorActionPreference = 'Stop'; $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); 'bound'";
 
-/// One test at a time, so each lease takes the first account and a test can tell which one
-/// a killed broker held.
+/// One test at a time, so a test can tell which account a command got.
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL
@@ -636,7 +635,7 @@ fn policy_combinations_and_their_outcomes() {
 }
 
 /// Every ACE is inherited by the whole tree below its path, which Windows writes file by file
-/// when the ACE is added and again when it is revoked.
+/// when the ACE is added.
 #[test]
 fn a_grant_reaches_the_bottom_of_a_large_tree() {
     let _serial = serial();
@@ -717,46 +716,112 @@ fn icacls(path: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// A broker killed while its command runs leaves its ACEs; the next lease of that account
-/// revokes them from the journal before adding its own.
+/// The sandbox accounts' groups named in `path`'s ACL.
+fn groups(path: &Path) -> Vec<String> {
+    let acl = icacls(path);
+    let mut groups: Vec<String> = acl
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|word| word.starts_with("happy-sbx-"))
+        .map(str::to_string)
+        .collect();
+    groups.sort();
+    groups.dedup();
+    groups
+}
+
+/// The account's permissions stay, so the next command with the same policy finds them, also
+/// after a broker was killed. A command with another policy gets another account.
 #[test]
-fn the_next_lease_revokes_what_a_killed_broker_left() {
+fn an_account_keeps_its_folders_for_the_next_command() {
     let _serial = serial();
     let tree = Tree::new();
-    let out = tree.path("out");
-    let mut started = start(
+    let (out, state) = (tree.path("out"), tree.path("state"));
+    let write = |name: &str| cmd(format!(r"echo x>{}\{name}", out.display()));
+    let (outcome, output) = run(&grants(&[], &[&out]), &state, None, &write("a"));
+    assert_eq!(outcome, ok(""), "{output}");
+    let first = groups(&out);
+    assert_eq!(first.len(), 1, "{}", icacls(&out));
+
+    let mut killed = start(
         &grants(&[], &[&out]),
-        &tree.path("state"),
+        &state,
         None,
-        &cmd(r"echo started& ping -n 60 127.0.0.1 >NUL".to_string()),
+        &cmd("echo started& ping -n 60 127.0.0.1 >NUL".to_string()),
     );
     let mut line = [0u8; 9];
-    started
-        .child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut line)
-        .unwrap();
+    let stdout = killed.child.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut line).unwrap();
     assert_eq!(&line, b"started\r\n");
-    assert!(icacls(&out).contains("happy-sbx-"), "{}", icacls(&out));
-    started.child.kill().unwrap();
-    started.child.wait().unwrap();
-    assert!(
-        icacls(&out).contains("happy-sbx-"),
-        "the broker revoked nothing"
-    );
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+
+    let (outcome, output) = run(&grants(&[], &[&out]), &state, None, &write("b"));
+    assert_eq!(outcome, ok(""), "{output}");
+    assert_eq!(groups(&out), first, "the same account, all along");
 
     let data = tree.path("data");
-    let (outcome, output) = run(
-        &grants(&[&data], &[]),
-        &tree.path("state"),
-        None,
-        &cmd(format!(r"echo x>{}\after", out.display())),
-    );
+    let (outcome, output) = run(&grants(&[&data], &[]), &state, None, &write("c"));
     assert_eq!(outcome, Denied, "{output}");
-    assert!(!icacls(&out).contains("happy-sbx-"), "{}", icacls(&out));
-    assert!(!icacls(&data).contains("happy-sbx-"), "{}", icacls(&data));
+    assert_eq!(groups(&out), first, "the first account keeps its folder");
+    assert_eq!(groups(&data).len(), 1);
+    assert_ne!(groups(&data), first);
+}
+
+/// More policies than accounts: each reaches its own folder and none of the others', whichever
+/// account it gets, and an account given to another policy loses the folder it had.
+#[test]
+fn accounts_that_go_round_never_keep_another_policys_folder() {
+    let _serial = serial();
+    let tree = Tree::new();
+    let state = tree.path("state");
+    let folders: Vec<PathBuf> = (0..10)
+        .map(|i| {
+            let folder = tree.path(&format!("agents/a{i}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("mine.txt"), "mine\n").unwrap();
+            folder
+        })
+        .collect();
+    for (i, folder) in folders.iter().enumerate() {
+        let policy = grants(&[], &[folder]);
+        let read = |folder: &Path| cmd(format!(r"type {}\mine.txt", folder.display()));
+        let (outcome, output) = run(&policy, &state, None, &read(folder));
+        assert_eq!(outcome, ok("mine\n"), "{i}: {output}");
+        let other = &folders[(i + folders.len() - 1) % folders.len()];
+        let (outcome, output) = run(&policy, &state, None, &read(other));
+        assert_eq!(outcome, Denied, "{i}: {output}");
+    }
+    let mut seen = Vec::new();
+    for folder in &folders {
+        let groups = groups(folder);
+        assert!(groups.len() <= 1, "{}", icacls(folder));
+        seen.extend(groups);
+    }
+    let held = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), held, "an account holds one policy's folder");
+    assert!(held < folders.len(), "some account went round");
+}
+
+/// PowerShell looks at every folder on the way to its own; under the user's temp directory the
+/// sandbox's account could see none of them.
+#[test]
+fn powershell_works_in_a_folder_of_the_profile() {
+    let _serial = serial();
+    let tree = Tree::new();
+    let (out, state) = (tree.path("out"), tree.path("state"));
+    let policy = grants(&[], &[&out]).temp(&tree.path("tmp"));
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Set-Location '{}'; 'x' > made.txt; Get-Content made.txt",
+        out.display()
+    );
+    let (outcome, output) = run(&policy, &state, None, &powershell(&script));
+    assert_eq!(outcome, ok("x\n"), "{output}");
+    // Passing through a folder shows none of what it holds.
+    let list = cmd(format!("dir /b {}", tree.root.display()));
+    let (outcome, output) = run(&policy, &state, None, &list);
+    assert_eq!(outcome, Denied, "{output}");
 }
 
 fn confinement(tree: &Tree, read: &[&str], write: &[&str]) -> Confinement {

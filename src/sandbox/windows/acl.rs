@@ -3,28 +3,35 @@
 // the masks leave SYNCHRONIZE and READ_CONTROL alone, and what to add is decided by an access
 // check against the sandbox's own token instead of by scanning ACEs.
 
-//! File ACEs for one lease. Every ACE names the slot's group; [`revoke`] removes them all.
+//! File ACEs for one slot. Every ACE names the slot's group; [`revoke`] removes them all.
 
+use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::Authorization::{
-    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, REVOKE_ACCESS,
-    SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+    REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACL, AccessCheck, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
-    GROUP_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl, InitializeSecurityDescriptor,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERIT_REQ,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_EXECUTE,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_DATA, FILE_READ_EA,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL,
+    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+use windows_sys::Win32::System::SystemServices::{MAXIMUM_ALLOWED, SECURITY_DESCRIPTOR_REVISION};
 
 use super::win::{Local, Sid, check, check_code, wide};
 
@@ -93,6 +100,22 @@ pub(super) fn aces(want: Access, has: Access) -> Vec<Ace> {
 
 /// What `token` (an impersonation token) may do at `path` by its current ACL.
 pub(super) fn access(path: &Path, token: HANDLE) -> io::Result<Access> {
+    let granted = granted(path, token)?;
+    Ok(Access {
+        read: granted & FILE_READ_DATA != 0,
+        write: granted & FILE_WRITE_DATA != 0,
+    })
+}
+
+/// Seeing that a folder is there, and going through it: nothing of what it holds.
+const PASS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE;
+
+/// Whether `token` may pass through the folder at `path`.
+pub(super) fn passes(path: &Path, token: HANDLE) -> io::Result<bool> {
+    Ok(granted(path, token)? & PASS == PASS)
+}
+
+fn granted(path: &Path, token: HANDLE) -> io::Result<u32> {
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: a NUL-terminated path in; the descriptor out is LocalAlloc'd.
     check_code(unsafe {
@@ -132,13 +155,7 @@ pub(super) fn access(path: &Path, token: HANDLE) -> io::Result<Access> {
         )
     })
     .map_err(|err| at(path, err))?;
-    if status == 0 {
-        granted = 0;
-    }
-    Ok(Access {
-        read: granted & FILE_READ_DATA != 0,
-        write: granted & FILE_WRITE_DATA != 0,
-    })
+    Ok(if status == 0 { 0 } else { granted })
 }
 
 /// Adds `aces` for `sid` at `path`, inherited by everything below a directory.
@@ -158,6 +175,16 @@ pub(super) fn add(path: &Path, sid: &Sid, aces: &[Ace]) -> io::Result<()> {
 /// Removes every ACE for `sid` at `path`, and the copies its inheritance put below it.
 pub(super) fn revoke(path: &Path, sid: &Sid) -> io::Result<()> {
     set_entries(path, &[explicit(sid, 0, REVOKE_ACCESS, 0)])
+}
+
+/// Lets `sid` pass through the folder at `path`, and nothing below it.
+pub(super) fn pass(path: &Path, sid: &Sid) -> io::Result<()> {
+    set_entry_here(path, &explicit(sid, PASS, GRANT_ACCESS, 0))
+}
+
+/// Removes every ACE for `sid` at the folder `path` alone.
+pub(super) fn revoke_here(path: &Path, sid: &Sid) -> io::Result<()> {
+    set_entry_here(path, &explicit(sid, 0, REVOKE_ACCESS, 0))
 }
 
 fn explicit(sid: &Sid, mask: u32, mode: i32, inheritance: u32) -> EXPLICIT_ACCESS_W {
@@ -215,6 +242,75 @@ fn set_entries(path: &Path, entries: &[EXPLICIT_ACCESS_W]) -> io::Result<()> {
             std::ptr::null(),
         )
     })
+    .map_err(|err| at(path, err))
+}
+
+/// Merges `entry` into the DACL of one folder, which may be the person's whole profile:
+/// SetNamedSecurityInfoW would write the inheritable ACEs into everything below it again, and
+/// SetKernelObjectSecurity changes that one object. The kernel drops the mark that a folder's
+/// ACEs are inherited automatically unless it is asked for again.
+fn set_entry_here(path: &Path, entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
+    let folder = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|err| at(path, err))?;
+    let handle = folder.as_raw_handle() as HANDLE;
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: an open handle in; `dacl` points into the LocalAlloc'd `sd`.
+    check_code(unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    })
+    .map_err(|err| at(path, err))?;
+    let sd = Local(sd);
+    let mut merged: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the entry's SID lives in the caller's `Sid`; the new ACL is LocalAlloc'd.
+    check_code(unsafe { SetEntriesInAclW(1, entry, dacl, &mut merged) })
+        .map_err(|err| at(path, err))?;
+    let merged = Local(merged);
+    let (mut control, mut revision) = (0u16, 0u32);
+    let mut new = SECURITY_DESCRIPTOR::default();
+    let new = (&raw mut new).cast();
+    let inherits = SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ | SE_DACL_PROTECTED;
+    // SAFETY: `sd` is a valid descriptor, `new` one made here, and `merged` outlives the calls.
+    unsafe {
+        check(GetSecurityDescriptorControl(
+            sd.0,
+            &mut control,
+            &mut revision,
+        ))
+        .and_then(|()| {
+            check(InitializeSecurityDescriptor(
+                new,
+                SECURITY_DESCRIPTOR_REVISION,
+            ))
+        })
+        .and_then(|()| check(SetSecurityDescriptorDacl(new, 1, merged.0, 0)))
+        .and_then(|()| {
+            let mut keep = control & SE_DACL_PROTECTED;
+            if control & SE_DACL_AUTO_INHERITED != 0 {
+                keep |= SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+            }
+            check(SetSecurityDescriptorControl(new, inherits, keep))
+        })
+        .and_then(|()| {
+            check(SetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                new,
+            ))
+        })
+    }
     .map_err(|err| at(path, err))
 }
 

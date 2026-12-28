@@ -283,7 +283,12 @@ network; reaching loopback needs an administrator's exemption per container; and
 user profile for its account.
 
 Reads use the separate-account model: the command runs as one of the sandbox's own unprivileged
-accounts, and the policy adds and removes access with ACLs. So `read.default: "deny"` is not
+accounts, and the policy adds and removes access with ACLs. An account keeps what its last
+command had, since Windows writes an ACL change into every file below a folder, and the next
+command changes only what differs: a command runs as the free account that already has what it
+needs, else as an unused one, and an account given to another policy first loses the rest. Each
+folder above a readable path also lets the account see it and pass through, not list it, because
+PowerShell looks at every parent. So `read.default: "deny"` is not
 exact on Windows: the command can still read what any local user can, such as the Windows and
 Program Files directories and other world-readable data. Under `read.default: "allow"` it
 cannot read the supervisor account's private files, such as its profile, unless `read.allow`

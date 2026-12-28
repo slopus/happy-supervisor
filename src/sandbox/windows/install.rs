@@ -293,7 +293,15 @@ fn install(accounts: usize, proxy_ports: RangeInclusive<u16>) -> io::Result<Stri
 fn uninstall() -> io::Result<String> {
     net::uninstall()?;
     let accounts: Vec<String> = match Install::load() {
-        Ok(install) => install.slots.into_iter().map(|slot| slot.account).collect(),
+        Ok(install) => {
+            for slot in &install.slots {
+                // A folder it cannot change back keeps an entry for a group that is gone.
+                if let Err(err) = super::lease::Lease::clear(slot, &dir()) {
+                    eprintln!("happy-supervisor install-sandbox: {}: {err}", slot.account);
+                }
+            }
+            install.slots.into_iter().map(|slot| slot.account).collect()
+        }
         Err(_) => NetProfile::ALL
             .into_iter()
             .flat_map(|net| (1..=99).map(move |slot| account_name(net, slot)))

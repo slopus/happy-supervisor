@@ -7,9 +7,10 @@
 //! An operation runs as three processes:
 //!
 //! 1. The broker, `<exe> __sandbox`, as the supervisor's own account, in the exec's Job Object.
-//!    It reads the [`Job`], leases an account of the policy's network profile, adds the ACEs the policy needs for that account's
-//!    group, and starts the runner with CreateProcessWithLogonW, which std cannot do. When the
-//!    runner exits, it revokes the ACEs.
+//!    It reads the [`Job`], leases an account of the policy's network profile, revokes the ACEs of
+//!    that account's group that the policy does not need, adds the missing ones, and starts the
+//!    runner with CreateProcessWithLogonW, which std cannot do. The ACEs stay for the next
+//!    operation with the same policy (lease.rs).
 //! 2. The runner, `<exe> __sandbox runner`, as the leased account, in the broker's own Job
 //!    Object. It restricts its own token and starts the command with it, or performs the file
 //!    operation impersonating it.
@@ -46,7 +47,7 @@ const GAPS: &[&str] = &[
     "the sandbox reads as a separate unprivileged account: under read.default deny it can still read what any local user can (the Windows and Program Files directories and other world-readable data), and under read.default allow it cannot read the supervisor account's private files (its profile) unless read.allow lists them",
     "under write.default allow the sandbox writes what an unprivileged local account may write, plus write.allow",
     "under write.default deny the token is write-restricted, and Windows gives a restricted token no Schannel credentials: TLS through Schannel (curl.exe, PowerShell and .NET) fails with SEC_E_NO_CREDENTIALS, while programs with their own TLS (OpenSSL, rustls, Go, Node, Python) work",
-    "an ACE is added at each policy path and inherited below it; a file or directory below with inheritance disabled or its own explicit ACE keeps that",
+    "an ACE is added at each policy path, inherited below it, and kept for later commands; a file or directory below with inheritance disabled, or moved there from elsewhere on the volume, keeps the ACL it had",
     "unixSockets false is not enforced: AF_UNIX sockets can be created and connected in directories the policy lets the sandbox use",
     "localBind false blocks TCP listen; UDP sockets can still be bound",
     "in isolated mode the sandbox can connect to every loopback port in the proxy port range, which includes other commands' proxies",

@@ -291,6 +291,7 @@ fn run(grants: &Grants, state: &Path, net: Option<NetPlan>, argv: &[String]) -> 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let denied = [
         "Access is denied",
+        "' is denied.",
         "in a way forbidden by its",
         "File Not Found",
     ]
@@ -864,6 +865,9 @@ fn workspaces_below_a_denied_folder() {
                 http: proxy.clone(),
                 socks: proxy.clone(),
             };
+            // Its own modules first: it searches every module folder for a command, which takes
+            // 20 seconds where many are installed.
+            let script = format!("$env:PSModulePath = \"$PSHOME\\Modules\"\n{script}");
             run(policy, &state, Some(net), &powershell(&script))
         };
         let mut accounts = Vec::new();

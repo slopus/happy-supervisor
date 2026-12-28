@@ -57,6 +57,7 @@ const GAPS: &[&str] = &[
     "processes started through system services (WMI, Task Scheduler) leave the Job Object",
     "the sandbox can read the supervisor binary, which it runs as",
     "the sandbox shares the supervisor's window station and desktop",
+    "a command can change the permissions of a file it made, also where write.deny covers it; an account given to another policy no longer owns what it made",
 ];
 
 pub fn probe() -> SandboxInfo {

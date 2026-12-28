@@ -187,6 +187,72 @@ pub(super) fn revoke_here(path: &Path, sid: &Sid) -> io::Result<()> {
     set_entry_here(path, &explicit(sid, 0, REVOKE_ACCESS, 0))
 }
 
+/// Gives `to`, this process's own account, every file and folder of `from` at `path` and below.
+/// An owner may always change an ACL, so `from` could let itself in again. What cannot be given
+/// stays: where this account may not take it, or in a folder it may not list.
+pub(super) fn take_back(path: &Path, from: &Sid, to: &Sid) {
+    // Below 260 characters only with this prefix.
+    let plain = path.to_string_lossy();
+    if plain.starts_with(r"\\") {
+        take_back_below(path, from, to);
+    } else {
+        take_back_below(Path::new(&format!(r"\\?\{plain}")), from, to);
+    }
+}
+
+fn take_back_below(path: &Path, from: &Sid, to: &Sid) {
+    // Not through a link, whose target the sandbox was never given.
+    let Ok(kind) = std::fs::symlink_metadata(path).map(|found| found.file_type()) else {
+        return;
+    };
+    if kind.is_symlink() {
+        return;
+    }
+    if owner(path).is_ok_and(|owner| owner == *from) {
+        // SAFETY: a NUL-terminated path and a valid SID in.
+        unsafe {
+            SetNamedSecurityInfoW(
+                wide(path).as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                to.as_psid(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+    }
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            take_back_below(&entry.path(), from, to);
+        }
+    }
+}
+
+fn owner(path: &Path) -> io::Result<Sid> {
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut owner = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated path in; `owner` points into the LocalAlloc'd `sd`.
+    check_code(unsafe {
+        GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    })?;
+    let _sd = Local(sd);
+    if owner.is_null() {
+        return Err(io::Error::other("no owner"));
+    }
+    // SAFETY: a valid SID in `_sd`.
+    Ok(unsafe { Sid::copy(owner) })
+}
+
 fn explicit(sid: &Sid, mask: u32, mode: i32, inheritance: u32) -> EXPLICIT_ACCESS_W {
     EXPLICIT_ACCESS_W {
         grfAccessPermissions: mask,

@@ -3,7 +3,8 @@
 //! command that finds its own there changes nothing. The lease file, held open without sharing
 //! for the lease's lifetime, is the journal of the paths whose ACL names the slot's group. Whoever
 //! leases the slot next first revokes what it does not want itself, so an account only ever
-//! reaches what the command it runs may reach. A path is journaled as [`CHANGING`] while its ACL
+//! reaches what the command it runs may reach, and gives back the files the account made there,
+//! which it could otherwise open to itself again. A path is journaled as [`CHANGING`] while its ACL
 //! changes: a holder killed halfway through a large folder leaves one that is done over.
 
 use std::fs::{File, OpenOptions};
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::acl::{self, Access};
-use super::install::{Install, NetProfile, Slot};
+use super::install::{self, Install, NetProfile, Slot};
+use super::token;
 use super::win::Sid;
 
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -74,17 +76,19 @@ impl Entry {
         }
     }
 
-    /// Its mark while its ACL changes. Revoking a folder's own ACE as if it reached below would
-    /// rewrite everything in it, which may be the person's whole profile.
+    /// Whether it is a folder's own ACE, which nothing below has. Revoking it as if something had
+    /// would rewrite the whole folder, which may be the person's profile.
+    fn here(&self) -> bool {
+        self.mark.ends_with('^')
+    }
+
+    /// Its mark while its ACL changes.
     fn changing(&self) -> &'static str {
-        match self.mark.as_str() {
-            "^" | CHANGING_HERE => CHANGING_HERE,
-            _ => CHANGING,
-        }
+        if self.here() { CHANGING_HERE } else { CHANGING }
     }
 
     fn revoke(&self, group: &Sid) -> io::Result<()> {
-        let revoked = if self.changing() == CHANGING_HERE {
+        let revoked = if self.here() {
             acl::revoke_here(&self.path, group)
         } else {
             acl::revoke(&self.path, group)
@@ -105,8 +109,8 @@ pub(super) struct Lease {
 
 impl Lease {
     /// Takes a free slot for a command that wants `wants`, waiting up to a minute for one: the
-    /// one that already has most of it and nothing else, else an unused one, else the closest one
-    /// unused for longest. What the slot has besides is revoked.
+    /// one that already has most of it and no other folder, else an unused one, else the closest
+    /// one unused for longest. What the slot has besides is revoked.
     pub(super) fn acquire(
         install: &Install,
         dir: &Path,
@@ -176,18 +180,18 @@ impl Lease {
         }))
     }
 
-    /// How good the slot is for `wants`, lowest first. One with anything else is probably
-    /// somebody else's, and taking it costs them.
+    /// How good the slot is for `wants`, lowest first. One that has a folder outside of them is
+    /// probably somebody else's, and taking it costs them.
     fn rank(&self, wants: &[Entry], used: SystemTime) -> (bool, usize, SystemTime) {
-        let other = self
-            .entries
-            .iter()
-            .any(|entry| !wants.contains(entry) && entry.path.exists());
+        let elses = |entry: &Entry| {
+            let below = |want: &Entry| !want.here() && entry.path.starts_with(&want.path);
+            !entry.here() && !wants.iter().any(below) && entry.path.exists()
+        };
         let missing = wants
             .iter()
             .filter(|want| !self.entries.contains(want))
             .count();
-        (other, missing, used)
+        (self.entries.iter().any(elses), missing, used)
     }
 
     /// Revokes every entry that is not one of `wants`, deepest first.
@@ -206,9 +210,13 @@ impl Lease {
             return Ok(());
         }
         let _changing = changing(dir)?;
+        let (account, me) = (install::sid_of(&self.slot.account)?, token::current_user()?);
         others.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
         for entry in &others {
             entry.revoke(&self.group)?;
+            if !entry.here() {
+                acl::take_back(&entry.path, &account, &me);
+            }
         }
         self.entries.retain(|entry| entry.mark != entry.changing());
         self.save()

@@ -371,7 +371,7 @@ fn the_probe_reports_an_installed_sandbox() {
     let info = sandbox::probe();
     assert_eq!(info.status, SandboxStatus::Available);
     assert_eq!(info.mechanism, Mechanism::Windows);
-    assert_eq!(info.gaps.len(), 13);
+    assert_eq!(info.gaps.len(), 14);
     assert_eq!(sandbox::windows::proxy_ports(), Some(47800..=47999));
 }
 
@@ -519,6 +519,16 @@ fn policy_combinations_and_their_outcomes() {
             "children: a grandchild keeps the grants",
             grants(&[&t("data")], &[]),
             cmd(format!("cmd /d /c type {}", p("data/file.txt"))),
+            ok("data\n"),
+        ),
+        (
+            "children: the shell Git for Windows brings, and its pipes",
+            grants(&[&t("data")], &[]),
+            vec![
+                r"C:\Program Files\Git\bin\bash.exe".to_string(),
+                "-c".to_string(),
+                format!("cat '{}' | cat", p("data/file.txt").replace('\\', "/")),
+            ],
             ok("data\n"),
         ),
         (
@@ -784,6 +794,18 @@ fn accounts_that_go_round_never_keep_another_policys_folder() {
         .collect();
     for (i, folder) in folders.iter().enumerate() {
         let policy = grants(&[], &[folder]);
+        // The first one's account made a file; once it is another's, it cannot open it again.
+        let made = folders[0].join("made.txt");
+        let script = match i {
+            0 => format!("echo x>{}", made.display()),
+            _ => format!("icacls {} /grant Everyone:F", made.display()),
+        };
+        let (outcome, output) = run(&policy, &state, None, &cmd(script));
+        assert_eq!(
+            outcome,
+            if i == 0 { ok("") } else { Denied },
+            "{i}: {output}"
+        );
         let read = |folder: &Path| cmd(format!(r"type {}\mine.txt", folder.display()));
         let (outcome, output) = run(&policy, &state, None, &read(folder));
         assert_eq!(outcome, ok("mine\n"), "{i}: {output}");

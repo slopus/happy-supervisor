@@ -38,7 +38,7 @@ const RESTRICTED: &str = "S-1-5-12";
 pub(super) struct TokenSpec {
     /// `write.default` is deny: a write must also be granted to one of `restrict`.
     pub write_restricted: bool,
-    /// Restricting SIDs besides the token's logon SID, which is always one.
+    /// Restricting SIDs besides the token's logon SID and its account, which always are.
     pub restrict: Vec<String>,
     /// The slot's group, the only one the default DACL lets open the command's own objects.
     pub owner_group: String,
@@ -97,8 +97,11 @@ pub(super) fn own() -> io::Result<OwnedHandle> {
 }
 
 pub(super) fn current_user() -> io::Result<Sid> {
-    let token = own()?;
-    let buf = information(&token, TokenUser)?;
+    user(&own()?)
+}
+
+fn user(token: &OwnedHandle) -> io::Result<Sid> {
+    let buf = information(token, TokenUser)?;
     // SAFETY: TokenUser fills the buffer with a TOKEN_USER whose SID points into it.
     Ok(unsafe { Sid::copy((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid) })
 }
@@ -111,6 +114,9 @@ pub(super) fn restricted(base: &OwnedHandle, spec: &TokenSpec) -> io::Result<Own
         .map(|sid| Sid::parse(sid))
         .collect::<io::Result<Vec<_>>>()?;
     sids.extend(logon_sid(base)?);
+    // Programs that open what they make to their own account alone, as the shell in Git for
+    // Windows does its pipes, could not open it otherwise.
+    sids.push(user(base)?);
     let restrict: Vec<SID_AND_ATTRIBUTES> = sids
         .iter()
         .map(|sid| SID_AND_ATTRIBUTES {

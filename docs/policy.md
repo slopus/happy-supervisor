@@ -286,7 +286,9 @@ Reads use the separate-account model: the command runs as one of the sandbox's o
 accounts, and the policy adds and removes access with ACLs. An account keeps what its last
 command had, since Windows writes an ACL change into every file below a folder, and the next
 command changes only what differs: a command runs as the free account that already has what it
-needs, else as an unused one, and an account given to another policy first loses the rest. Each
+needs, else as an unused one, and an account given to another policy first loses the rest, with
+the files it made, which become the supervisor account's. Until then it owns them, and an owner
+may change a file's permissions, also where `write.deny` covers it. Each
 folder above a readable path also lets the account see it and pass through, not list it, because
 PowerShell looks at every parent. So `read.default: "deny"` is not
 exact on Windows: the command can still read what any local user can, such as the Windows and

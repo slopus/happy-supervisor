@@ -16,7 +16,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, INFINITE, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, INFINITE, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     WaitForSingleObject,
 };
 
@@ -26,9 +26,16 @@ use crate::protocol::{ExitStatus, KillSignal, LimitSupport, Limits};
 const KILLED_EXIT_CODE: u32 = 1;
 
 /// Creates the child suspended, so it cannot start anything before [`Tree::adopt`] puts it in
-/// its Job Object and lets it run.
+/// its Job Object and lets it run, and with a console no one sees ([`hide`]).
 pub(crate) fn isolate(command: &mut Command) {
-    command.creation_flags(CREATE_SUSPENDED);
+    command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+}
+
+/// Gives the child a console without a window. A console program started by a process that has
+/// no console, as a supervisor started by a service or an app may be, otherwise opens a window
+/// of its own on the person's screen. What the child starts shares its console.
+pub(crate) fn hide(command: &mut Command) {
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
 /// A Job Object holding the child and everything it starts. Closing it kills them all, so a

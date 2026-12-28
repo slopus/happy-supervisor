@@ -188,10 +188,12 @@ async fn sandboxed(
 
 /// Runs a helper with `frame` on its stdin and reads the one reply it writes to stdout.
 async fn run_helper(
-    command: std::process::Command,
+    #[cfg_attr(not(windows), allow(unused_mut))] mut command: std::process::Command,
     frame: &[u8],
     grant: Option<&Grant>,
 ) -> Result<FsResponse> {
+    #[cfg(windows)]
+    crate::process::hide(&mut command);
     let mut command = tokio::process::Command::from(command);
     command
         .stdin(std::process::Stdio::piped())

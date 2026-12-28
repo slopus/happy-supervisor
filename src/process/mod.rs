@@ -18,7 +18,7 @@ pub(crate) use unix::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    Tree, exit_status, isolate, job_limits, limit_support, status_preamble, wait_exit,
+    Tree, exit_status, hide, isolate, job_limits, limit_support, status_preamble, wait_exit,
 };
 
 /// Takes over the cgroup delegated to the supervisor, for `memoryBytes` and `processes` on

@@ -142,7 +142,10 @@ fn probe_output(program: &str, args: &[&str]) -> Option<String> {
 
 /// [`probe_output`] with another cutoff.
 fn probe_output_within(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    crate::process::hide(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

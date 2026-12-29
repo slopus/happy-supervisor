@@ -27,9 +27,13 @@ impl Served {
     }
 
     async fn start_in(dir: tempfile::TempDir, listen: &str) -> Served {
+        Served::start_with(dir, listen, &[]).await
+    }
+
+    async fn start_with(dir: tempfile::TempDir, listen: &str, env: &[(&str, &str)]) -> Served {
         let token = dir.path().join("token");
         std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
-        let mut child = serve(dir.path(), listen);
+        let mut child = serve_with(dir.path(), listen, env);
         let stdout = child.stdout.take().unwrap();
         let mut lines = BufReader::new(stdout).lines();
         let line = tokio::time::timeout(WAIT, lines.next_line())
@@ -54,11 +58,16 @@ impl Served {
 }
 
 fn serve(state: &Path, listen: &str) -> Child {
+    serve_with(state, listen, &[])
+}
+
+fn serve_with(state: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
     Command::new(BIN)
         .args(["serve", "--listen", listen, "--token-file"])
         .arg(state.join("token"))
         .arg("--state-dir")
         .arg(state)
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -186,4 +195,37 @@ async fn two_nodes_cannot_share_a_state_directory() {
         .unwrap();
     assert!(!second.status.success());
     assert!(served.child.try_wait().unwrap().is_none());
+}
+
+/// What the owner fixes, such as an old Windows, counts after a restart, without joining again. An
+/// old bubblewrap that is gone at the second start stands in for it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn each_start_decides_anew_whether_there_is_a_sandbox() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    async fn sandbox(served: &Served) -> (String, Option<String>) {
+        let ctl = served.connect().await;
+        let info: NodeInfo = ctl.command("node.info", ()).await.unwrap();
+        let sandbox = serde_json::to_value(info.sandbox).unwrap();
+        let reason = sandbox["reason"].as_str().map(str::to_string);
+        (info.installation_id, reason)
+    }
+    let old = tempfile::tempdir().unwrap();
+    let bwrap = old.path().join("bwrap");
+    std::fs::write(&bwrap, "#!/bin/sh\necho bubblewrap 0.1.0\n").unwrap();
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = old.path().to_str().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Served::start_with(dir, "127.0.0.1:0", &[("PATH", path)]).await;
+    let (id, before) = sandbox(&first).await;
+    let before = before.unwrap();
+    assert!(before.contains("is too old"), "{before}");
+    first.child.kill().await.unwrap();
+
+    let second = Served::start_in(first.dir, "127.0.0.1:0").await;
+    let (same, after) = sandbox(&second).await;
+    assert_eq!(same, id);
+    assert_ne!(after, Some(before));
 }

@@ -11,7 +11,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetDriveTypeW,
 };
 
-use super::container::readable;
 use crate::error::{Error, Result};
 use crate::policy::{Layer, ResolvedPolicy};
 
@@ -74,12 +73,14 @@ impl Paths {
             }
             let (path, read, write) = match missing {
                 None => (&layer.path, layer.read, layer.write),
-                // The command must not make it, nor read what another program makes there. One that
-                // may be written needs nothing: where it can be made, its parent is writable.
+                // The command must not make it, nor read what another program makes there: Windows
+                // may let every app read the directory, whatever the policy says. One that may be
+                // written needs nothing: where it can be made, its parent is writable. Nothing can
+                // be made below a file, and Windows starts no container with such a path.
                 Some(first)
                     if !layer.write
                         && first.parent().is_some_and(|parent| {
-                            policy.can_write(parent) || !layer.read && readable(policy, parent)
+                            !parent.is_file() && (!layer.read || policy.can_write(parent))
                         }) =>
                 {
                     (first, false, false)
@@ -174,7 +175,8 @@ mod tests {
     #[test]
     fn a_protected_path_made_after_the_policy_was_resolved_keeps_its_rule() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = resolve_path(tmp.path()).join("repo");
+        let root = resolve_path(tmp.path());
+        let (repo, state) = (root.join("repo"), root.join("state"));
         let git = repo.join(".git");
         std::fs::create_dir(&repo).unwrap();
         let rules = |deny: &[&str]| RuleSet {
@@ -192,12 +194,12 @@ mod tests {
             services: Vec::new(),
             write_temp: false,
         };
-        let policy = ResolvedPolicy::resolve(&policy, &tmp.path().join("state")).unwrap();
+        let policy = ResolvedPolicy::resolve(&policy, &state).unwrap();
         let name = |path: &Path| path.to_str().unwrap().to_string();
 
         let before = Paths::of(&policy).unwrap();
         assert_eq!(before.readable, [""; 0]);
-        assert_eq!(before.denied, [name(&git)]);
+        assert_eq!(before.denied, [name(&state), name(&git)]);
 
         std::fs::create_dir(&git).unwrap();
         for file in ["config", "key"] {
@@ -206,7 +208,7 @@ mod tests {
         let after = Paths::of(&policy).unwrap();
         assert_eq!(after.writable, [name(&repo)]);
         assert_eq!(after.readable, [name(&git.join("config"))]);
-        assert_eq!(after.denied, [name(&git.join("key"))]);
+        assert_eq!(after.denied, [name(&state), name(&git.join("key"))]);
         assert_eq!(after.held, [repo, git]);
     }
 }

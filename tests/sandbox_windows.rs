@@ -558,6 +558,12 @@ fn policy_combinations_and_their_outcomes() {
             ok("data\n"),
         ),
         (
+            "read.default allow: a denied path below a file stops nothing",
+            none().read_anywhere().read_deny(&t("data/file.txt/below")),
+            cmd(format!("type {}", p("data/file.txt"))),
+            ok("data\n"),
+        ),
+        (
             "write.default allow writes the person's files",
             none().write_anywhere(),
             cmd(format!("echo x>{0}\\any&& type {0}\\any", p("out"))),
@@ -701,41 +707,63 @@ fn twenty_commands_at_once() {
 }
 
 /// A file denied for reading stays denied when another program makes it, and the directory it is
-/// in, while the command runs.
+/// in, while the command runs, also where Windows lets every app read.
 #[test]
 fn a_denied_file_made_while_the_command_runs_cannot_be_read() {
     if !container() {
         return;
     }
-    let tree = Tree::new();
-    let data = tree.path("data");
-    let policy = grants(&[&data], &[]).read_deny(&tree.path("data/later/key.txt"));
-    let script =
-        r"for /l %i in (0,0,1) do @if exist go (type seen.txt & type later\key.txt & exit)";
-    let mut started = start(
-        &policy,
-        &tree.path("state"),
-        &data,
-        &cmd(script.to_string()),
-    );
-    let mut status = Vec::new();
-    // It ends once the command has started.
-    started.status.read_to_end(&mut status).unwrap();
-    assert_eq!(helper::parse_exec_status(&status), Ok(()));
-    assert!(
-        !tree.path("data/later").exists(),
-        "nothing is made in its place"
-    );
-    std::fs::create_dir(tree.path("data/later")).unwrap();
-    std::fs::write(tree.path("data/later/key.txt"), "key\n").unwrap();
-    std::fs::write(tree.path("data/seen.txt"), "seen\n").unwrap();
-    std::fs::write(tree.path("data/go"), "").unwrap();
-    let output = started.child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "seen\n");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr).trim(),
-        "Access is denied."
-    );
+    let nowhere = ('D'..='Z')
+        .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+        .find(|root| !root.exists())
+        .unwrap();
+    for every_app in [false, true] {
+        let tree = Tree::new();
+        let data = tree.path("data");
+        let policy = if every_app {
+            let icacls = std::process::Command::new("icacls")
+                .arg(&data)
+                .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX"])
+                .output()
+                .unwrap();
+            assert!(icacls.status.success(), "{icacls:?}");
+            grants(&[], &[])
+        } else {
+            grants(&[&data], &[])
+        }
+        .read_deny(&tree.path("data/later/key.txt"))
+        // On a drive this computer does not have.
+        .read_deny(&nowhere.join("key.txt"));
+        let script = format!(
+            r"for /l %i in (0,0,1) do @if exist {0}\go (type {0}\seen.txt & type {0}\later\key.txt & exit)",
+            data.display()
+        );
+        let root = system_root();
+        let mut started = start(&policy, &tree.path("state"), Path::new(&root), &cmd(script));
+        let mut status = Vec::new();
+        // It ends once the command has started.
+        started.status.read_to_end(&mut status).unwrap();
+        assert_eq!(helper::parse_exec_status(&status), Ok(()));
+        assert!(
+            !tree.path("data/later").exists(),
+            "nothing is made in its place"
+        );
+        std::fs::create_dir(tree.path("data/later")).unwrap();
+        std::fs::write(tree.path("data/later/key.txt"), "key\n").unwrap();
+        std::fs::write(tree.path("data/seen.txt"), "seen\n").unwrap();
+        std::fs::write(tree.path("data/go"), "").unwrap();
+        let output = started.child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "seen\n",
+            "{every_app}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            "Access is denied.",
+            "{every_app}"
+        );
+    }
 }
 
 /// Agents' workspaces as Happy Cloud lays them out and states them: below a denied folder, with

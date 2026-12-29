@@ -229,7 +229,7 @@ fn network(network: &Network) -> NetworkPolicy {
 }
 
 /// Whether the command can read `path`, by the policy or because Windows lets every app.
-pub(super) fn readable(policy: &ResolvedPolicy, path: &Path) -> bool {
+fn readable(policy: &ResolvedPolicy, path: &Path) -> bool {
     let path = resolve_path(path);
     if policy.can_read(&path) {
         return true;

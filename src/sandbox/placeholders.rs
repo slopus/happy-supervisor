@@ -1,8 +1,9 @@
 //! Placeholders for deny paths that do not exist (policy.md, Paths that do not exist).
 //!
-//! A bubblewrap mount needs something at the path to act on. For a missing deny path whose first missing component the operation could
-//! create, [`Placeholders::create`] makes that component: an empty read-only directory when the
-//! deny path lies below it, an empty read-only file when it is the deny path itself.
+//! A bubblewrap mount needs something at the path to act on. For a missing deny path whose first
+//! missing component the operation could create, [`Placeholders::create`] makes that component: an
+//! empty read-only directory when the deny path lies below it, an empty read-only file when it is
+//! the deny path itself.
 //!
 //! Concurrent operations share a placeholder: the process-wide registry counts its users, and the
 //! last one to drop removes it, only if it is still empty and still the same inode. Each

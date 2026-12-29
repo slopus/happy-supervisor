@@ -1,7 +1,6 @@
 # Installs happy-supervisor for this Windows user and joins it to a control plane. The supervisor
 # runs as you and starts when you log on. Run in an elevated PowerShell (as administrator, signed
-# in as the user it should run as): writing Program Files needs it, and so does removing the sandbox
-# accounts and firewall filters of 0.2.22 and earlier. The sandbox itself needs no setup.
+# in as the user it should run as): writing Program Files needs it. The sandbox needs no setup.
 #
 # This downloads both of the release's binaries: happy-supervisor-boot (docs/boot.md), which the
 # scheduled task runs, and happy-supervisor, which boot runs. The supervisor goes into boot's
@@ -18,8 +17,8 @@
 # as you, sandboxed ones in a Windows container (docs/policy.md).
 #
 # Run it again without HAPPY_JOIN_TOKEN to upgrade a joined computer in place, which also moves a
-# computer installed before boot onto it and removes an earlier release's sandbox accounts.
-# Uninstall (removes the task, those accounts, the state, boot and its directory):
+# computer installed before boot onto it.
+# Uninstall (removes the task, the state, boot and its directory):
 #
 #   $env:HAPPY_UNINSTALL='1'; irm https://get.happy.engineering/install.ps1 | iex
 #
@@ -73,12 +72,6 @@ function Invoke-Supervisor([string[]]$arguments) {
 if ($env:HAPPY_UNINSTALL -eq '1') {
     Stop-Supervisor
     Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-    if (Test-Path $boot) {
-        Invoke-Supervisor @('install-sandbox', '--uninstall')
-    } elseif (Test-Path $legacy) {
-        & $legacy install-sandbox --uninstall
-        if ($LASTEXITCODE -ne 0) { Fail "removing the sandbox failed ($LASTEXITCODE)" }
-    }
     foreach ($file in @($boot, $cmd, $legacy)) { Remove-Item -Force $file -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $bootDir -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
@@ -147,8 +140,6 @@ try {
     Remove-Item -Force $legacy -ErrorAction SilentlyContinue
     Set-Content -Encoding ascii -Path $cmd -Value "@`"$boot`" exec --dir `"$bootDir`" -- %*"
 
-    # Removes the sandbox accounts and filters of 0.2.22 and earlier, which set them up here.
-    Invoke-Supervisor @('install-sandbox')
     if (-not $upgrade) {
         # join reads the token from $env:HAPPY_JOIN_TOKEN, not the arguments, which anyone can list.
         $join = @('join', '--url', $env:HAPPY_JOIN_URL, '--state-dir', $state)

@@ -124,9 +124,6 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Registry",
     "Win32_Storage_FileSystem",
-    "Win32_NetworkManagement_NetManagement",
-    "Win32_NetworkManagement_WindowsFilteringPlatform",
-    "Win32_System_Rpc",
 ] }
 
 [dev-dependencies]

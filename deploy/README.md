@@ -55,8 +55,7 @@ $env:HAPPY_JOIN_URL='…'; $env:HAPPY_JOIN_TOKEN='…'; irm https://get.happy.en
 * **Windows**, in an elevated PowerShell signed in as the user it runs as: a scheduled task that
   runs boot, and boot the supervisor, as that user at logon, not elevated and without a console
   window. The sandbox needs no setup (docs/policy.md, Windows). The administrator is for writing
-  `%ProgramFiles%` and for removing what the sandbox of 0.2.22 and earlier set up
-  (`install-sandbox`, on every run and on uninstall).
+  `%ProgramFiles%`.
 
 On every platform the service is happy-supervisor-boot (docs/boot.md). It runs the supervisor and
 changes its version when the control plane asks (api.md, `node.upgrade`). The installers download
@@ -294,7 +293,5 @@ triggers and `release.yml` do.
   and `write.default: "deny"` no longer breaks TLS in PowerShell and .NET. It needs Windows 11 24H2
   or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could
   sandbox, now report the sandbox as unavailable. `localhost` is open both ways to a sandboxed
-  command (docs/policy.md, Windows, lists every gap). `install-sandbox` now only removes the
-  accounts, groups and filters of earlier releases, as an administrator: `install.ps1` does it when
-  run again or to uninstall, but an automatic update cannot, and the node logs a warning until
-  someone does.
+  command (docs/policy.md, Windows, lists every gap). `install-sandbox` is gone, and the accounts,
+  groups and filters it created stay as they are, unused.

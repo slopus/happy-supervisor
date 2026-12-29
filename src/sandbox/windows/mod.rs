@@ -7,10 +7,7 @@
 //! reads the [`Job`], starts the command in a container ([`container`]) with its own stdin, stdout
 //! and stderr, waits for it and exits with its code. A file operation runs `<exe> __sandbox fs`
 //! in the container instead.
-//!
-//! [`accounts`] removes what releases before the container set up.
 
-mod accounts;
 mod command_line;
 mod container;
 mod paths;
@@ -28,8 +25,6 @@ use crate::fs::FsRequest;
 use crate::helper::{EXIT_BAD_JOB, EXIT_EXEC_FAILED, HELPER_ARG, Job, JobOp, STATUS_MAGIC};
 use crate::protocol::{AbsPath, FsReadParams, Mechanism, SandboxInfo, SandboxStatus};
 use crate::wire::to_cbor;
-
-pub use accounts::{InstallArgs, install_main};
 
 use self::paths::Paths;
 use super::{Plan, Prepared};
@@ -58,13 +53,6 @@ const GAPS: &[&str] = &[
 const CHECK_TIMEOUT_MS: u32 = 30_000;
 
 pub fn probe() -> SandboxInfo {
-    if accounts::installed() {
-        tracing::warn!(
-            "an earlier release's sandbox accounts and firewall filters are still on this \
-             computer; run `happy-supervisor install-sandbox --uninstall` as an administrator \
-             to remove them"
-        );
-    }
     let status = match check() {
         Ok(()) => SandboxStatus::Available,
         Err(reason) => SandboxStatus::Unavailable { reason },

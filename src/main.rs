@@ -76,10 +76,6 @@ enum Command {
         #[arg(long)]
         multi_link: bool,
     },
-    /// Remove the sandbox accounts and firewall filters of releases up to 0.2.22, as an
-    /// administrator. The sandbox itself needs no setup.
-    #[cfg(windows)]
-    InstallSandbox(sandbox::windows::InstallArgs),
     /// Enable, disable or show system access, `{"mode": "system"}`: commands and file operations
     /// as the account that installs system-wide software (docs/policy.md, System access).
     /// Enabling and disabling need root.
@@ -147,10 +143,6 @@ fn main() -> ExitCode {
         Command::Run { .. } | Command::Serve { .. } | Command::Personal { .. }
     ) {
         happy_supervisor::init::reap_as_pid1();
-    }
-    #[cfg(windows)]
-    if let Command::InstallSandbox(args) = cli.command {
-        return sandbox::windows::install_main(args);
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -277,8 +269,6 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
             personal::run(state, links, client::shutdown_signal()).await?;
             Ok(ExitCode::SUCCESS)
         }
-        #[cfg(windows)]
-        Command::InstallSandbox(_) => unreachable!("handled before the runtime starts"),
         Command::System { action } => {
             let (SystemAction::Enable { state, .. }
             | SystemAction::Disable(state)

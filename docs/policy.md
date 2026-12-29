@@ -357,15 +357,8 @@ What a command sees on Windows:
 * `ping` fails: a container has no ICMP. A denied entry in a directory the command may list still
   shows its own name.
 
-**Releases up to 0.2.22** ran commands as local accounts that `install-sandbox` created, with NTFS
-permissions and firewall filters. `happy-supervisor install-sandbox`, with or without `--uninstall`,
-now only removes the accounts, groups and filters, and needs an administrator to. An entry for a
-removed account can stay in the permissions of a folder where a command was killed, and gives nobody
-anything. The installer runs it on every upgrade and uninstall. An update through
-happy-supervisor-boot is not elevated and cannot, so the node logs a warning at each start until
-someone runs it. Left in place they harm nothing: no one uses the accounts, and the filters apply
-only to them. The install record goes first, and 0.2.22 reports no sandbox without it, so going back
-to that release after a cleanup, or half of one, never runs commands without its network filters.
+Releases up to 0.2.22 created local accounts, groups and firewall filters for their sandbox. This
+one neither uses nor removes them, and the filters apply only to those accounts.
 
 ## Raw access
 

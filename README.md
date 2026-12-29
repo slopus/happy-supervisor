@@ -22,7 +22,6 @@ happy-supervisor run [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor serve --listen 127.0.0.1:7777 --token-file <file> [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor info [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor system enable [--user <user>] | disable | status --state-dir <dir>   # as root
-happy-supervisor install-sandbox --uninstall   # Windows, as an administrator: remove what 0.2.22 and earlier set up
 ```
 
 `join` exchanges a single-use join token at the join endpoint for a long-lived node credential

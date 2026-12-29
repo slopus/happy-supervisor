@@ -807,7 +807,6 @@ class PowerShellInstallTests(unittest.TestCase):
                                         '--version', '0.2.0-linux.1', '--from'])
         self.assertIn(['icacls', str(self.boot_dir), '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F',
                        '*S-1-5-32-544:(OI)(CI)F', f'*{PS_WINDOWS}:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX'], events)
-        self.assertLess(events.index(install), events.index(self.exec('install-sandbox')))
         # Boot is a console program: conhost --headless keeps its window off the user's screen.
         self.assertIn(['Register-ScheduledTask', 'happy-supervisor',
                        str(self.root / 'Windows/System32/conhost.exe'),
@@ -827,7 +826,8 @@ class PowerShellInstallTests(unittest.TestCase):
         self.assert_runs_boot(events)
         join = self.exec('join', '--url', 'https://cp.example/api/nodes/join', '--state-dir', str(self.state),
                          '--name', 'box')
-        self.assertLess(events.index(self.exec('install-sandbox')), events.index(join))
+        [install] = [e for e in events if e[:2] == ['boot', 'install']]
+        self.assertLess(events.index(install), events.index(join))
         self.assertIn(['join token', 'test-only-token'], events)
         self.assertNotIn('test-only-token', [arg for event in events if event[0] in ('boot', 'candidate')
                                              for arg in event])
@@ -878,12 +878,11 @@ class PowerShellInstallTests(unittest.TestCase):
         self.assertIn('run this in an elevated PowerShell', self.output)
         self.assertFalse(any(e[0] == 'download' for e in events))
 
-    def test_uninstall_removes_the_sandbox_task_boot_and_state(self):
+    def test_uninstall_removes_the_task_boot_and_state(self):
         self.fresh()
         self.run_install()
         self.env['HAPPY_UNINSTALL'] = '1'
         events = self.run_install()
-        self.assertIn(self.exec('install-sandbox', '--uninstall'), events)
         self.assertIn(['Unregister-ScheduledTask', 'happy-supervisor'], events)
         self.assertEqual(list(self.dir.iterdir()), [])
         self.assertFalse(self.boot_dir.exists() or self.state.exists())

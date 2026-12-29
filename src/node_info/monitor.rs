@@ -790,7 +790,8 @@ mod tests {
         let started = Instant::now();
         let sample = monitor.sample().unwrap();
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+        // It does not wait for the next reading.
+        assert!(elapsed < INTERVAL, "took {elapsed:?}");
         assert_eq!(sample.interval_ms, 2000);
         assert_eq!(sample.history.len(), 1);
         assert!(sample.cpu.usage_percent.is_some());

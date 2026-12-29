@@ -587,18 +587,31 @@ fn workspace() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, base, ws)
 }
 
+/// Whether the symlink was made: Windows lets only an administrator, as CI's runner is, or a
+/// computer in Developer Mode make one. A test that needs it is skipped elsewhere.
 #[cfg(unix)]
-fn symlink(target: &Path, link: &Path) {
+fn symlink(target: &Path, link: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).unwrap();
+    true
 }
 
-// The Windows runner is an administrator, who may create symlinks.
 #[cfg(windows)]
-fn symlink(target: &Path, link: &Path) {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link).unwrap();
+fn symlink(target: &Path, link: &Path) -> bool {
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+    let made = if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
     } else {
-        std::os::windows::fs::symlink_file(target, link).unwrap();
+        std::os::windows::fs::symlink_file(target, link)
+    };
+    match made {
+        Err(err) if err.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+            eprintln!("skipped: this user may not create symlinks");
+            false
+        }
+        made => {
+            made.unwrap();
+            true
+        }
     }
 }
 
@@ -652,7 +665,9 @@ async fn read_beneath_root_refuses_a_file_swapped_for_a_symlink_after_the_check(
         at = at.join(part);
     }
     std::fs::remove_file(&notes).unwrap();
-    symlink(&base.join("secret"), &notes);
+    if !symlink(&base.join("secret"), &notes) {
+        return;
+    }
 
     assert_eq!(read(&notes, 0, None).unwrap().0, b"hunter2");
     assert_eq!(
@@ -664,7 +679,9 @@ async fn read_beneath_root_refuses_a_file_swapped_for_a_symlink_after_the_check(
 #[test]
 fn read_beneath_root_refuses_a_symlink_in_a_middle_component() {
     let (_tmp, base, ws) = workspace();
-    symlink(&base.join("outside"), &ws.join("link"));
+    if !symlink(&base.join("outside"), &ws.join("link")) {
+        return;
+    }
     let secret = ws.join("link/secret");
     assert_eq!(read(&secret, 0, None).unwrap().0, b"hunter2");
     assert_eq!(

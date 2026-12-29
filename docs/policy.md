@@ -331,6 +331,9 @@ The Windows probe lists these in `gaps`:
 * Network and removable drives are granted only by an entry that names them, never by
   `default: "allow"`, and nothing can be created directly in a drive's root.
 * While a command runs, its held directories cannot be renamed or deleted by anyone.
+* With Developer Mode on, a command can replace its own writable directory with a symlink, and a
+  later command whose policy allows that directory then reaches what the link leads to
+  ([microsoft/mxc#1795](https://github.com/microsoft/mxc/issues/1795)).
 * `TEMP`, `TMP` and `LOCALAPPDATA` are a folder Windows makes for the command and removes
   afterwards, whatever `env` says.
 
@@ -348,6 +351,9 @@ What a command sees on Windows:
 * Each command starts with an empty PowerShell module cache, because the cache is in
   `LOCALAPPDATA`. In Windows PowerShell 5.1 the first command it has to look up takes about 0.3 s
   with the modules Windows comes with, and 18 s on a computer with 2,000 more module files.
+* Package installs that make junctions or hard links fail: npm and yarn workspaces always, and pnpm
+  unless Developer Mode is on (without it, `node-linker=hoisted` works outside a pnpm workspace).
+  `bun install` fails too, on its temp directory. Plain npm and yarn installs work.
 * `ping` fails: a container has no ICMP. A denied entry in a directory the command may list still
   shows its own name.
 

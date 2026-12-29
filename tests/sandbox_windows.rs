@@ -384,7 +384,7 @@ fn the_probe_says_whether_this_windows_can_enforce_a_policy() {
     let info = sandbox::probe();
     assert_eq!(info.mechanism, Mechanism::Windows);
     match info.status {
-        SandboxStatus::Available => assert_eq!(info.gaps.len(), 9),
+        SandboxStatus::Available => assert_eq!(info.gaps.len(), 10),
         SandboxStatus::Unavailable { reason } => {
             assert!(
                 std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),

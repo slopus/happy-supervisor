@@ -50,6 +50,7 @@ const GAPS: &[&str] = &[
     "in a denied directory that holds an allowed one, a command can see the names, sizes and dates of everything below it, but not open any of it",
     "read.default and write.default allow cover this computer's fixed drives only, and nothing can be created directly in a drive's root",
     "while a command runs, no one can rename or delete a writable directory that holds a path the policy protects",
+    "with Developer Mode on, a command can replace its own writable directory with a symlink, and a later command whose policy allows that directory then reaches what the link leads to",
     "TEMP, TMP and LOCALAPPDATA are Windows' own folder for the command, whatever its environment says",
 ];
 

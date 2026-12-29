@@ -3,3 +3,8 @@
 # build that does not read this file fails instead of sending.
 [env]
 MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
+
+# A Windows that never got the Visual C++ Redistributable, such as a fresh one, has no
+# VCRUNTIME140.dll, and a program that needs it does not start there. Link it in instead.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-Ctarget-feature=+crt-static"]

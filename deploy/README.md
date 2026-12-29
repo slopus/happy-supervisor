@@ -292,9 +292,9 @@ triggers and `release.yml` do.
 * **Unreleased.** On Windows, sandboxed commands run in Windows 11's process container instead of
   local accounts with NTFS permissions and firewall filters: nothing to install, no administrator,
   and `write.default: "deny"` no longer breaks TLS in PowerShell and .NET. It needs Windows 11 24H2
-  or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could sandbox, now
-  report the sandbox as unavailable. `localhost` is open both ways to a sandboxed command
-  (docs/policy.md, Windows, lists every gap). `install-sandbox` now only removes the accounts,
-  groups, filters and folder permissions of earlier releases, as an administrator: `install.ps1`
-  does it when run again or to uninstall, but an automatic update cannot, and the node logs a
-  warning until someone does.
+  or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could
+  sandbox, now report the sandbox as unavailable. `localhost` is open both ways to a sandboxed
+  command (docs/policy.md, Windows, lists every gap). `install-sandbox` now only removes the
+  accounts, groups and filters of earlier releases, as an administrator: `install.ps1` does it when
+  run again or to uninstall, but an automatic update cannot, and the node logs a warning until
+  someone does.

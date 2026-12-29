@@ -343,15 +343,23 @@ What a command sees on Windows:
   `permission_denied`. So does a `cwd` it may not read.
 * Git for Windows' `bash.exe` and other MSYS2 programs before Git 2.98 do not start in a
   container. `git` itself works, https included. `cmd.exe`, PowerShell and Node work.
+* Under `read.default: "deny"`, Windows PowerShell 5.1 needs the policy to allow NodeInfo's
+  `baselineRead`: one installed module it is denied makes it miss its own commands (node-info.md).
+* Each command starts with an empty PowerShell module cache, because the cache is in
+  `LOCALAPPDATA`. In Windows PowerShell 5.1 the first command it has to look up takes about 0.3 s
+  with the modules Windows comes with, and 18 s on a computer with 2,000 more module files.
 * `ping` fails: a container has no ICMP. A denied entry in a directory the command may list still
   shows its own name.
 
 **Releases up to 0.2.22** ran commands as local accounts that `install-sandbox` created, with NTFS
-permissions and firewall filters. `happy-supervisor install-sandbox`, with or without
-`--uninstall`, now only removes them, and needs an administrator to. The installer runs it on
-every upgrade and uninstall. An update through happy-supervisor-boot is not elevated and
-cannot, so the node logs a warning at each start until someone runs it. Left in place they harm
-nothing: the accounts are used by no one, and the filters apply only to them.
+permissions and firewall filters. `happy-supervisor install-sandbox`, with or without `--uninstall`,
+now only removes the accounts, groups and filters, and needs an administrator to. An entry for a
+removed account can stay in the permissions of a folder where a command was killed, and gives nobody
+anything. The installer runs it on every upgrade and uninstall. An update through
+happy-supervisor-boot is not elevated and cannot, so the node logs a warning at each start until
+someone runs it. Left in place they harm nothing: no one uses the accounts, and the filters apply
+only to them. The install record goes first, and 0.2.22 reports no sandbox without it, so going back
+to that release after a cleanup, or half of one, never runs commands without its network filters.
 
 ## Raw access
 

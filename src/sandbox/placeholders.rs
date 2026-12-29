@@ -1,14 +1,14 @@
 //! Placeholders for deny paths that do not exist (policy.md, Paths that do not exist).
 //!
-//! A mechanism that confines by path (a bubblewrap mount, a Windows ACL) needs something at the
-//! path to act on. For a missing deny path whose first missing component the operation could
+//! A bubblewrap mount needs something at the path to act on. For a missing deny path whose first missing component the operation could
 //! create, [`Placeholders::create`] makes that component: an empty read-only directory when the
 //! deny path lies below it, an empty read-only file when it is the deny path itself.
 //!
 //! Concurrent operations share a placeholder: the process-wide registry counts its users, and the
 //! last one to drop removes it, only if it is still empty and still the same inode. Each
 //! placeholder also has a record file under the state directory until it is removed, so
-//! [`Placeholders::sweep`] can remove what a crashed node left behind.
+//! [`Placeholders::sweep`] can remove what a crashed node left behind. On Windows only releases up
+//! to 0.2.22 made any, and the sweep removes theirs.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -271,8 +271,7 @@ fn set_read_only(permissions: &mut std::fs::Permissions, _kind: PlaceholderKind)
     permissions.set_mode(permissions.mode() & 0o555);
 }
 
-/// On Windows a read-only directory cannot be removed, and the sandbox ACL denies the placeholder
-/// anyway, so only files get the attribute.
+/// On Windows a read-only directory cannot be removed, so only files get the attribute.
 #[cfg(windows)]
 fn set_read_only(permissions: &mut std::fs::Permissions, kind: PlaceholderKind) {
     if kind == PlaceholderKind::File {

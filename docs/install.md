@@ -202,8 +202,8 @@ raw commands as its user, who can run `brew` if they own Homebrew.
 
 ## Windows
 
-Sandboxed commands need Windows 11 24H2 or later with the October 2026 update, and nothing else (policy.md,
-What each platform requires). On a computer that ran 0.2.22 or earlier, run
+Sandboxed commands need Windows 11 24H2 or later with the October 2026 update, and nothing else
+(policy.md, What each platform requires). On a computer that ran 0.2.22 or earlier, run
 `happy-supervisor install-sandbox --uninstall` once, as an administrator, to remove the accounts,
-permissions and firewall filters those used; `install.ps1` does it when it upgrades. A workload user
-is not supported on Windows.
+groups and firewall filters those used; `install.ps1` does it when it upgrades. A workload user is
+not supported on Windows.

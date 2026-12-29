@@ -53,6 +53,9 @@ const GAPS: &[&str] = &[
     "TEMP, TMP and LOCALAPPDATA are Windows' own folder for the command, whatever its environment says",
 ];
 
+/// How long the probe's container may take, normally 0.1 s. The node connects only after it.
+const CHECK_TIMEOUT_MS: u32 = 30_000;
+
 pub fn probe() -> SandboxInfo {
     if accounts::installed() {
         tracing::warn!(
@@ -98,7 +101,7 @@ fn check() -> std::result::Result<(), String> {
         ..Default::default()
     };
     let exe = crate::helper::exe().map_err(|err| err.to_string())?;
-    match container::perform(paths, &exe, &request) {
+    match container::perform(paths, &exe, &request, Some(CHECK_TIMEOUT_MS)) {
         Err(err) if err.kind == ErrorKind::PermissionDenied => Ok(()),
         Err(err) => Err(format!(
             "The sandbox did not start on this computer: {err}."
@@ -146,7 +149,7 @@ pub fn helper_main() -> ! {
         }
         JobOp::Fs(request) => crate::helper::reply_fs(paths.and_then(|paths| {
             let exe = std::env::current_exe()?;
-            container::perform(paths, &exe, &request)
+            container::perform(paths, &exe, &request, None)
         })),
     }
 }

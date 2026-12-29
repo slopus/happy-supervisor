@@ -163,7 +163,7 @@ What this node can enforce for `{ "mode": "sandboxed" }` commands (policy.md).
 
 * Linux: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/etc`, `/proc`, `/sys/devices/system/cpu`, `/opt`. (`/proc` because `/proc/self` resolves to one process and its children would lose it.)
 * macOS: `/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/private/etc`, `/private/var/db/timezone`, `/private/var/select`, `/dev/fd`, `/dev/tty`, `/opt/homebrew`, and the app bundle of the selected developer directory (`/Applications/Xcode.app` by default). `/bin/sh` reads `/private/var/select/sh`. `/usr/bin/git`, `/usr/bin/python3` and the other developer shims run their tool from the Xcode bundle (Command Line Tools live under `/Library`). The shims cache their lookups in the user's `DARWIN_USER_TEMP_DIR` whatever `TMPDIR` says, and a policy cannot redirect it. They work without writing it, but each call then prints two errors and takes seconds longer; `filesystem.writeTemp` (policy.md) and `identity.tempDir` exist for this.
-* Windows: empty.
+* Windows: `C:\Program Files\WindowsPowerShell`, where PowerShell modules are installed. Windows lets every app read Program Files, but a module moved there from elsewhere keeps the permissions it had, which often leave apps out. Windows PowerShell 5.1 gives up looking for a command, its own `Out-File` and `Start-Sleep` included, at the first module file or folder it is denied, and says the command does not exist. So under `read.default: "deny"` one such module breaks it unless the policy allows this folder. PowerShell 7 is not affected.
 
 ### `identity`
 

@@ -170,6 +170,9 @@ pub fn baseline_read() -> Vec<String> {
     if cfg!(target_os = "macos") {
         baseline.extend(developer_bundle());
     }
+    if cfg!(windows) {
+        baseline.extend(powershell_modules());
+    }
     baseline
 }
 
@@ -197,8 +200,27 @@ fn developer_bundle() -> Option<String> {
     bundle.to_str().map(str::to_string)
 }
 
+/// Where PowerShell modules are installed for everyone. Windows lets every app read them, but a
+/// module moved there keeps the permissions it had, and Windows PowerShell 5.1 gives up looking for
+/// a command, its own `Out-File` included, at the first module file or folder it is denied.
+fn powershell_modules() -> Option<String> {
+    let folder = Path::new(&std::env::var_os("ProgramFiles")?).join("WindowsPowerShell");
+    folder
+        .exists()
+        .then(|| folder.to_str().map(str::to_string))?
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn baseline_is_where_powershell_modules_are() {
+        assert_eq!(
+            super::baseline_read(),
+            [r"C:\Program Files\WindowsPowerShell"]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn baseline_keeps_existing_paths_only() {

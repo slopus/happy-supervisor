@@ -6,7 +6,7 @@ the machine opens no inbound port. Both sides queue their messages until the oth
 them, so a dropped connection resumes without losing or repeating anything, and a session that
 cannot resume is detected rather than silently lost. Commands and file operations run either raw, with the
 supervisor's rights, or sandboxed by a policy the operating system enforces (bubblewrap and
-seccomp on Linux, Seatbelt on macOS, a restricted token on Windows). It runs on Linux, macOS and
+seccomp on Linux, Seatbelt on macOS, the process container on Windows 11). It runs on Linux, macOS and
 Windows, on x86_64 and aarch64.
 
 Install it with the join URL and token from the control plane ([docs/install.md](docs/install.md);
@@ -22,7 +22,7 @@ happy-supervisor run [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor serve --listen 127.0.0.1:7777 --token-file <file> [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor info [--state-dir <dir>] [--workload-user <user>]
 happy-supervisor system enable [--user <user>] | disable | status --state-dir <dir>   # as root
-happy-supervisor install-sandbox        # Windows, once, as an administrator
+happy-supervisor install-sandbox --uninstall   # Windows, as an administrator: remove what 0.2.22 and earlier set up
 ```
 
 `join` exchanges a single-use join token at the join endpoint for a long-lived node credential
@@ -33,8 +33,8 @@ supervisor running as root runs every command, file operation and watch as that 
 ([docs/policy.md](docs/policy.md), Workload user). On Linux a supervisor running as root
 refuses to start without one; [docs/install.md](docs/install.md) sets it up. `info` prints this
 machine's NodeInfo as JSON. `system enable` lets the control plane run chosen commands as the
-account that installs software, `happy-system` on Linux ([docs/policy.md](docs/policy.md), System access). On Windows, `install-sandbox` creates the sandbox's accounts, groups
-and firewall filters; without it the sandbox reports unavailable.
+account that installs software, `happy-system` on Linux ([docs/policy.md](docs/policy.md), System access). On Windows
+the sandbox needs Windows 11 24H2 or later with the October 2026 update, and nothing to install.
 
 The contract:
 

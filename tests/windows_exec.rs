@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use happy_supervisor::exec::ExecManager;
+use happy_supervisor::helper::set_exe;
 use happy_supervisor::link::{ManualClock, NodeIdentity, Role, Session};
-use happy_supervisor::policy::Confinement;
+use happy_supervisor::policy::{Confinement, Default, ResolvedPolicy, allow_list};
 use happy_supervisor::protocol::{
-    ExecId, ExecLogParams, ExecStartParams, ExecState, ExitStatus, KillSignal,
+    ExecId, ExecLogParams, ExecStartParams, ExecState, ExitStatus, KillSignal, SandboxStatus,
 };
 
 #[link(name = "kernel32")]
@@ -59,6 +60,16 @@ impl Commands {
     }
 
     async fn start(&self, id: &str, argv: &[&str], timeout: serde_json::Value) {
+        self.start_as(id, argv, timeout, Confinement::Raw).await;
+    }
+
+    async fn start_as(
+        &self,
+        id: &str,
+        argv: &[&str],
+        timeout: serde_json::Value,
+        confinement: Confinement,
+    ) {
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let params: ExecStartParams = serde_json::from_value(serde_json::json!({
             "execId": id, "argv": argv, "cwd": std::env::temp_dir(), "env": env,
@@ -66,7 +77,7 @@ impl Commands {
         }))
         .unwrap();
         self.exec
-            .start(params, Confinement::Raw, None, None)
+            .start(params, confinement, None, None)
             .await
             .unwrap();
     }
@@ -116,11 +127,33 @@ async fn a_command_opens_no_window() {
         "-Command",
         REPORT,
     ];
-    commands.start("w1", &argv, serde_json::Value::Null).await;
-    let exit = commands.exit("w1", Duration::from_secs(60)).await;
-    let said = commands.printed("w1").await;
-    assert_eq!(exit, Some(ExitStatus::Exited { code: 0 }), "{said}");
-    assert_eq!(said.trim(), "visible=False desktop=Default");
+    let mut accesses = vec![("raw", Confinement::Raw)];
+    set_exe(env!("CARGO_BIN_EXE_happy-supervisor").into());
+    match happy_supervisor::sandbox::probe().status {
+        SandboxStatus::Available => accesses.push(("sandboxed", reads_everything())),
+        SandboxStatus::Unavailable { reason } => {
+            assert!(
+                std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
+                "{reason}"
+            );
+        }
+    }
+    for (id, confinement) in accesses {
+        commands
+            .start_as(id, &argv, serde_json::Value::Null, confinement)
+            .await;
+        let exit = commands.exit(id, Duration::from_secs(60)).await;
+        let said = commands.printed(id).await;
+        assert_eq!(exit, Some(ExitStatus::Exited { code: 0 }), "{id}: {said}");
+        assert_eq!(said.trim(), "visible=False desktop=Default", "{id}");
+    }
+}
+
+fn reads_everything() -> Confinement {
+    let mut policy = allow_list([] as [&str; 0], [] as [&str; 0], true, true);
+    policy.read.default = Default::Allow;
+    let state = std::env::temp_dir().join("happy-test-state");
+    Confinement::Sandboxed(ResolvedPolicy::resolve(&policy, &state).unwrap())
 }
 
 /// The path of a command that starts a process that prints for ever, and exits soon after.

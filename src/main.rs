@@ -76,8 +76,8 @@ enum Command {
         #[arg(long)]
         multi_link: bool,
     },
-    /// Create the Windows sandbox's accounts and firewall filters. Run once, as an
-    /// administrator, as the account that runs the supervisor.
+    /// Remove the sandbox accounts and firewall filters of releases up to 0.2.22, as an
+    /// administrator. The sandbox itself needs no setup.
     #[cfg(windows)]
     InstallSandbox(sandbox::windows::InstallArgs),
     /// Enable, disable or show system access, `{"mode": "system"}`: commands and file operations

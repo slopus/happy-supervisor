@@ -853,7 +853,7 @@ IDs are 1 to 64 characters of `[A-Za-z0-9_.-]`.
   Raw and sandboxed commands both take limits. On Linux, `memoryBytes` and `processes` are a
   cgroup of the command's own, which only a supervisor with a delegated cgroup has (install.md);
   a sandboxed command joins it inside the sandbox, so bubblewrap and the helper do not count. On
-  Windows a sandboxed command's tree includes the runner, which counts toward `memoryBytes` but
+  Windows a sandboxed command's tree includes the helper, which counts toward `memoryBytes` but
   not `processes`.
 
 Result:

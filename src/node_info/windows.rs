@@ -7,9 +7,12 @@ use crate::protocol::{DiskInfo, OsFamily, OsInfo};
 /// The first Windows 11 build. Windows 11 still writes "Windows 10" into `ProductName`.
 const WINDOWS_11_BUILD: u32 = 22000;
 
+/// The registry key where Windows says which version it is.
+#[cfg(windows)]
+pub(crate) const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
 #[cfg(windows)]
 pub(super) fn os() -> OsInfo {
-    const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let build = registry::string(CURRENT_VERSION, "CurrentBuildNumber");
     let major = registry::dword(CURRENT_VERSION, "CurrentMajorVersionNumber");
     let minor = registry::dword(CURRENT_VERSION, "CurrentMinorVersionNumber");
@@ -63,7 +66,7 @@ pub(super) fn disks() -> Vec<DiskInfo> {
 }
 
 #[cfg(windows)]
-mod registry {
+pub(crate) mod registry {
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
     };
@@ -72,7 +75,7 @@ mod registry {
         text.encode_utf16().chain(Some(0)).collect()
     }
 
-    pub(super) fn string(key: &str, value: &str) -> Option<String> {
+    pub(crate) fn string(key: &str, value: &str) -> Option<String> {
         let (key, value) = (wide(key), wide(value));
         let mut size = 0u32;
         // SAFETY: both names are NUL-terminated; a null buffer asks only for the size in bytes.
@@ -110,7 +113,7 @@ mod registry {
         Some(text.trim_end_matches('\0').to_string())
     }
 
-    pub(super) fn dword(key: &str, value: &str) -> Option<u32> {
+    pub(crate) fn dword(key: &str, value: &str) -> Option<u32> {
         let (key, value) = (wide(key), wide(value));
         let mut data = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;

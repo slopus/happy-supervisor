@@ -4,7 +4,7 @@ A **policy** is the manifest a sandboxed command, file operation or watch carrie
 what the operation may read, write and reach on the network. The supervisor adds no defaults of
 its own: every policy states its own default for reads, for writes and for network egress, and
 the exceptions to it. The operating system enforces it, through bubblewrap and seccomp on Linux,
-Seatbelt on macOS, and a restricted token with ACLs and a firewall on Windows.
+Seatbelt on macOS, and the process container on Windows 11.
 
 ```json
 {
@@ -71,13 +71,13 @@ author cannot know that path.
 * An `allow` entry that does not exist grants its name: if the operation creates it (and its parent
   is writable), it is allowed.
 * A `deny` entry that does not exist is still denied. Where the mechanism needs something to
-  mount over (bubblewrap) or attach an ACL to (Windows), the supervisor creates a **placeholder**:
+  mount over (bubblewrap), the supervisor creates a **placeholder**:
   an empty, read-only file or directory at the first missing component. It records every
   placeholder it creates and removes it after the operation ends if it is still empty and still
   the one it created. Placeholders appear only inside directories the policy makes writable,
-  which is the only place the operation could otherwise create the denied path. Seatbelt matches
-  paths rather than files, so macOS needs no placeholder: it denies writing the first missing
-  component by name.
+  which is the only place the operation could otherwise create the denied path. Seatbelt and the
+  Windows container match paths rather than files, so macOS and Windows need no placeholder: they
+  deny the first missing component by name.
 
 ## Fixed rules
 
@@ -143,8 +143,9 @@ How isolated networking works (proxy.md, "Egress proxy"):
 * The sandbox can reach exactly two endpoints: an HTTP proxy and a SOCKS5 proxy, both run by the
   node outside the sandbox. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase forms) point
   at them. Everything else is unreachable: on Linux the sandbox has its own network namespace with
-  only loopback; on macOS Seatbelt allows outbound connections only to the two proxy ports; on
-  Windows a firewall filter keyed on the sandbox's identity allows only those ports on loopback.
+  only loopback; on macOS Seatbelt allows outbound connections only to the two proxy ports. On
+  Windows the container has no network but this computer's loopback, all of it: the command can
+  reach every server on `localhost`, not only the proxies (Windows, below).
 * The proxies resolve the name themselves, check the host against `egress` and the port against
   `ports`, and then refuse any resolved address that is loopback, private, link-local, CGNAT,
   multicast or the node's own, unless a prefix in `egress.allow` decides that address.
@@ -202,7 +203,7 @@ permissions where the node has a workload user (below), and by nothing otherwise
 |---|---|---|
 | Linux | `bwrap` 0.8+ on `PATH` (or at a configured path), unprivileged user namespaces (or a setuid `bwrap`), kernel seccomp. On Ubuntu 24.04+, an AppArmor profile that allows `bwrap` user namespaces (below). | NodeInfo `sandbox.available`, `sandbox.reason` |
 | macOS | `/usr/bin/sandbox-exec`. | same |
-| Windows | Windows 10 1809+ / Server 2019+, the supervisor installed once with administrator rights to create the sandbox accounts and firewall filters. | same |
+| Windows | Windows 11 24H2 or later with the October 2026 update, whose process container can deny and list paths and open loopback. Nothing to install and no administrator. The node asks Windows what it supports, then runs a file operation in a container that must be refused; the build number decides nothing. | same |
 
 A node that cannot enforce a policy replies `sandbox_unavailable` and never runs the operation
 with less.
@@ -265,40 +266,92 @@ What a command sees on Linux:
 Through `fs.*` all of these answer `permission_denied`, because the node checks the policy first
 (api.md, `fs.stat`).
 
-### Windows: escapes, gaps and errors
+### Windows: how, gaps and errors
 
-**Network rules on Windows follow the account, not the token's choices.** `install-sandbox`
-creates a pool of accounts for each combination of network mode and `localBind`, and each
-account belongs to the network groups its pool needs. A command runs as an account of its
-policy's pool. The firewall's blocks match a token that holds such a group in any state: a
-restricted token of the command's own can make the group deny-only, but cannot drop it, so the
-command cannot step out of a block. Its permits (the proxy ports, loopback) match only an
-enabled group, so a command can lose one but never gain one. A process elsewhere on the machine
-whose restricted token restricts to none of Everyone, RESTRICTED and WRITE RESTRICTED also fails
-the blocks' check and loses the network.
+The backend is Windows 11's process container, through Microsoft's `mxc-sdk` crate. Windows gives
+each command a container identity of its own and decides by the paths and the network the
+supervisor names when it starts it. Nothing is set up beforehand, no permission of a file changes,
+and Windows removes the container when the command ends. The crate can send usage data to
+Microsoft; every build has that turned off, and a build that has not does not compile
+(`.cargo/config.toml`, `src/sandbox/windows/mod.rs`).
 
-Why not an AppContainer: it was evaluated and does not fit. A container is denied `NUL`, which
-many programs open; it has no DNS without granting network capabilities that also open the
-network; reaching loopback needs an administrator's exemption per container; and it requires a
-user profile for its account.
+**When the node has no sandbox**, NodeInfo `sandbox.reason` is a text for the computer's owner:
 
-Reads use the separate-account model: the command runs as one of the sandbox's own unprivileged
-accounts, and the policy adds and removes access with ACLs. So `read.default: "deny"` is not
-exact on Windows: the command can still read what any local user can, such as the Windows and
-Program Files directories and other world-readable data. Under `read.default: "allow"` it
-cannot read the supervisor account's private files, such as its profile, unless `read.allow`
-lists them.
+| Cause | `reason` |
+|---|---|
+| Windows 11 is too old | Update Windows to turn on the sandbox. It needs Windows 11 24H2 or later with the October 2026 update. |
+| Windows 10 or Windows Server, where updates do not bring it | The sandbox needs Windows 11. |
+| Windows is new enough, or its version cannot be read, but says it lacks the container | Windows does not offer the sandbox on this computer (*what Windows said*). |
+| The container did not run the node's check | The sandbox did not start on this computer: *the error*. |
+| The check read the file it was denied | The sandbox is off: Windows let a command in it read a file it was denied. |
 
-Under `write.default: "deny"` the command's token is write-restricted, and Windows gives a
-restricted token no Schannel credentials. TLS through Schannel (curl.exe, PowerShell, .NET) fails
-with `SEC_E_NO_CREDENTIALS`; programs with their own TLS (OpenSSL, rustls, Go, Node, Python)
-work.
+**The first sentence of the first one, `Update Windows to turn on the sandbox.`, is fixed**, and no
+other reason starts with it: a control plane recognises by it that updating Windows turns the
+sandbox on. What follows it, and the other texts, may change.
 
-The Windows probe lists these and its other gaps in `gaps`, among them: `unixSockets: false` is
-not enforced; `localBind: false` blocks TCP listen but not UDP bind; in isolated mode the command
-can reach every port in the proxy port range, and with `localBind` every loopback port; names
-still resolve through the DNS Client service; processes started through system services (WMI,
-Task Scheduler) leave the Job Object.
+The container itself arrived in August 2026, but its loopback, which the proxies need, only with
+builds 26100.9550, 26200.9550, 26300.9550 and 28000.3086: an optional update of September 2026, in
+every monthly update since October. The version only chooses the text. The node checks again each
+time it starts, so after the owner updates and restarts, the next `node.ready` reports the sandbox.
+
+How a policy becomes paths (`src/sandbox/windows/paths.rs`):
+
+* A path the write rules allow is writable, one the read rules allow is readable, any other is
+  denied. The deepest path decides, as in the policy.
+* A denied directory that holds an allowed one is **listed** instead: nothing in it can be opened,
+  but names are shown. Programs look at every directory on the way to their own, and Node and
+  PowerShell fail when one refuses.
+* `default: "allow"` grants the roots of this computer's fixed drives. Windows does not apply a
+  write grant at a drive's root to what is below it, so for writing each directory in the root is
+  granted instead.
+* The container matches paths, not files, so a command that renamed a directory above a protected
+  path would carry it out from under its rule. While a command runs, the supervisor holds open
+  every writable directory that contains a protected path, so no one can rename or delete it. If
+  one cannot be held, the operation is refused with `sandbox_unavailable`.
+
+The Windows probe lists these in `gaps`:
+
+* **`localhost` is open both ways.** In either network mode a command can connect to every server
+  on this computer's loopback, whatever `egress`, `ports` or `localBind` says: a database, a dev
+  server, another command's proxies. So `egress` limits a command only as far as nothing on
+  `localhost` carries it further: through the proxy of a command running at the same time it
+  reaches what that command's policy allows, except that credential hosts need that command's
+  password (proxy.md, What the command gets). Programs outside can connect to a server the
+  command starts. Windows opens loopback as a whole or not at all, and without it the
+  command could not reach its own proxies.
+* `localBind: false` is not enforced: a command can listen on TCP and UDP ports.
+* `unixSockets: false` is not enforced, in the directories the policy lets the command use.
+* In isolated mode names still resolve, because Windows looks them up for the command, so a lookup
+  can carry data out. Connecting to the address is refused.
+* `read.default: "deny"` is not exact: a command can still read what Windows lets every app read,
+  such as the Windows and Program Files directories. A `read.deny` entry there is enforced.
+* In a listed directory a command sees the names, sizes and dates of everything below it, its
+  allowed directory's siblings included. To hide one of them, deny it by name: then only its own
+  name shows.
+* Network and removable drives are granted only by an entry that names them, never by
+  `default: "allow"`, and nothing can be created directly in a drive's root.
+* While a command runs, its held directories cannot be renamed or deleted by anyone.
+* `TEMP`, `TMP` and `LOCALAPPDATA` are a folder Windows makes for the command and removes
+  afterwards, whatever `env` says.
+
+What a command sees on Windows:
+
+* Opening a denied file or directory, or changing one it may only read, fails with
+  `ERROR_ACCESS_DENIED`. So does renaming or deleting a protected path or a directory above one
+  (the second with `ERROR_SHARING_VIOLATION`).
+* The program itself must be one the policy lets the command read; otherwise the exec fails with
+  `permission_denied`. So does a `cwd` it may not read.
+* Git for Windows' `bash.exe` and other MSYS2 programs before Git 2.98 do not start in a
+  container. `git` itself works, https included. `cmd.exe`, PowerShell and Node work.
+* `ping` fails: a container has no ICMP. A denied entry in a directory the command may list still
+  shows its own name.
+
+**Releases up to 0.2.22** ran commands as local accounts that `install-sandbox` created, with NTFS
+permissions and firewall filters. `happy-supervisor install-sandbox`, with or without
+`--uninstall`, now only removes them, and needs an administrator to. The installer runs it on
+every upgrade and uninstall. An update through happy-supervisor-boot is not elevated and
+cannot, so the node logs a warning at each start until someone runs it. Left in place they harm
+nothing: the accounts are used by no one, and the filters apply only to them.
 
 ## Raw access
 

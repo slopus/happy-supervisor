@@ -634,7 +634,6 @@ impl Inner {
                     argv: Argv::try_from(resolved)?,
                     cwd: cwd.clone(),
                     env,
-                    limits,
                 };
                 let (spawned, (placeholders, netns, binds)) =
                     spawn_sandboxed(policy, net, op, io, workload, bounds)?;
@@ -1259,8 +1258,7 @@ fn spawn_helper(
 
 /// Windows passes the status pipe's write end by duplicating it into the suspended helper and
 /// telling it the handle in a preamble on stdin (`helper::STATUS_MAGIC`).
-/// `limits` are not the broker's: they travel in the job, and the broker puts them on the job of
-/// the runner, which runs the command (sandbox/windows/broker.rs).
+/// The helper waits for the command in the same Job Object, so `limits.processes` has one more.
 #[cfg(windows)]
 fn spawn_helper(
     mut command: Command,
@@ -1287,10 +1285,13 @@ fn spawn_helper(
             return Err(err.into());
         }
     };
-    let _ = limits;
+    let limits = Limits {
+        processes: limits.processes.map(|n| n.saturating_add(1)),
+        ..*limits
+    };
     let Spawned {
         mut child, tree, ..
-    } = adopt(child, &Limits::default())?;
+    } = adopt(child, &limits)?;
 
     let mut pipe = child.stdin.take().expect("stdin is piped");
     // A helper that dies early closes its stdin; the status pipe then says why.

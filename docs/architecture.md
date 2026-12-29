@@ -88,13 +88,11 @@ nothing past the job is consumed. Then:
   single-threaded process, so it may allocate freely.
 * macOS: the parent spawned it as `/usr/bin/sandbox-exec -p <profile> <exe> __sandbox`, so it is
   already confined.
-* Windows: the helper is a broker, as the supervisor's account in the exec's Job Object. It
-  leases an account from the pool for the policy's network mode and `localBind`, adds the ACEs
-  the policy needs for that account's group, and starts `<exe> __sandbox runner` as that
-  account (CreateProcessWithLogonW). The runner restricts its own token and starts the command,
-  or performs the file operation impersonating it. When the runner exits the broker revokes the
-  ACEs. The status pipe's handle arrives in a preamble on stdin (`HSS1`) instead of as fd 3.
-  `install-sandbox` creates the accounts, groups and firewall filters once.
+* Windows: the helper runs unconfined, as the supervisor's own user, in the exec's Job Object. It
+  starts the command in a process container (`sandbox/windows/container.rs`) with its own stdin,
+  stdout and stderr, waits for it and exits with its code. A file operation runs
+  `<exe> __sandbox fs` in the container, which performs it and replies. The status pipe's handle
+  arrives in a preamble on stdin (`HSS1`) instead of as fd 3.
 * Then `JobOp::Exec` execs the command (`execve`, so the PID stays the same and the rest of stdin
   belongs to the command). The parent passes the write end of a pipe as the helper's fd 3. If
   confinement or the exec fails, the helper writes the `Error` as CBOR there and exits 127. A
@@ -222,9 +220,9 @@ command's cgroup gets `memory.max` (no swap, `memory.oom.group`) and `pids.max`.
 joins it in `pre_exec`, before it becomes the workload user. A sandboxed one joins through an
 inherited `cgroup.procs` descriptor (`--cgroup`), from the helper just before its exec. After the
 exit, `memory.events` tells a kill for `memoryBytes` (`memoryLimit`) from any other, and the
-cgroup is removed, or retried later while something the command left behind is still in it. A sandboxed Windows command runs in the runner's job, not the broker's,
-so its limits travel in the helper job (`JobOp::Exec`) and the broker sets them on the runner's
-job, with one more process for the runner. `process::limit_support` is what
+cgroup is removed, or retried later while something the command left behind is still in it. On
+Windows a sandboxed command is in the helper's job, which allows one more process for the helper.
+`process::limit_support` is what
 NodeInfo reports, and `exec` refuses any limit it lacks before starting anything.
 
 ## State directory

@@ -1,0 +1,5 @@
+# mxc-sdk (the Windows sandbox) sends usage data to Microsoft from release builds made on Windows
+# unless this is set and empty. src/sandbox/windows/mod.rs refuses to compile without it, so a
+# build that does not read this file fails instead of sending.
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

@@ -151,10 +151,10 @@ What this node can enforce for `{ "mode": "sandboxed" }` commands (policy.md).
 
 | Field | Type | Meaning |
 |---|---|---|
-| `mechanism` | `"bubblewrap"` \| `"seatbelt"` \| `"windows"` \| `"none"` | The backend: bubblewrap and seccomp on Linux, Seatbelt on macOS, a restricted token with ACLs and a firewall on Windows (policy.md). |
+| `mechanism` | `"bubblewrap"` \| `"seatbelt"` \| `"windows"` \| `"none"` | The backend: bubblewrap and seccomp on Linux, Seatbelt on macOS, the process container on Windows 11 (policy.md). |
 | `version` | string \| null | Bubblewrap only: what `bwrap --version` printed. |
-| `available` | bool | Whether sandboxed commands can run. Decided by actually running a sandboxed `true` at startup, not by checking for features. |
-| `reason` | string \| null | Why it is unavailable, in one sentence (for example "bwrap is not on PATH", or "unprivileged user namespaces are disabled"). |
+| `available` | bool | Whether sandboxed commands can run. Decided by actually running a sandboxed `true` at startup (on Windows a file operation that must be refused), not by checking for features. It is decided anew each time the supervisor starts and never stored, so what the owner fixes counts after a restart, without joining again. |
+| `reason` | string \| null | Why it is unavailable, in one sentence (for example "bwrap is not on PATH", or "unprivileged user namespaces are disabled"). On Windows it is written for the computer's owner, and a control plane may show it as it is (policy.md, Windows). |
 | `baselineRead` | array of paths | Existing system paths that ordinary programs need to read on this machine. The supervisor never adds these to a policy itself. |
 | `gaps` | array of strings | What this node's sandbox does not enforce, one sentence each, so the control plane can see it without knowing kernels. The Linux list depends on the kernel. Empty when `available` is false. |
 | `services` | array of strings | The `services` a policy may name here (policy.md, Services): `["simulators"]` on macOS. Omitted when there are none: on Linux and Windows, on a personal node, when `available` is false, and on a node older than the field, which refuses a policy that names one. A control plane ignores a name it does not know. Newer than the key registry, so it travels as text. |

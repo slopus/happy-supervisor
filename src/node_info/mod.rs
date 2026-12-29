@@ -11,7 +11,7 @@ mod linux;
 mod macos;
 mod monitor;
 #[cfg(any(windows, test))]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;

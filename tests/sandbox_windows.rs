@@ -1,10 +1,10 @@
-//! The Windows backend on a machine where `happy-supervisor install-sandbox` has run: the built
-//! binary as the broker and the runner.
+//! The Windows backend, through the built binary as the helper. On a Windows without the process
+//! container only the probe's answer is tested; `HAPPY_TEST_CONTAINER=1` makes that a failure.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,7 +20,7 @@ use happy_supervisor::protocol::{
     AbsPath, Argv, Bytes, FsReadParams, FsReadResult, FsRenameParams, FsWriteParams, Mechanism,
     SandboxStatus, WriteMode,
 };
-use happy_supervisor::sandbox::{self, Endpoint, NetPlan};
+use happy_supervisor::sandbox;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
 };
@@ -57,11 +57,10 @@ struct Grants {
     read_deny: Vec<PathBuf>,
     write: Vec<PathBuf>,
     write_deny: Vec<PathBuf>,
+    read_default: Default,
     write_default: Default,
     net: Net,
     local_bind: bool,
-    /// Written, and named by TEMP and TMP.
-    temp: Option<PathBuf>,
 }
 
 fn grants(read: &[&Path], write: &[&Path]) -> Grants {
@@ -73,10 +72,10 @@ fn grants(read: &[&Path], write: &[&Path]) -> Grants {
         read_deny: Vec::new(),
         write: owned(write),
         write_deny: Vec::new(),
+        read_default: Default::Deny,
         write_default: Default::Deny,
         net: Net::Host,
         local_bind: false,
-        temp: None,
     }
 }
 
@@ -106,11 +105,8 @@ impl Grants {
         self
     }
 
-    /// PowerShell runs in ConstrainedLanguage mode when it cannot write its temp directory.
-    fn temp(mut self, path: &Path) -> Grants {
-        self.read.push(path.to_path_buf());
-        self.write.push(path.to_path_buf());
-        self.temp = Some(path.to_path_buf());
+    fn read_anywhere(mut self) -> Grants {
+        self.read_default = Default::Allow;
         self
     }
 
@@ -123,7 +119,7 @@ impl Grants {
         Policy {
             write_temp: false,
             services: Vec::new(),
-            read: rules(Default::Deny, &self.read, &self.read_deny),
+            read: rules(self.read_default, &self.read, &self.read_deny),
             write: rules(self.write_default, &self.write, &self.write_deny),
             network: match self.net {
                 Net::Host => Network::Host {
@@ -169,18 +165,6 @@ fn curl(args: &[&str]) -> Vec<String> {
     argv
 }
 
-/// Git for Windows, whose HTTPS is OpenSSL's when asked.
-fn git_ls_remote(url: &str, reference: &str) -> Vec<String> {
-    vec![
-        r"C:\Program Files\Git\cmd\git.exe".to_string(),
-        "-c".to_string(),
-        "http.sslBackend=openssl".to_string(),
-        "ls-remote".to_string(),
-        url.to_string(),
-        reference.to_string(),
-    ]
-}
-
 fn powershell(script: &str) -> Vec<String> {
     vec![
         format!(
@@ -190,64 +174,89 @@ fn powershell(script: &str) -> Vec<String> {
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
         "-Command".to_string(),
-        script.to_string(),
+        format!("$ErrorActionPreference = 'Stop'; {script}"),
     ]
 }
 
-const TCP_LISTEN: &str = "$ErrorActionPreference = 'Stop'; $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); 'bound'";
+const TCP_LISTEN: &str =
+    "$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); 'bound'";
 
-/// One test at a time, so each lease takes the first account and a test can tell which one
-/// a killed broker held.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Whether this Windows has the process container, which every test here but the probe's needs.
+fn container() -> bool {
+    use_built_helper();
+    match sandbox::probe().status {
+        SandboxStatus::Available => true,
+        SandboxStatus::Unavailable { reason } => {
+            assert!(
+                std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
+                "{reason}"
+            );
+            eprintln!("skipped: {reason}");
+            false
+        }
+    }
 }
 
-/// A broker started on a job, until it exits.
+fn use_built_helper() {
+    helper::set_exe(PathBuf::from(env!("CARGO_BIN_EXE_happy-supervisor")));
+}
+
+/// A helper started on a job, until it exits.
 struct Started {
     child: std::process::Child,
     status: std::io::PipeReader,
-    _placeholders: sandbox::Placeholders,
 }
 
-/// Starts `argv` through `sandbox::prepare` and the broker, the way `exec.start` does: the
-/// status pipe's write end is duplicated into the broker and named in the stdin preamble.
-fn start(grants: &Grants, state: &Path, net: Option<NetPlan>, argv: &[String]) -> Started {
-    helper::set_exe(PathBuf::from(env!("CARGO_BIN_EXE_happy-supervisor")));
+/// Starts `argv` through `sandbox::prepare` and the helper, the way `exec.start` does: the
+/// status pipe's write end is duplicated into the helper and named in the stdin preamble.
+fn start(grants: &Grants, state: &Path, cwd: &Path, argv: &[String]) -> Started {
+    use_built_helper();
     let root = system_root();
-    let mut env = BTreeMap::from([
-        ("SystemRoot".to_string(), root.clone()),
-        ("windir".to_string(), root.clone()),
-        ("SystemDrive".to_string(), root[..2].to_string()),
-        ("PATH".to_string(), format!(r"{root}\System32;{root}")),
-    ]);
-    if let Some(temp) = &grants.temp {
-        for name in ["TEMP", "TMP"] {
-            env.insert(name.to_string(), temp.to_str().unwrap().to_string());
+    // What NodeInfo's defaultEnv has, with the module folders Windows sets for everyone: the ones
+    // PowerShell 7 gives its children stop Windows PowerShell from loading its own.
+    let programs = std::env::var("ProgramFiles").unwrap();
+    let mut env = BTreeMap::from(
+        [
+            ("SystemRoot", root.clone()),
+            ("windir", root.clone()),
+            ("SystemDrive", root[..2].to_string()),
+            ("PATH", format!(r"{root}\System32;{root}")),
+            (
+                "PSModulePath",
+                format!(
+                    r"{programs}\WindowsPowerShell\Modules;{root}\system32\WindowsPowerShell\v1.0\Modules"
+                ),
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value)),
+    );
+    for name in [
+        "PATHEXT",
+        "ComSpec",
+        "ProgramData",
+        "ProgramFiles",
+        "USERPROFILE",
+        "APPDATA",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_string(), value);
         }
     }
     let job = Job {
         policy: ResolvedPolicy::resolve(&grants.policy(), state).unwrap(),
         op: JobOp::Exec {
             argv: Argv::try_from(argv.to_vec()).unwrap(),
-            cwd: AbsPath::try_from(root.as_str()).unwrap(),
+            cwd: abs(cwd),
             env,
-            limits: happy_supervisor::protocol::Limits::default(),
         },
     };
     let exe = helper::exe().unwrap();
     let plan = sandbox::Plan {
         policy: &job.policy,
-        net,
+        net: None,
         exe: &exe,
     };
-    let sandbox::Prepared {
-        mut command,
-        placeholders,
-        ..
-    } = sandbox::prepare(&plan, &job).unwrap();
+    let mut command = sandbox::prepare(&plan, &job).unwrap().command;
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -277,12 +286,15 @@ fn start(grants: &Grants, state: &Path, net: Option<NetPlan>, argv: &[String]) -
     Started {
         child,
         status: status_reader,
-        _placeholders: placeholders,
     }
 }
 
-fn run(grants: &Grants, state: &Path, net: Option<NetPlan>, argv: &[String]) -> (Outcome, String) {
-    let mut started = start(grants, state, net, argv);
+fn run(grants: &Grants, state: &Path, argv: &[String]) -> (Outcome, String) {
+    run_in(Path::new(&system_root()), grants, state, argv)
+}
+
+fn run_in(cwd: &Path, grants: &Grants, state: &Path, argv: &[String]) -> (Outcome, String) {
+    let mut started = start(grants, state, cwd, argv);
     let mut status = Vec::new();
     started.status.read_to_end(&mut status).unwrap();
     let output = started.child.wait_with_output().unwrap();
@@ -290,13 +302,15 @@ fn run(grants: &Grants, state: &Path, net: Option<NetPlan>, argv: &[String]) -> 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let denied = [
         "Access is denied",
+        "' is denied.",
+        "being used by another process",
         "in a way forbidden by its",
         "File Not Found",
     ]
     .iter()
     .any(|text| stderr.contains(text) || stdout.contains(text));
     let outcome = match helper::parse_exec_status(&status) {
-        Err(err) if err.kind == ErrorKind::PermissionDenied => Denied,
+        Err(err) if err.kind == ErrorKind::PermissionDenied => return (Denied, err.to_string()),
         Err(err) => return (Outcome::Exit(-1), err.to_string()),
         Ok(()) if denied => Denied,
         Ok(()) if output.status.success() => Outcome::Ok(stdout.clone()),
@@ -311,7 +325,6 @@ struct Tree {
 }
 
 impl Tree {
-    /// Under the user's own temp directory, which other local accounts cannot read.
     fn new() -> Tree {
         let dir = tempfile::tempdir().unwrap();
         let root = happy_supervisor::policy::canonicalize(dir.path()).unwrap();
@@ -319,8 +332,8 @@ impl Tree {
             "data/private",
             "out/locked",
             "outside/inner",
+            "repo/.git/hooks",
             "state",
-            "tmp",
         ] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
@@ -329,6 +342,7 @@ impl Tree {
         std::fs::write(root.join("outside/secret.txt"), "secret\n").unwrap();
         std::fs::write(root.join("outside/inner/open.txt"), "open\n").unwrap();
         std::fs::write(root.join("out/locked/keep.txt"), "keep\n").unwrap();
+        std::fs::write(root.join("repo/.git/config"), "config\n").unwrap();
         std::fs::write(root.join("state/credentials.json"), "{}\n").unwrap();
         Tree { _dir: dir, root }
     }
@@ -357,49 +371,44 @@ fn serve(listener: TcpListener) {
     });
 }
 
-/// A loopback listener on the first free port in `ports`.
-fn bind_in(ports: std::ops::RangeInclusive<u16>) -> TcpListener {
-    ports
-        .into_iter()
-        .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
-        .expect("a free port in the proxy range")
-}
-
 #[test]
-fn the_probe_reports_an_installed_sandbox() {
-    let _serial = serial();
-    helper::set_exe(PathBuf::from(env!("CARGO_BIN_EXE_happy-supervisor")));
+fn the_probe_says_whether_this_windows_can_enforce_a_policy() {
+    use_built_helper();
     let info = sandbox::probe();
-    assert_eq!(info.status, SandboxStatus::Available);
     assert_eq!(info.mechanism, Mechanism::Windows);
-    assert_eq!(info.gaps.len(), 13);
-    assert_eq!(sandbox::windows::proxy_ports(), Some(47800..=47999));
+    match info.status {
+        SandboxStatus::Available => assert_eq!(info.gaps.len(), 9),
+        SandboxStatus::Unavailable { reason } => {
+            assert!(
+                std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
+                "{reason}"
+            );
+            // CI's Windows without the container is a Windows Server.
+            assert_eq!(reason, "The sandbox needs Windows 11.");
+            assert_eq!(info.gaps, [""; 0]);
+        }
+    }
 }
 
 #[test]
 fn policy_combinations_and_their_outcomes() {
-    let _serial = serial();
+    if !container() {
+        return;
+    }
     let tree = Tree::new();
     let t = |rel: &str| tree.path(rel);
     let p = |rel: &str| tree.show(rel);
     let state = t("state");
 
-    let ports = sandbox::windows::proxy_ports().unwrap();
-    let in_range = bind_in(ports.clone());
-    let in_port = in_range.local_addr().unwrap().port();
-    serve(in_range);
-    let out_range = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let out_port = out_range.local_addr().unwrap().port();
-    assert!(!ports.contains(&out_port));
-    serve(out_range);
-    let in_url = format!("http://127.0.0.1:{in_port}/");
-    let out_url = format!("http://127.0.0.1:{out_port}/");
-    let proxy = |port: u16| Endpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-    let net_plan = NetPlan {
-        http: proxy(in_port),
-        socks: proxy(in_port),
-    };
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://127.0.0.1:{}/", server.local_addr().unwrap().port());
+    serve(server);
 
+    let repo = || {
+        grants(&[], &[&t("repo")])
+            .write_deny(&t("repo/.git/config"))
+            .write_deny(&t("repo/.git/hooks"))
+    };
     let none = || grants(&[], &[]);
     let rows: Vec<(&str, Grants, Vec<String>, Outcome)> = vec![
         (
@@ -466,7 +475,7 @@ fn policy_combinations_and_their_outcomes() {
             "missing: a denied directory below a write grant cannot be made",
             grants(&[], &[&t("out")]).write_deny(&t("out/later/deep")),
             cmd(format!("mkdir {}", p("out/later/deep"))),
-            Denied,
+            Outcome::Exit(1),
         ),
         (
             "missing: a denied file below a write grant cannot be written",
@@ -487,10 +496,10 @@ fn policy_combinations_and_their_outcomes() {
             Denied,
         ),
         (
-            "state: not listable",
+            "state: only its own name shows",
             grants(&[], &[&tree.root]),
             cmd(format!("dir /b {}", p("state"))),
-            Denied,
+            ok("state\n"),
         ),
         (
             "state: unwritable",
@@ -523,91 +532,180 @@ fn policy_combinations_and_their_outcomes() {
             ok("data\n"),
         ),
         (
-            "host: loopback outside the proxy range",
-            none(),
-            curl(&[&out_url]),
-            ok("ok\n"),
+            "a protected file: written",
+            repo(),
+            cmd(format!("echo x>{}", p("repo/.git/config"))),
+            Denied,
         ),
         (
-            "host: TLS through Schannel, write-restricted",
-            none(),
-            curl(&["-o", "NUL", "https://example.com"]),
-            Outcome::Exit(35),
+            "a protected file: its directory moved away",
+            repo(),
+            cmd(format!("cd /d {} && move .git git2", p("repo"))),
+            Denied,
         ),
         (
-            "host: TLS through Schannel under write.default allow",
+            "a protected file: a hard link to it",
+            repo(),
+            cmd(format!(
+                "cd /d {} && mklink /H link .git\\config",
+                p("repo")
+            )),
+            Denied,
+        ),
+        (
+            "a protected file: through a junction",
+            repo(),
+            cmd(format!(
+                "cd /d {} && mklink /J j .git\\hooks >NUL && echo x>j\\pre-commit",
+                p("repo")
+            )),
+            Denied,
+        ),
+        (
+            "a protected file: replaced",
+            repo(),
+            cmd(format!(
+                "cd /d {} && echo x>n && move /y n .git\\config",
+                p("repo")
+            )),
+            Denied,
+        ),
+        (
+            "a protected file: its neighbour is writable",
+            repo(),
+            cmd(format!(
+                "cd /d {} && echo x>.git\\HEAD&& type .git\\HEAD",
+                p("repo")
+            )),
+            ok("x\n"),
+        ),
+        (
+            "a denied file: by its verbatim name",
+            grants(&[&tree.root], &[]).read_deny(&t("outside")),
+            cmd(format!(r"type \\?\{}", p("outside/secret.txt"))),
+            Denied,
+        ),
+        (
+            "a denied file: in capitals",
+            grants(&[&tree.root], &[]).read_deny(&t("outside")),
+            cmd(format!("type {}", p("outside/secret.txt").to_uppercase())),
+            Denied,
+        ),
+        (
+            "a denied file: under read.default allow",
+            none().read_anywhere().read_deny(&t("outside")),
+            cmd(format!("type {}", p("outside/secret.txt"))),
+            Denied,
+        ),
+        (
+            "read.default allow reads the person's files",
+            none().read_anywhere(),
+            cmd(format!("type {}", p("data/file.txt"))),
+            ok("data\n"),
+        ),
+        (
+            "read.default allow writes nothing",
+            none().read_anywhere(),
+            cmd(format!("echo x>{}\\new", p("out"))),
+            Denied,
+        ),
+        (
+            "write.default allow writes the person's files",
             none().write_anywhere(),
+            cmd(format!("echo x>{0}\\any&& type {0}\\any", p("out"))),
+            ok("x\n"),
+        ),
+        (
+            "write.default allow keeps a deny",
+            none().write_anywhere().write_deny(&t("out/locked")),
+            cmd(format!("echo x>{}\\any", p("out/locked"))),
+            Denied,
+        ),
+        (
+            "write.default allow keeps the state directory",
+            none().write_anywhere(),
+            cmd(format!("type {}", p("state/credentials.json"))),
+            Denied,
+        ),
+        (
+            "write.default allow keeps the state directory where it is",
+            none().write_anywhere(),
+            cmd(format!("move {} {}", tree.root.display(), p("../moved"))),
+            Denied,
+        ),
+        ("host: loopback", none(), curl(&[&url]), ok("ok\n")),
+        (
+            "host: the internet",
+            none(),
             curl(&["-o", "NUL", "-w", "%{http_code}", "https://example.com"]),
             ok("200"),
         ),
         (
-            "host: TLS through OpenSSL, write-restricted",
-            none(),
-            git_ls_remote(
-                "https://github.com/octocat/Hello-World",
-                "refs/heads/master",
-            ),
-            ok("7fd1a60b01f91b314f59955a4e4d4e80d8edf11d\trefs/heads/master\n"),
-        ),
-        (
             "isolated: the internet, directly",
             none().isolated(),
-            curl(&["-o", "NUL", "https://example.com"]),
+            curl(&["-o", "NUL", "https://1.1.1.1"]),
             Outcome::Exit(7),
         ),
         (
-            "isolated: loopback inside the proxy range",
+            "isolated: any loopback port (a gap)",
             none().isolated(),
-            curl(&[&in_url]),
-            ok("ok\n"),
-        ),
-        (
-            "isolated: loopback outside the proxy range",
-            none().isolated(),
-            curl(&[&out_url]),
-            Outcome::Exit(7),
-        ),
-        (
-            "isolated with localBind: loopback outside the proxy range (a gap)",
-            none().isolated().local_bind(),
-            curl(&[&out_url]),
+            curl(&[&url]),
             ok("ok\n"),
         ),
         (
             "isolated: names still resolve (a gap)",
             none().isolated(),
-            cmd(
-                "ping -n 1 -w 500 example.com | findstr /b Pinging >NUL && echo resolved"
-                    .to_string(),
-            ),
-            ok("resolved\n"),
+            powershell("[Net.Dns]::GetHostAddresses('example.com').Count -gt 0"),
+            ok("True\n"),
         ),
         (
-            "listen: without localBind",
-            none().temp(&t("tmp")),
+            "ping does not work",
+            none(),
+            cmd("ping -n 1 127.0.0.1".to_string()),
+            Outcome::Exit(1),
+        ),
+        (
+            "listen: without localBind (a gap)",
+            none().isolated(),
             powershell(TCP_LISTEN),
-            Denied,
+            ok("bound\n"),
         ),
         (
             "listen: with localBind",
-            none().local_bind().temp(&t("tmp")),
+            none().local_bind(),
             powershell(TCP_LISTEN),
             ok("bound\n"),
         ),
         (
-            "listen: isolated with localBind",
-            none().isolated().local_bind().temp(&t("tmp")),
-            powershell(TCP_LISTEN),
-            ok("bound\n"),
+            "windows: no process outside through WMI",
+            none(),
+            powershell(
+                "(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='cmd /c exit'}).ReturnValue",
+            ),
+            Outcome::Exit(1),
+        ),
+        (
+            "windows: no scheduled task",
+            none(),
+            cmd("schtasks /create /tn happy-test /tr cmd /sc once /st 00:00".to_string()),
+            Outcome::Exit(1),
+        ),
+        (
+            "windows: no registry write",
+            none(),
+            cmd(r"reg add HKCU\Software\happy-test /f".to_string()),
+            Denied,
         ),
     ];
 
     let mut failures = Vec::new();
     for (label, grants, argv, expected) in rows {
-        let net = matches!(grants.net, Net::Isolated).then(|| net_plan.clone());
         let started = Instant::now();
-        let (outcome, output) = run(&grants, &state, net, &argv);
+        let (outcome, output) = run(&grants, &state, &argv);
         eprintln!("{label}: {outcome:?} in {:?}", started.elapsed());
+        if matches!(outcome, Outcome::Exit(_)) {
+            eprintln!("{output}");
+        }
         if outcome != expected {
             failures.push(format!(
                 "{label}: expected {expected:?}, got {outcome:?}\n{output}"
@@ -619,11 +717,8 @@ fn policy_combinations_and_their_outcomes() {
         std::fs::read_to_string(t("data/file.txt")).unwrap(),
         "data\n"
     );
-    assert!(
-        !t("out/later").exists(),
-        "the placeholder directory is gone"
-    );
-    assert!(!t("out/never.txt").exists(), "the placeholder file is gone");
+    assert!(!t("out/later").exists(), "nothing is made in its place");
+    assert!(!t("out/never.txt").exists(), "nothing is made in its place");
     assert_eq!(
         std::fs::read_to_string(t("state/credentials.json")).unwrap(),
         "{}\n"
@@ -635,11 +730,12 @@ fn policy_combinations_and_their_outcomes() {
     );
 }
 
-/// Every ACE is inherited by the whole tree below its path, which Windows writes file by file
-/// when the ACE is added and again when it is revoked.
+/// The time a command takes does not grow with the tree, and no file's permissions change.
 #[test]
 fn a_grant_reaches_the_bottom_of_a_large_tree() {
-    let _serial = serial();
+    if !container() {
+        return;
+    }
     let tree = Tree::new();
     let big = tree.path("big");
     for dir in 0..20 {
@@ -652,11 +748,11 @@ fn a_grant_reaches_the_bottom_of_a_large_tree() {
     let deep = big.join(r"d7\a\b\c");
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::write(deep.join("leaf.txt"), "leaf\n").unwrap();
+    let before = icacls(&deep);
     let started = Instant::now();
     let (outcome, output) = run(
         &grants(&[], &[&big]),
         &tree.path("state"),
-        None,
         &cmd(format!(
             r"type {0}\leaf.txt&& echo more>{0}\new.txt",
             deep.display()
@@ -668,23 +764,26 @@ fn a_grant_reaches_the_bottom_of_a_large_tree() {
         std::fs::read_to_string(deep.join("new.txt")).unwrap(),
         "more\r\n"
     );
+    assert_eq!(icacls(&deep), before);
 }
 
 #[test]
-fn concurrent_execs_each_lease_an_account() {
-    let _serial = serial();
+fn twenty_commands_at_once() {
+    if !container() {
+        return;
+    }
     let tree = Tree::new();
     let state = tree.path("state");
-    let started: Vec<Started> = (0..4)
+    let started: Vec<Started> = (0..20)
         .map(|i| {
             let out = tree.path(&format!("out/c{i}"));
             std::fs::create_dir(&out).unwrap();
             start(
                 &grants(&[], &[&out]),
                 &state,
-                None,
+                Path::new(&system_root()),
                 &cmd(format!(
-                    r"echo c{i}>{}\n&& ping -n 2 127.0.0.1 >NUL",
+                    r"echo c{i}>{}\n&& %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell -NoProfile -Command Start-Sleep 1",
                     out.display()
                 )),
             )
@@ -717,46 +816,255 @@ fn icacls(path: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// A broker killed while its command runs leaves its ACEs; the next lease of that account
-/// revokes them from the journal before adding its own.
+/// Agents' workspaces as Happy Cloud lays them out and states them: below a denied folder, with
+/// reads allowed by default, also when the person's whole folder is allowed around the denied
+/// one. PowerShell works in its own, and neither reads the other's.
 #[test]
-fn the_next_lease_revokes_what_a_killed_broker_left() {
-    let _serial = serial();
+fn workspaces_below_a_denied_folder() {
+    if !container() {
+        return;
+    }
+    for everything in [false, true] {
+        let tree = Tree::new();
+        let state = tree.path("state");
+        let of = |name: &str| {
+            let work = tree.path(&format!("cloud/work/{name}"));
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("mine.txt"), "mine\n").unwrap();
+            let mut policy = grants(&[], &[&work])
+                .isolated()
+                .local_bind()
+                .read_anywhere();
+            if everything {
+                policy.read.push(tree.root.clone());
+                policy.write.push(tree.root.clone());
+            }
+            for hidden in [tree.path("cloud"), tree.path("cloud/work")] {
+                policy = policy.read_deny(&hidden).write_deny(&hidden);
+            }
+            (work, policy)
+        };
+        let agents = [of("a"), of("b")];
+        for (i, (work, policy)) in agents.iter().enumerate() {
+            let mine = powershell(
+                "(Get-Location).Path; 'x' > made.txt; Get-Content made.txt; $ExecutionContext.SessionState.LanguageMode",
+            );
+            let (outcome, output) = run_in(work, policy, &state, &mine);
+            let expected = format!("{}\nx\nFullLanguage\n", work.display());
+            assert_eq!(outcome, ok(&expected), "{everything} {i}: {output}");
+            let other = agents[1 - i].0.join("mine.txt");
+            for script in [
+                format!("type {}", other.display()),
+                format!("echo x>{}", other.display()),
+            ] {
+                let (outcome, output) = run_in(work, policy, &state, &cmd(script));
+                assert_eq!(outcome, Denied, "{everything} {i}: {output}");
+            }
+        }
+    }
+}
+
+/// PowerShell looks at every folder on the way to its own, none of which the policy names.
+#[test]
+fn powershell_works_in_a_folder_of_the_profile() {
+    if !container() {
+        return;
+    }
+    let tree = Tree::new();
+    let (out, state) = (tree.path("out"), tree.path("state"));
+    let policy = grants(&[], &[&out]);
+    let script = powershell("'x' > made.txt; Get-Content made.txt");
+    let (outcome, output) = run_in(&out, &policy, &state, &script);
+    assert_eq!(outcome, ok("x\n"), "{output}");
+    let list = cmd(format!("dir /b {}", tree.root.display()));
+    let (outcome, output) = run(&policy, &state, &list);
+    assert_eq!(outcome, Denied, "{output}");
+}
+
+/// Windows opens the program itself outside the container and starts in a directory the command
+/// cannot read, so the helper checks both.
+#[test]
+fn what_a_command_starts_as_and_in_follows_the_policy() {
+    if !container() {
+        return;
+    }
+    let tree = Tree::new();
+    let state = tree.path("state");
+    let program = tree.path("outside/whoami.exe");
+    std::fs::copy(format!(r"{}\System32\whoami.exe", system_root()), &program).unwrap();
+    let argv = [program.to_str().unwrap().to_string()];
+    for denied in [
+        grants(&[], &[]),
+        grants(&[], &[])
+            .read_anywhere()
+            .read_deny(&tree.path("outside")),
+    ] {
+        let (outcome, output) = run(&denied, &state, &argv);
+        assert_eq!(outcome, Denied, "{output}");
+    }
+    let (outcome, output) = run(&grants(&[&tree.path("outside")], &[]), &state, &argv);
+    assert!(matches!(outcome, Outcome::Ok(_)), "{outcome:?} {output}");
+
+    let relative = cmd("type secret.txt".to_string());
+    let (outcome, output) = run_in(&tree.path("outside"), &grants(&[], &[]), &state, &relative);
+    assert_eq!(outcome, Denied, "{output}");
+    assert!(output.contains("is not readable by the policy"), "{output}");
+    let (outcome, output) = run_in(&tree.path("gone"), &grants(&[], &[]), &state, &relative);
+    assert_eq!(outcome, Outcome::Exit(-1), "{output}");
+    assert!(output.contains("is not an existing directory"), "{output}");
+}
+
+#[test]
+fn a_batch_file_gets_its_arguments_as_they_are() {
+    if !container() {
+        return;
+    }
     let tree = Tree::new();
     let out = tree.path("out");
-    let mut started = start(
-        &grants(&[], &[&out]),
-        &tree.path("state"),
-        None,
-        &cmd(r"echo started& ping -n 60 127.0.0.1 >NUL".to_string()),
-    );
-    let mut line = [0u8; 9];
-    started
-        .child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut line)
-        .unwrap();
-    assert_eq!(&line, b"started\r\n");
-    assert!(icacls(&out).contains("happy-sbx-"), "{}", icacls(&out));
-    started.child.kill().unwrap();
-    started.child.wait().unwrap();
-    assert!(
-        icacls(&out).contains("happy-sbx-"),
-        "the broker revoked nothing"
-    );
+    let batch = out.join("say it.cmd");
+    std::fs::write(&batch, "@echo off\r\necho [%~1] [%~2] [%~3]\r\n").unwrap();
+    let argv = [batch.to_str().unwrap(), "one", "two three", "%PATH%"].map(str::to_string);
+    let (outcome, output) = run(&grants(&[], &[&out]), &tree.path("state"), &argv);
+    assert_eq!(outcome, ok("[one] [two three] [%PATH%]\n"), "{output}");
+}
 
-    let data = tree.path("data");
-    let (outcome, output) = run(
-        &grants(&[&data], &[]),
-        &tree.path("state"),
-        None,
-        &cmd(format!(r"echo x>{}\after", out.display())),
+/// Node looks at every folder above its script, and npm starts through a batch file.
+#[test]
+fn node_works_below_a_denied_folder() {
+    let Some(node) = on_path("node.exe").filter(|_| container()) else {
+        return;
+    };
+    let tree = Tree::new();
+    let work = tree.path("outside/inner");
+    std::fs::write(
+        work.join("a.js"),
+        "console.log(require('fs').realpathSync('.') === process.cwd())",
+    )
+    .unwrap();
+    let policy = grants(&[], &[&work])
+        .read_anywhere()
+        .read_deny(&tree.path("outside"));
+    let argv = [node.to_str().unwrap().to_string(), "a.js".to_string()];
+    let (outcome, output) = run_in(&work, &policy, &tree.path("state"), &argv);
+    assert_eq!(outcome, ok("true\n"), "{output}");
+}
+
+/// Git for Windows, whose config and hooks are protected in the way Happy Cloud protects them.
+/// `HAPPY_TEST_BASH=1` also runs its bash, which Git releases before 2.98 cannot start here.
+#[test]
+fn git_works_in_a_repository_with_protected_files() {
+    let Some(git) = on_path("git.exe").filter(|_| container()) else {
+        return;
+    };
+    let tree = Tree::new();
+    let (repo, state) = (tree.path("out/work"), tree.path("state"));
+    let git_out = |args: &[&str]| {
+        let output = std::process::Command::new(&git)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git_out(&["init", "-q", repo.to_str().unwrap()]);
+    let policy = grants(&[], &[&tree.path("out")])
+        .read_anywhere()
+        .write_deny(&repo.join(r".git\config"))
+        .write_deny(&repo.join(r".git\hooks"));
+    let as_someone = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let git = |args: &[&str]| -> Vec<String> {
+        std::iter::once(git.to_str().unwrap())
+            .chain(as_someone)
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect()
+    };
+    std::fs::write(repo.join("a"), "a").unwrap();
+    for (argv, expected) in [
+        (git(&["add", "a"]), ok("")),
+        (git(&["commit", "-qm", "one"]), ok("")),
+        (git(&["log", "--format=%s"]), ok("one\n")),
+        (git(&["checkout", "-qb", "other"]), ok("")),
+        (git(&["status", "--short"]), ok("")),
+        // Git's "could not write config file".
+        (git(&["config", "core.pager", "x"]), Outcome::Exit(4)),
+    ] {
+        let (outcome, output) = run_in(&repo, &policy, &state, &argv);
+        eprintln!("{argv:?}: {outcome:?} {output}");
+        assert_eq!(outcome, expected, "{argv:?} {output}");
+    }
+    let clone = git(&[
+        "clone",
+        "-q",
+        "--depth",
+        "1",
+        "https://github.com/octocat/Hello-World",
+        "hello",
+    ]);
+    let (outcome, output) = run_in(&tree.path("out"), &policy, &state, &clone);
+    assert_eq!(outcome, ok(""), "{output}");
+    assert!(tree.path("out/hello/README").exists());
+    if std::env::var_os("HAPPY_TEST_BASH").is_some() {
+        let bash = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            "-c",
+            "echo hi | tr a-z A-Z",
+        ];
+        let argv = bash.map(str::to_string);
+        let (outcome, output) = run_in(&repo, &policy, &state, &argv);
+        assert_eq!(outcome, ok("HI\n"), "{output}");
+    }
+}
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+}
+
+/// What a command leaves running ends with it, and so does everything when the helper is killed.
+#[test]
+fn nothing_is_left_running() {
+    if !container() {
+        return;
+    }
+    let tree = Tree::new();
+    let (out, state) = (tree.path("out"), tree.path("state"));
+    // Writes a line about every second, for a minute.
+    std::fs::write(
+        out.join("beat.cmd"),
+        "@for /l %%i in (1,1,60) do @(echo x>>beat.txt & %SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell -NoProfile -Command Start-Sleep 1)\r\n",
+    )
+    .unwrap();
+    let size = || std::fs::metadata(out.join("beat.txt")).map_or(0, |meta| meta.len());
+    let beats = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while size() == 0 {
+            assert!(Instant::now() < deadline, "it never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let stopped = || {
+        std::thread::sleep(Duration::from_millis(500));
+        let before = size();
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(size(), before);
+    };
+    let policy = grants(&[], &[&out]);
+
+    let leaves = cmd(
+        r"start /b cmd /d /c beat.cmd & %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell -NoProfile -Command Start-Sleep 4".to_string(),
     );
-    assert_eq!(outcome, Denied, "{output}");
-    assert!(!icacls(&out).contains("happy-sbx-"), "{}", icacls(&out));
-    assert!(!icacls(&data).contains("happy-sbx-"), "{}", icacls(&data));
+    let (outcome, output) = run_in(&out, &policy, &state, &leaves);
+    assert!(matches!(outcome, Outcome::Ok(_)), "{outcome:?} {output}");
+    beats();
+    stopped();
+
+    std::fs::remove_file(out.join("beat.txt")).unwrap();
+    let mut killed = start(&policy, &state, &out, &cmd("beat.cmd".to_string()));
+    beats();
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+    stopped();
 }
 
 fn confinement(tree: &Tree, read: &[&str], write: &[&str]) -> Confinement {
@@ -773,14 +1081,15 @@ fn abs(path: &Path) -> AbsPath {
 }
 
 #[test]
-fn file_operations_run_as_the_sandbox() {
-    let _serial = serial();
+fn file_operations_run_in_the_container() {
+    if !container() {
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        helper::set_exe(PathBuf::from(env!("CARGO_BIN_EXE_happy-supervisor")));
         let tree = Tree::new();
         let read = |rel: &str| {
             FsRequest::Read(FsReadParams {
@@ -870,17 +1179,19 @@ fn file_operations_run_as_the_sandbox() {
     });
 }
 
-/// `exec.start` itself: the status pipe through the preamble, stdin pumped through the broker
-/// and the runner, the exit code back.
+/// `exec.start` itself: the status pipe through the preamble, stdin through the
+/// helper, the exit code back.
 #[test]
-fn exec_start_runs_through_the_broker() {
+fn exec_start_runs_through_the_helper() {
     use happy_supervisor::exec::ExecManager;
     use happy_supervisor::link::{ManualClock, NodeIdentity, Role, Session};
     use happy_supervisor::protocol::{
         ExecId, ExecLogParams, ExecStartParams, ExecState, ExecWriteParams, ExitStatus,
     };
 
-    let _serial = serial();
+    if !container() {
+        return;
+    }
     helper::set_exe(PathBuf::from(env!("CARGO_BIN_EXE_happy-supervisor")));
     let tree = Tree::new();
     let identity = NodeIdentity {

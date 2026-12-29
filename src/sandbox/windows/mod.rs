@@ -1,65 +1,67 @@
-//! The Windows sandbox (policy.md): pools of dedicated local accounts, one per network profile,
-//! file ACEs that name the leased account's own group, a restricted token, persistent WFP
-//! filters keyed on the network groups the account belongs to, and a Job Object. Ported in part
-//! from Codex's `windows-sandbox-rs` (Apache-2.0; see NOTICE); each derived file says what it
-//! took.
+//! The Windows sandbox (policy.md): Windows 11's process container, through Microsoft's
+//! `mxc-sdk`. Windows confines the command by its own identity and the paths and network this
+//! module names; nothing is set up beforehand, no file's permissions change, and it needs no
+//! administrator.
 //!
-//! An operation runs as three processes:
+//! The helper, `<exe> __sandbox`, runs as the supervisor's own user, in the exec's Job Object. It
+//! reads the [`Job`], starts the command in a container ([`container`]) with its own stdin, stdout
+//! and stderr, waits for it and exits with its code. A file operation runs `<exe> __sandbox fs`
+//! in the container instead.
 //!
-//! 1. The broker, `<exe> __sandbox`, as the supervisor's own account, in the exec's Job Object.
-//!    It reads the [`Job`], leases an account of the policy's network profile, adds the ACEs the policy needs for that account's
-//!    group, and starts the runner with CreateProcessWithLogonW, which std cannot do. When the
-//!    runner exits, it revokes the ACEs.
-//! 2. The runner, `<exe> __sandbox runner`, as the leased account, in the broker's own Job
-//!    Object. It restricts its own token and starts the command with it, or performs the file
-//!    operation impersonating it.
-//! 3. The command.
-//!
-//! `install-sandbox` (an administrator, once) creates the accounts, groups and filters.
+//! [`accounts`] removes what releases before the container set up.
 
-mod acl;
-mod broker;
-mod install;
-mod lease;
-mod net;
-mod runner;
-mod token;
-mod win;
+mod accounts;
+mod command_line;
+mod container;
+mod paths;
+mod version;
 
-use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::os::windows::io::{AsHandle as _, FromRawHandle as _};
 use std::process::Command;
 
-use crate::error::{Error, Result};
-use crate::helper::Job;
-use crate::policy::Layer;
-use crate::protocol::{Mechanism, SandboxInfo, SandboxStatus};
+use windows_sys::Win32::Foundation::HANDLE;
 
-pub use install::{InstallArgs, install_main};
+use crate::error::{ErrorKind, Result};
+use crate::fs::FsRequest;
+use crate::helper::{EXIT_BAD_JOB, EXIT_EXEC_FAILED, HELPER_ARG, Job, JobOp, STATUS_MAGIC};
+use crate::protocol::{AbsPath, FsReadParams, Mechanism, SandboxInfo, SandboxStatus};
+use crate::wire::to_cbor;
 
-use super::{Endpoint, Placeholders, Plan, Prepared};
+pub use accounts::{InstallArgs, install_main};
 
-/// Windows 10 1809 and Server 2019.
-const MIN_BUILD: u32 = 17763;
+use self::paths::Paths;
+use super::{Plan, Prepared};
+
+// A build that would send usage data to Microsoft does not compile. `.cargo/config.toml` turns it
+// off; cargo reads that file only when it runs inside this repository.
+const _: () = assert!(
+    !mxc_sdk::mxc_telemetry::IS_UTC_ROUTED && !mxc_sdk::mxc_telemetry::REQUIRED_COLLECTION_ELIGIBLE,
+    "mxc-sdk would send usage data to Microsoft: build with MXC_TELEMETRY_COMPONENT_PATH set and empty, as .cargo/config.toml does"
+);
 
 const GAPS: &[&str] = &[
-    "the sandbox reads as a separate unprivileged account: under read.default deny it can still read what any local user can (the Windows and Program Files directories and other world-readable data), and under read.default allow it cannot read the supervisor account's private files (its profile) unless read.allow lists them",
-    "under write.default allow the sandbox writes what an unprivileged local account may write, plus write.allow",
-    "under write.default deny the token is write-restricted, and Windows gives a restricted token no Schannel credentials: TLS through Schannel (curl.exe, PowerShell and .NET) fails with SEC_E_NO_CREDENTIALS, while programs with their own TLS (OpenSSL, rustls, Go, Node, Python) work",
-    "an ACE is added at each policy path and inherited below it; a file or directory below with inheritance disabled or its own explicit ACE keeps that",
+    "localhost is open both ways: a command can connect to every server on this computer's loopback, and through another running command's proxies reach the hosts that command's policy allows; programs outside can connect to a server it starts",
+    "localBind false is not enforced: a command can listen on TCP and UDP ports",
     "unixSockets false is not enforced: AF_UNIX sockets can be created and connected in directories the policy lets the sandbox use",
-    "localBind false blocks TCP listen; UDP sockets can still be bound",
-    "in isolated mode the sandbox can connect to every loopback port in the proxy port range, which includes other commands' proxies",
-    "in isolated mode with localBind the sandbox can connect to every loopback port, including the host's own local services, since its own listeners cannot be told apart from them",
-    "in isolated mode names still resolve: the DNS Client service queries the network for the sandbox, so a lookup can carry data out",
-    "a process elsewhere on the machine whose restricted token restricts to none of Everyone, RESTRICTED and WRITE RESTRICTED falls under the isolated network filters and loses the network",
-    "processes started through system services (WMI, Task Scheduler) leave the Job Object",
-    "the sandbox can read the supervisor binary, which it runs as",
-    "the sandbox shares the supervisor's window station and desktop",
+    "in isolated mode names still resolve: Windows looks them up for the command, so a lookup can carry data out",
+    "under read.default deny a command can still read what Windows lets every app read, such as the Windows and Program Files directories, unless read.deny names it",
+    "in a denied directory that holds an allowed one, a command can see the names, sizes and dates of everything below it, but not open any of it",
+    "read.default and write.default allow cover this computer's fixed drives only, and nothing can be created directly in a drive's root",
+    "while a command runs, no one can rename or delete a writable directory that holds a path the policy protects",
+    "TEMP, TMP and LOCALAPPDATA are Windows' own folder for the command, whatever its environment says",
 ];
 
 pub fn probe() -> SandboxInfo {
-    let status = match check_installed() {
+    if accounts::installed() {
+        tracing::warn!(
+            "an earlier release's sandbox accounts and firewall filters are still on this \
+             computer; run `happy-supervisor install-sandbox --uninstall` as an administrator \
+             to remove them"
+        );
+    }
+    let status = match check() {
         Ok(()) => SandboxStatus::Available,
         Err(reason) => SandboxStatus::Unavailable { reason },
     };
@@ -76,141 +78,96 @@ pub fn probe() -> SandboxInfo {
     }
 }
 
-fn check_installed() -> std::result::Result<(), String> {
-    let build = os_build();
-    if build < MIN_BUILD {
-        return Err(format!(
-            "Windows build {build} is older than {MIN_BUILD} (Windows 10 1809, Server 2019)"
-        ));
-    }
-    let install = install::Install::load().map_err(|err| {
-        format!(
-            "the sandbox is not installed ({err}): run `happy-supervisor install-sandbox` as an administrator, as the account that runs the supervisor"
-        )
-    })?;
-    if install.version != install::VERSION {
-        return Err(format!(
-            "the sandbox was installed by another version (setup {}, this one needs {}): run `happy-supervisor install-sandbox` again",
-            install.version,
-            install::VERSION
-        ));
-    }
-    let slot = install
-        .slots
-        .first()
-        .ok_or("the sandbox install has no accounts")?;
-    let password = slot.password().map_err(|err| {
-        format!(
-            "cannot read the sandbox account's password ({err}): the supervisor must run as the account that ran install-sandbox"
-        )
-    })?;
-    token::logon(&slot.account, &password).map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-fn os_build() -> u32 {
-    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
-    }
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+/// Whether this PC enforces a policy: what Windows says it supports, then one real file operation
+/// in a container that must be refused the one file it is denied, which every app may read
+/// otherwise. Only the helper's own code can report that refusal, so it also shows that the
+/// helper runs there and answers.
+fn check() -> std::result::Result<(), String> {
+    container::supported().map_err(|detail| version::unsupported(&detail))?;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let denied = format!(r"{root}\System32\cmd.exe");
+    let request = FsRequest::Read(FsReadParams {
+        path: AbsPath::try_from(denied.as_str()).map_err(|err| err.to_string())?,
+        offset: 0,
+        length: Some(1),
+        beneath: None,
+        file: None,
+    });
+    let paths = Paths {
+        denied: vec![denied],
         ..Default::default()
     };
-    // SAFETY: `info` is a valid OSVERSIONINFOW with its size set.
-    unsafe { RtlGetVersion(&mut info) };
-    info.dwBuildNumber
-}
-
-/// The loopback ports isolated commands may reach: where their proxies must listen.
-pub fn proxy_ports() -> Option<RangeInclusive<u16>> {
-    install::Install::load()
-        .ok()
-        .map(|install| install.proxy_ports())
+    let exe = crate::helper::exe().map_err(|err| err.to_string())?;
+    match container::perform(paths, &exe, &request) {
+        Err(err) if err.kind == ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(format!(
+            "The sandbox did not start on this computer: {err}."
+        )),
+        Ok(_) => Err(
+            "The sandbox is off: Windows let a command in it read a file it was denied."
+                .to_string(),
+        ),
+    }
 }
 
 pub fn prepare(plan: &Plan, _job: &Job) -> Result<Prepared> {
-    check_installed().map_err(Error::sandbox_unavailable)?;
-    if let Some(net) = &plan.net {
-        let ports = proxy_ports()
-            .ok_or_else(|| Error::sandbox_unavailable("the sandbox has no proxy ports"))?;
-        for endpoint in [&net.http, &net.socks] {
-            let reachable = matches!(endpoint, Endpoint::Tcp(addr)
-                if addr.ip().is_loopback() && ports.contains(&addr.port()));
-            if !reachable {
-                return Err(Error::sandbox_unavailable(format!(
-                    "the command proxy at {endpoint:?} is outside the sandbox's proxy ports {ports:?}"
-                )));
-            }
-        }
-    }
-    let policy = plan.policy;
-    let missing: Vec<PathBuf> = policy
-        .layers()
-        .into_iter()
-        .filter(|layer| !layer.exists && !(layer.read && layer.write))
-        .map(|layer| layer.path)
-        .collect();
-    let placeholders = Placeholders::create(
-        &super::placeholder_records(policy.state_dir()),
-        &missing,
-        |path| policy.can_write(path),
-    )?;
     let mut command = Command::new(plan.exe);
     command.arg(HELPER_ARG);
-    for path in placeholders.paths() {
-        command.arg(PLACEHOLDER_ARG).arg(path);
-    }
-    Ok(Prepared {
-        command,
-        placeholders,
-        netns: None,
-        binds: None,
-    })
+    Ok(Prepared::command(command))
 }
 
-const HELPER_ARG: &str = "__sandbox";
-const RUNNER_ARG: &str = "runner";
-const PLACEHOLDER_ARG: &str = "--placeholder";
-
-/// The `__sandbox` entry point on Windows: the broker, or with `runner` the runner.
+/// The `__sandbox` entry point on Windows.
 pub fn helper_main() -> ! {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
-    if args.first().is_some_and(|arg| arg == RUNNER_ARG) {
-        runner::main()
-    }
-    let mut placeholders = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        match (arg.to_str(), args.next()) {
-            (Some(PLACEHOLDER_ARG), Some(path)) => placeholders.push(PathBuf::from(path)),
-            _ => {
-                eprintln!("happy-supervisor __sandbox: unexpected argument {arg:?}");
-                std::process::exit(crate::helper::EXIT_BAD_JOB)
+    let (job, status) = match read_input() {
+        Ok(input) => input,
+        Err(err) => {
+            eprintln!("happy-supervisor __sandbox: {err}");
+            std::process::exit(EXIT_BAD_JOB)
+        }
+    };
+    let Job { policy, op } = job;
+    let paths = Paths::of(&policy);
+    match op {
+        JobOp::Exec { argv, cwd, env } => {
+            match paths.and_then(|paths| container::start(&policy, paths, &argv, &cwd, env)) {
+                Ok(command) => {
+                    // Closing it says the command has started.
+                    drop(status);
+                    std::process::exit(command.wait())
+                }
+                Err(err) => {
+                    match status {
+                        Some(mut pipe) => drop(pipe.write_all(&to_cbor(&err))),
+                        None => eprintln!("happy-supervisor __sandbox: {err}"),
+                    }
+                    std::process::exit(EXIT_EXEC_FAILED)
+                }
             }
         }
+        JobOp::Fs(request) => crate::helper::reply_fs(paths.and_then(|paths| {
+            let exe = std::env::current_exe()?;
+            container::perform(paths, &exe, &request)
+        })),
     }
-    broker::main(&placeholders)
 }
 
-/// Where each layer's ACE goes: the path itself when it exists, else the placeholder made for
-/// it. A missing path with neither needs nothing: the sandbox cannot create it.
-fn targets(layers: Vec<Layer>, placeholders: &[PathBuf]) -> Vec<(PathBuf, acl::Access)> {
-    layers
-        .into_iter()
-        .filter_map(|layer| {
-            let want = acl::Access {
-                read: layer.read,
-                write: layer.write,
-            };
-            if layer.path.exists() {
-                return Some((layer.path, want));
-            }
-            placeholders
-                .iter()
-                .find(|placeholder| layer.path.starts_with(placeholder))
-                .map(|placeholder| (placeholder.clone(), want))
-        })
-        .collect()
+/// The job, and the exec status pipe's write end, which the parent put in this process and named
+/// in a preamble (`process::status_preamble`). The rest of stdin is the command's, so nothing
+/// past the job is read.
+fn read_input() -> Result<(Job, Option<File>)> {
+    let mut stdin = File::from(std::io::stdin().as_handle().try_clone_to_owned()?);
+    let mut head = [0u8; 4];
+    stdin.read_exact(&mut head)?;
+    let status = if &head == STATUS_MAGIC {
+        let mut handle = [0u8; 8];
+        stdin.read_exact(&mut handle)?;
+        // SAFETY: the parent duplicated this handle into us and nothing else owns it.
+        let status = unsafe { File::from_raw_handle(u64::from_le_bytes(handle) as HANDLE) };
+        stdin.read_exact(&mut head)?;
+        Some(status)
+    } else {
+        None
+    };
+    let job = crate::helper::read_job(&mut (&head[..]).chain(&mut stdin))?;
+    Ok((job, status))
 }

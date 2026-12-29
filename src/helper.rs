@@ -25,7 +25,7 @@ use crate::wire::{from_cbor, to_cbor};
 use crate::error::{Error, ErrorKind, Result};
 use crate::fs::{FsRequest, FsResponse};
 use crate::policy::ResolvedPolicy;
-use crate::protocol::{AbsPath, Argv, Limits};
+use crate::protocol::{AbsPath, Argv};
 
 /// Bigger than any valid job: a 16 MiB `fs.write` plus a full policy.
 pub const MAX_JOB_BYTES: usize = 32 << 20;
@@ -77,14 +77,10 @@ pub struct Job {
 #[serde(rename_all = "camelCase")]
 pub enum JobOp {
     /// `env` is the whole environment. `cwd` is entered after confinement, so the OS checks it.
-    /// `limits` are for the Windows broker, which puts them on the runner's Job Object; on Unix
-    /// the parent already set them as rlimits.
     Exec {
         argv: Argv,
         cwd: AbsPath,
         env: BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Limits::is_none")]
-        limits: Limits,
     },
     Fs(FsRequest),
 }
@@ -271,7 +267,7 @@ fn unix_main() -> ! {
         }
     };
     match op {
-        JobOp::Exec { argv, cwd, env, .. } => run_exec(&policy, &argv, &cwd, &env),
+        JobOp::Exec { argv, cwd, env } => run_exec(&policy, &argv, &cwd, &env),
         JobOp::Fs(request) => run_fs(&policy, &request),
     }
 }
@@ -488,7 +484,7 @@ fn run_fs(policy: &ResolvedPolicy, request: &FsRequest) -> ! {
     reply_fs(confine(policy).and_then(|()| crate::fs::perform(request)))
 }
 
-fn reply_fs(result: Result<FsResponse>) -> ! {
+pub(crate) fn reply_fs(result: Result<FsResponse>) -> ! {
     let frame = encode_fs_reply(result);
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(&frame).and_then(|()| stdout.flush());
@@ -509,7 +505,6 @@ mod tests {
                 argv: Argv::try_from(vec!["/bin/echo".to_string(), "hi".to_string()]).unwrap(),
                 cwd: AbsPath::try_from(if cfg!(windows) { r"C:\" } else { "/" }).unwrap(),
                 env: BTreeMap::from([("PATH".to_string(), "/bin".to_string())]),
-                limits: Limits::default(),
             },
         }
     }

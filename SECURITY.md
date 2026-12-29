@@ -73,10 +73,11 @@ and how to install the node is in [docs/install.md](docs/install.md).
     io_uring, ptrace, other processes' memory, bpf, perf events, userfaultfd, keyrings, mounts and
     new namespaces, and Unix sockets when the policy denies them.
 16. **macOS:** Seatbelt (`sandbox-exec`) with a profile generated from the policy.
-17. **Windows:** a real sandbox, as in Codex's `windows-sandbox-rs`: a dedicated identity, ACLs on
-    the policy's paths, and firewall filters for the network.
-18. Host requirements are acceptable: bubblewrap and unprivileged user namespaces on Linux, a
-    one-time administrator install on Windows. A node without them reports the sandbox as
+17. **Windows:** Windows 11's process container, through Microsoft's `mxc-sdk`, with an identity per
+    command. A policy it cannot enforce is refused, except for the gaps policy.md lists, of which
+    the widest is that `localhost` is open both ways, other commands' proxies included. No build sends usage data to Microsoft.
+18. Host requirements are acceptable: bubblewrap and unprivileged user namespaces on Linux,
+    Windows 11 24H2 with the October 2026 update on Windows. A node without them reports the sandbox as
     unavailable. Isolated networking on Linux also needs the state directory's path short enough
     that its proxy sockets' paths fit in 107 bytes.
 

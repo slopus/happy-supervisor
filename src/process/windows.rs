@@ -112,7 +112,7 @@ pub(crate) fn limit_support() -> LimitSupport {
 
 /// `KILL_ON_JOB_CLOSE` and `limits`: the memory committed by the whole job, the processes in it
 /// at once, and each process's user-mode CPU time.
-pub(crate) fn job_limits(limits: &Limits) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+fn job_limits(limits: &Limits) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if let Some(bytes) = limits.memory_bytes {

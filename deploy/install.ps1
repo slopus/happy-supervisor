@@ -1,6 +1,7 @@
 # Installs happy-supervisor for this Windows user and joins it to a control plane. The supervisor
 # runs as you and starts when you log on. Run in an elevated PowerShell (as administrator, signed
-# in as the user it should run as): the sandbox's accounts and firewall filters need it once.
+# in as the user it should run as): writing Program Files needs it, and so does removing the sandbox
+# accounts and firewall filters of 0.2.22 and earlier. The sandbox itself needs no setup.
 #
 # This downloads both of the release's binaries: happy-supervisor-boot (docs/boot.md), which the
 # scheduled task runs, and happy-supervisor, which boot runs. The supervisor goes into boot's
@@ -14,12 +15,11 @@
 #
 # HAPPY_JOIN_URL is the full join endpoint the control plane handed out with the token;
 # $env:HAPPY_NODE_NAME optionally names the computer. Windows has no workload user: commands run
-# as you, sandboxed ones as the sandbox's accounts (docs/policy.md).
+# as you, sandboxed ones in a Windows container (docs/policy.md).
 #
 # Run it again without HAPPY_JOIN_TOKEN to upgrade a joined computer in place, which also moves a
-# computer installed before boot onto it. That also runs install-sandbox again, which a release
-# with a new sandbox install record needs.
-# Uninstall (removes the task, the sandbox, the state, boot and its directory):
+# computer installed before boot onto it and removes an earlier release's sandbox accounts.
+# Uninstall (removes the task, those accounts, the state, boot and its directory):
 #
 #   $env:HAPPY_UNINSTALL='1'; irm https://get.happy.engineering/install.ps1 | iex
 #
@@ -49,7 +49,7 @@ $state = Join-Path $env:LOCALAPPDATA 'happy-supervisor'
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Fail 'run this in an elevated PowerShell (as administrator): the sandbox needs it once'
+    Fail 'run this in an elevated PowerShell (as administrator): it installs into Program Files'
 }
 
 function Stop-Supervisor {
@@ -147,7 +147,7 @@ try {
     Remove-Item -Force $legacy -ErrorAction SilentlyContinue
     Set-Content -Encoding ascii -Path $cmd -Value "@`"$boot`" exec --dir `"$bootDir`" -- %*"
 
-    # Every run, so an upgrade brings the sandbox to the release's install record.
+    # Removes the sandbox accounts and filters of 0.2.22 and earlier, which set them up here.
     Invoke-Supervisor @('install-sandbox')
     if (-not $upgrade) {
         # join reads the token from $env:HAPPY_JOIN_TOKEN, not the arguments, which anyone can list.

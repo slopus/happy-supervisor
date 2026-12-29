@@ -2883,7 +2883,7 @@ mod tests {
             }
         );
         let restricted: SandboxInfo = round_trip(
-            json!({ "mechanism": "windows", "available": false, "reason": "run happy-supervisor install-sandbox as an administrator", "baselineRead": [], "gaps": [] }),
+            json!({ "mechanism": "windows", "available": false, "reason": "Update Windows to turn on the sandbox. It needs Windows 11 24H2 or later with the October 2026 update.", "baselineRead": [], "gaps": [] }),
         );
         assert_eq!(restricted.mechanism, Mechanism::Windows);
         let simulators = json!({ "mechanism": "seatbelt", "available": true, "reason": null, "baselineRead": ["/usr"], "gaps": [Service::Simulators.gap(), "another"], "services": ["simulators"] });

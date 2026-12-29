@@ -138,6 +138,26 @@ fn sandboxed() -> Json {
         "network": { "mode": "host", "localBind": false, "unixSockets": false } } })
 }
 
+/// Raw and sandboxed; raw alone on a Windows without the process container, unless
+/// `HAPPY_TEST_CONTAINER` says that it has one.
+fn accesses() -> Vec<(&'static str, Json)> {
+    let mut accesses = vec![("raw", raw())];
+    #[cfg(windows)]
+    {
+        use happy_supervisor::protocol::SandboxStatus;
+        happy_supervisor::helper::set_exe(BIN.into());
+        if let SandboxStatus::Unavailable { reason } = happy_supervisor::sandbox::probe().status {
+            assert!(
+                std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
+                "{reason}"
+            );
+            return accesses;
+        }
+    }
+    accesses.push(("sandboxed", sandboxed()));
+    accesses
+}
+
 /// A command that spins on the CPU for minutes.
 fn spin() -> Vec<&'static str> {
     if cfg!(windows) {
@@ -165,7 +185,7 @@ async fn node_info_says_which_limits_are_enforced() {
 #[tokio::test]
 async fn cpu_seconds_ends_a_process_that_spins() {
     let node = Node::start().await;
-    for (label, access) in [("raw", raw()), ("sandboxed", sandboxed())] {
+    for (label, access) in accesses() {
         let (exit, _, ran) = node
             .run(label, &spin(), &access, json!({ "cpuSeconds": 1 }))
             .await;
@@ -225,7 +245,7 @@ async fn memory_bytes_kills_the_tree_over_it() {
         "-c",
         "x = b'a' * (256 << 20); print('allocated')",
     ];
-    for (label, access) in [("raw", raw()), ("sandboxed", sandboxed())] {
+    for (label, access) in accesses() {
         let (exit, output, _) = node
             .run(
                 label,
@@ -267,7 +287,7 @@ async fn processes_caps_the_tree() {
     } else {
         &["/bin/sh", "-c", "/bin/echo nested & wait"]
     };
-    for (label, access) in [("raw", raw()), ("sandboxed", sandboxed())] {
+    for (label, access) in accesses() {
         let (exit, output, _) = node
             .run(label, nested, &access, json!({ "processes": 2 }))
             .await;

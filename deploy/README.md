@@ -52,9 +52,11 @@ $env:HAPPY_JOIN_URL='…'; $env:HAPPY_JOIN_TOKEN='…'; irm https://get.happy.en
   LaunchAgent, running as the user who installed it, with no workload user. On Linux it refuses
   when bubblewrap is missing, which it cannot install. NodeInfo reports `root: false,
   workloadUser: null`.
-* **Windows**, in an elevated PowerShell signed in as the user it runs as: `install-sandbox`, then
-  a scheduled task that runs boot, and boot the supervisor, as that user at logon, not elevated
-  and without a console window.
+* **Windows**, in an elevated PowerShell signed in as the user it runs as: a scheduled task that
+  runs boot, and boot the supervisor, as that user at logon, not elevated and without a console
+  window. The sandbox needs no setup (docs/policy.md, Windows). The administrator is for writing
+  `%ProgramFiles%` and for removing what the sandbox of 0.2.22 and earlier set up
+  (`install-sandbox`, on every run and on uninstall).
 
 On every platform the service is happy-supervisor-boot (docs/boot.md). It runs the supervisor and
 changes its version when the control plane asks (api.md, `node.upgrade`). The installers download
@@ -287,3 +289,12 @@ triggers and `release.yml` do.
   stays compressed in the same DEFLATE stream, so commands and process output keep their shared
   context. A control plane needs no change: a receiver inflates only what has RSV1 set (api.md,
   Compression).
+* **Unreleased.** On Windows, sandboxed commands run in Windows 11's process container instead of
+  local accounts with NTFS permissions and firewall filters: nothing to install, no administrator,
+  and `write.default: "deny"` no longer breaks TLS in PowerShell and .NET. It needs Windows 11 24H2
+  or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could sandbox, now
+  report the sandbox as unavailable. `localhost` is open both ways to a sandboxed command
+  (docs/policy.md, Windows, lists every gap). `install-sandbox` now only removes the accounts,
+  groups, filters and folder permissions of earlier releases, as an administrator: `install.ps1`
+  does it when run again or to uninstall, but an automatic update cannot, and the node logs a
+  warning until someone does.

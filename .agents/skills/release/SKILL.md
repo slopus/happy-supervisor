@@ -43,9 +43,8 @@ Everything you commit, every issue, every release note and every workflow log is
    aarch64 and x86_64, and Windows, builds each binary on its own platform, checks that it
    reports the version and architecture (`info`), attests it, and stages the release. It takes
    about 15 minutes; macOS x86_64 is the slowest.
-   - Two known flakes. Rerun only the failed jobs, once (`gh run rerun <id> --failed`):
-     - Windows `install-sandbox`: "The password does not meet the password policy requirements".
-     - `tests/workload.rs`: "Text file busy".
+   - One known flake: `tests/workload.rs`, "Text file busy". Rerun only the failed jobs, once
+     (`gh run rerun <id> --failed`).
    - Any other failure is real. Stop and report it; do not rerun blindly. Nothing is published
      until the publish step below, so a failed version can be fixed and released again, or skipped
      with a new bump.

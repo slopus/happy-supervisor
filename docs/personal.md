@@ -32,7 +32,7 @@ happy-supervisor personal --state-dir <app data>/supervisor --multi-link
   which other processes of the user can read (`/proc/<pid>/environ`).
 * Work runs as the supervisor's own user. Sandboxed access works where the platform's sandbox
   works for an ordinary user: bubblewrap on Linux (unprivileged user namespaces), Seatbelt on
-  macOS, and on Windows once `install-sandbox` has run. NodeInfo `sandbox` reports what this
+  macOS, and the process container on Windows 11, with nothing to install. NodeInfo `sandbox` reports what this
   process can enforce, as it does for `run`. `system` access is refused (NodeInfo
   `identity.system` is `null`), and so is a policy that names `services` (policy.md; NodeInfo
   `sandbox.services` is omitted). `node.update` and `node.upgrade` reply `permission_denied`: the

@@ -552,7 +552,7 @@ pub fn probe() -> SandboxInfo {
     };
     let gaps = match status {
         SandboxStatus::Available => gaps(landlock_abi()),
-        SandboxStatus::Unavailable { .. } => Vec::new(),
+        _ => Vec::new(),
     };
     SandboxInfo {
         mechanism: Mechanism::Bubblewrap {

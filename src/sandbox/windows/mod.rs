@@ -49,17 +49,24 @@ const GAPS: &[&str] = &[
     "TEMP, TMP and LOCALAPPDATA are Windows' own folder for the command, whatever its environment says",
 ];
 
-/// How long the probe's container may take, normally 0.1 s. The node connects only after it.
+/// How long the probe's container may take, normally 0.1 s. The node connects only after it, and
+/// boot gives a new version 120 s to connect.
 const CHECK_TIMEOUT_MS: u32 = 30_000;
 
+/// How often the probe tries to start one: Windows has refused a container and started the next.
+const CHECK_TRIES: usize = 3;
+
 pub fn probe() -> SandboxInfo {
-    let status = match check() {
-        Ok(()) => SandboxStatus::Available,
-        Err(reason) => SandboxStatus::Unavailable { reason },
+    let status = match container::supported() {
+        Err(detail) => version::without_container(&detail),
+        Ok(()) => match check() {
+            Ok(()) => SandboxStatus::Available,
+            Err(reason) => SandboxStatus::Unavailable { reason },
+        },
     };
     let gaps = match status {
         SandboxStatus::Available => GAPS.iter().map(|gap| gap.to_string()).collect(),
-        SandboxStatus::Unavailable { .. } => Vec::new(),
+        _ => Vec::new(),
     };
     SandboxInfo {
         mechanism: Mechanism::Windows,
@@ -70,12 +77,11 @@ pub fn probe() -> SandboxInfo {
     }
 }
 
-/// Whether this PC enforces a policy: what Windows says it supports, then one real file operation
-/// in a container that must be refused the one file it is denied, which every app may read
-/// otherwise. Only the helper's own code can report that refusal, so it also shows that the
-/// helper runs there and answers.
+/// Whether a Windows that says it has the container enforces a policy: one real file operation in
+/// one must be refused the one file it is denied, which every app may read otherwise. Only the
+/// helper's own code can report that refusal, so it also shows that the helper runs there and
+/// answers. A container that does not start is tried again; one that reads the file is not.
 fn check() -> std::result::Result<(), String> {
-    container::supported().map_err(|detail| version::unsupported(&detail))?;
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let denied = format!(r"{root}\System32\cmd.exe");
     let request = FsRequest::Read(FsReadParams {
@@ -90,15 +96,26 @@ fn check() -> std::result::Result<(), String> {
         ..Default::default()
     };
     let exe = crate::helper::exe().map_err(|err| err.to_string())?;
-    match container::perform(paths, &exe, &request, Some(CHECK_TIMEOUT_MS)) {
-        Err(err) if err.kind == ErrorKind::PermissionDenied => Ok(()),
-        Err(err) => Err(format!(
-            "The sandbox did not start on this computer: {err}."
-        )),
-        Ok(_) => Err(
-            "The sandbox is off: Windows let a command in it read a file it was denied."
-                .to_string(),
-        ),
+    let mut tries = 1;
+    loop {
+        match container::perform(paths.clone(), &exe, &request, Some(CHECK_TIMEOUT_MS)) {
+            Err(err) if err.kind == ErrorKind::PermissionDenied => return Ok(()),
+            Err(_) if tries < CHECK_TRIES => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "The sandbox did not start on this computer: {err}."
+                ));
+            }
+            Ok(_) => {
+                return Err(
+                    "The sandbox is off: Windows let a command in it read a file it was denied."
+                        .to_string(),
+                );
+            }
+        }
     }
 }
 

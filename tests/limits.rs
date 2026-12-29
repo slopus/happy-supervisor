@@ -146,7 +146,9 @@ fn accesses() -> Vec<(&'static str, Json)> {
     {
         use happy_supervisor::protocol::SandboxStatus;
         happy_supervisor::helper::set_exe(BIN.into());
-        if let SandboxStatus::Unavailable { reason } = happy_supervisor::sandbox::probe().status {
+        if let SandboxStatus::Unavailable { reason } | SandboxStatus::Unsupported { reason } =
+            happy_supervisor::sandbox::probe().status
+        {
             assert!(
                 std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
                 "{reason}"

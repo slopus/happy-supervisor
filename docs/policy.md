@@ -275,7 +275,9 @@ and Windows removes the container when the command ends. The crate can send usag
 Microsoft; every build has that turned off, and a build that has not does not compile
 (`.cargo/config.toml`, `src/sandbox/windows/mod.rs`).
 
-**When the node has no sandbox**, NodeInfo `sandbox.reason` is a text for the computer's owner:
+**When the node has no sandbox**, NodeInfo `sandbox.reason` is a text for the computer's owner. In
+the first two cases this Windows cannot have one, and `sandbox.unsupported` is `true`. In the others
+it should have one; a container that does not start is tried three times first:
 
 | Cause | `reason` |
 |---|---|
@@ -287,11 +289,12 @@ Microsoft; every build has that turned off, and a build that has not does not co
 
 **The first sentence of the first one, `Update Windows to turn on the sandbox.`, is fixed**, and no
 other reason starts with it: a control plane recognises by it that updating Windows turns the
-sandbox on. What follows it, and the other texts, may change.
+sandbox on. What follows it, and the other texts, may change. Whether a sandbox is required is
+`unsupported`'s to say, never the text's.
 
 The container itself arrived in August 2026, but its loopback, which the proxies need, only with
 builds 26100.9550, 26200.9550, 26300.9550 and 28000.3086: an optional update of September 2026, in
-every monthly update since October. The version only chooses the text. The node checks again each
+every monthly update since October. The version only chooses the text and `unsupported`. The node checks again each
 time it starts, so after the owner updates and restarts, the next `node.ready` reports the sandbox.
 
 How a policy becomes paths (`src/sandbox/windows/paths.rs`):

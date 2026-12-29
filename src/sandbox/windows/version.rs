@@ -1,8 +1,9 @@
 //! Why this Windows has no container that can enforce a policy, in words for the computer's owner
-//! (policy.md, Windows). Only the container's own answer decides whether there is a sandbox; the
-//! version decides what the owner is told when there is none.
+//! (policy.md, Windows). Only the container's own answer decides whether there is a sandbox. When
+//! there is none, the version decides whether there should be one, and what the owner is told.
 
 use crate::node_info::windows::{CURRENT_VERSION, registry};
+use crate::protocol::SandboxStatus;
 
 const NOT_ELEVEN: &str = "The sandbox needs Windows 11.";
 /// Its first sentence is fixed, and no other reason starts with it: control planes read it
@@ -22,9 +23,9 @@ fn not_offered(detail: &str) -> String {
     format!("Windows does not offer the sandbox on this computer ({detail}).")
 }
 
-/// What to tell the owner when Windows says it lacks the container, or part of it. `detail` is
-/// what Windows said.
-pub(super) fn unsupported(detail: &str) -> String {
+/// The status when Windows says it lacks the container, or part of it, and what to tell the
+/// owner. It is unsupported only on a version known to be too old. `detail` is what Windows said.
+pub(super) fn without_container(detail: &str) -> SandboxStatus {
     let kind = registry::string(CURRENT_VERSION, "InstallationType");
     let build = registry::string(CURRENT_VERSION, "CurrentBuildNumber");
     let explained = build.and_then(|build| {
@@ -32,8 +33,12 @@ pub(super) fn unsupported(detail: &str) -> String {
         too_old(kind.as_deref(), build.parse().ok()?, update)
     });
     match explained {
-        Some(text) => text.to_string(),
-        None => not_offered(detail),
+        Some(text) => SandboxStatus::Unsupported {
+            reason: text.to_string(),
+        },
+        None => SandboxStatus::Unavailable {
+            reason: not_offered(detail),
+        },
     }
 }
 

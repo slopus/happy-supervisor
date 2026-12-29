@@ -2274,7 +2274,14 @@ pub enum Mechanism {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {
     Available,
-    Unavailable { reason: String },
+    /// It should run here and does not.
+    Unavailable {
+        reason: String,
+    },
+    /// This version of the system has none to run.
+    Unsupported {
+        reason: String,
+    },
 }
 
 impl SandboxInfo {
@@ -2282,7 +2289,9 @@ impl SandboxInfo {
     pub fn require_available(&self) -> crate::Result<()> {
         match &self.status {
             SandboxStatus::Available => Ok(()),
-            SandboxStatus::Unavailable { reason } => Err(Error::sandbox_unavailable(reason)),
+            SandboxStatus::Unavailable { reason } | SandboxStatus::Unsupported { reason } => {
+                Err(Error::sandbox_unavailable(reason))
+            }
         }
     }
 
@@ -2311,6 +2320,8 @@ impl SandboxInfo {
 struct SandboxInfoWire {
     mechanism: MechanismName,
     available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsupported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2340,13 +2351,15 @@ impl From<SandboxInfo> for SandboxInfoWire {
             Mechanism::Windows => (MechanismName::Windows, None),
             Mechanism::None => (MechanismName::None, None),
         };
-        let (available, reason) = match info.status {
-            SandboxStatus::Available => (true, None),
-            SandboxStatus::Unavailable { reason } => (false, Some(reason)),
+        let (available, unsupported, reason) = match info.status {
+            SandboxStatus::Available => (true, false, None),
+            SandboxStatus::Unavailable { reason } => (false, false, Some(reason)),
+            SandboxStatus::Unsupported { reason } => (false, true, Some(reason)),
         };
         SandboxInfoWire {
             mechanism,
             available,
+            unsupported,
             reason,
             version,
             baseline_read: info.baseline_read,
@@ -2375,8 +2388,12 @@ impl TryFrom<SandboxInfoWire> for SandboxInfo {
                 ));
             }
         };
+        if wire.available && wire.unsupported {
+            return Err(Error::invalid_params("an available sandbox is unsupported"));
+        }
         let status = match (wire.available, wire.reason) {
             (true, None) => SandboxStatus::Available,
+            (false, Some(reason)) if wire.unsupported => SandboxStatus::Unsupported { reason },
             (false, Some(reason)) => SandboxStatus::Unavailable { reason },
             (true, Some(_)) => {
                 return Err(Error::invalid_params("an available sandbox has a reason"));
@@ -2420,6 +2437,7 @@ mod tests {
         "beneath",
         "file",
         "services",
+        "unsupported",
         "boot",
         "bootVersion",
         "running",
@@ -2883,9 +2901,18 @@ mod tests {
             }
         );
         let restricted: SandboxInfo = round_trip(
-            json!({ "mechanism": "windows", "available": false, "reason": "Update Windows to turn on the sandbox. It needs Windows 11 24H2 or later with the October 2026 update.", "baselineRead": [], "gaps": [] }),
+            json!({ "mechanism": "windows", "available": false, "unsupported": true, "reason": "Update Windows to turn on the sandbox. It needs Windows 11 24H2 or later with the October 2026 update.", "baselineRead": [], "gaps": [] }),
         );
         assert_eq!(restricted.mechanism, Mechanism::Windows);
+        assert!(matches!(
+            restricted.status,
+            SandboxStatus::Unsupported { .. }
+        ));
+        // One that should run and does not is not one that cannot.
+        let failed: SandboxInfo = round_trip(
+            json!({ "mechanism": "windows", "available": false, "reason": "The sandbox did not start on this computer.", "baselineRead": [], "gaps": [] }),
+        );
+        assert!(matches!(failed.status, SandboxStatus::Unavailable { .. }));
         let simulators = json!({ "mechanism": "seatbelt", "available": true, "reason": null, "baselineRead": ["/usr"], "gaps": [Service::Simulators.gap(), "another"], "services": ["simulators"] });
         let mut mac: SandboxInfo = round_trip(simulators.clone());
         assert_eq!(mac.services, [Service::Simulators]);
@@ -2907,6 +2934,7 @@ mod tests {
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "seatbelt", "version": "1", "available": true, "reason": null, "baselineRead": [] })).contains("version is set for a mechanism other than bubblewrap"));
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "bubblewrap", "available": true, "reason": "x", "baselineRead": [] })).contains("an available sandbox has a reason"));
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "bubblewrap", "available": false, "reason": null, "baselineRead": [] })).contains("an unavailable sandbox has no reason"));
+        assert!(rejects::<SandboxInfo>(json!({ "mechanism": "windows", "available": true, "unsupported": true, "reason": null, "baselineRead": [] })).contains("an available sandbox is unsupported"));
         assert!(rejects::<SandboxInfo>(json!({ "mechanism": "none", "available": true, "reason": null, "baselineRead": [] })).contains("mechanism none cannot be available"));
     }
 

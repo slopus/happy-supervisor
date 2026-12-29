@@ -11,8 +11,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetDriveTypeW,
 };
 
+use super::container::readable;
 use crate::error::{Error, Result};
-use crate::policy::ResolvedPolicy;
+use crate::policy::{Layer, ResolvedPolicy};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Paths {
@@ -30,8 +31,17 @@ pub(super) struct Paths {
 impl Paths {
     pub(super) fn of(policy: &ResolvedPolicy) -> Result<Paths> {
         let mut paths = Paths::default();
-        let layers = policy.layers();
-        let named = layers.iter().map(|layer| layer.path.clone());
+        // Every rule, with the first component of its path that does not exist. Looked up now: the
+        // files may have changed since the policy was resolved.
+        let layers: Vec<(Layer, Option<PathBuf>)> = policy
+            .layers()
+            .into_iter()
+            .map(|layer| {
+                let missing = first_missing(&layer.path);
+                (layer, missing)
+            })
+            .collect();
+        let named = layers.iter().map(|(layer, _)| layer.path.clone());
         let roots: BTreeSet<PathBuf> = fixed_drives()
             .into_iter()
             .chain(named.filter(|path| path.parent().is_none()))
@@ -50,11 +60,8 @@ impl Paths {
                 }
             }
         }
-        // A path that does not exist, with its first missing component: the command must not
-        // make that.
-        let mut missing = BTreeSet::new();
         let mut held = BTreeSet::new();
-        for layer in &layers {
+        for (layer, missing) in &layers {
             if !layer.write {
                 held.extend(
                     layer
@@ -65,41 +72,39 @@ impl Paths {
                         .map(Path::to_path_buf),
                 );
             }
-            if !layer.exists {
-                // One that may be written needs nothing: where it can be made, its parent is
-                // writable.
-                if !layer.write
-                    && let Some(first) = first_missing(&layer.path)
-                    && first
-                        .parent()
-                        .is_some_and(|parent| policy.can_write(parent))
+            let (path, read, write) = match missing {
+                None => (&layer.path, layer.read, layer.write),
+                // The command must not make it, nor read what another program makes there. One that
+                // may be written needs nothing: where it can be made, its parent is writable.
+                Some(first)
+                    if !layer.write
+                        && first.parent().is_some_and(|parent| {
+                            policy.can_write(parent) || !layer.read && readable(policy, parent)
+                        }) =>
                 {
-                    missing.insert(first);
+                    (first, false, false)
                 }
+                Some(_) => continue,
+            };
+            if read && path.parent().is_none() {
                 continue;
             }
-            if layer.read && layer.path.parent().is_none() {
-                continue;
-            }
-            let path = text(&layer.path)?;
-            if layer.write {
-                // A directory in a writable drive's root is there already.
-                if !paths.writable.contains(&path) {
-                    paths.writable.push(path);
-                }
-            } else if layer.read {
-                paths.readable.push(path);
-            } else if layers
-                .iter()
-                .any(|below| below.read && below.exists && below.path.starts_with(&layer.path))
-            {
-                paths.listed.push(path);
+            let list = if write {
+                &mut paths.writable
+            } else if read {
+                &mut paths.readable
+            } else if layers.iter().any(|(below, missing)| {
+                below.read && missing.is_none() && below.path.starts_with(path)
+            }) {
+                &mut paths.listed
             } else {
-                paths.denied.push(path);
+                &mut paths.denied
+            };
+            let path = text(path)?;
+            // Two paths can miss the same directory, and a writable drive's are there already.
+            if !list.contains(&path) {
+                list.push(path);
             }
-        }
-        for path in &missing {
-            paths.denied.push(text(path)?);
         }
         paths.held = held.into_iter().collect();
         Ok(paths)
@@ -159,4 +164,49 @@ fn text(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| Error::invalid_params(format!("{} is not Unicode", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Default as Rule, Network, Policy, RuleSet, resolve_path};
+
+    #[test]
+    fn a_protected_path_made_after_the_policy_was_resolved_keeps_its_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = resolve_path(tmp.path()).join("repo");
+        let git = repo.join(".git");
+        std::fs::create_dir(&repo).unwrap();
+        let rules = |deny: &[&str]| RuleSet {
+            default: Rule::Deny,
+            allow: vec![repo.clone()],
+            deny: deny.iter().map(|name| git.join(name)).collect(),
+        };
+        let policy = Policy {
+            read: rules(&["key"]),
+            write: rules(&["config", "key"]),
+            network: Network::Host {
+                local_bind: false,
+                unix_sockets: false,
+            },
+            services: Vec::new(),
+            write_temp: false,
+        };
+        let policy = ResolvedPolicy::resolve(&policy, &tmp.path().join("state")).unwrap();
+        let name = |path: &Path| path.to_str().unwrap().to_string();
+
+        let before = Paths::of(&policy).unwrap();
+        assert_eq!(before.readable, [""; 0]);
+        assert_eq!(before.denied, [name(&git)]);
+
+        std::fs::create_dir(&git).unwrap();
+        for file in ["config", "key"] {
+            std::fs::write(git.join(file), "").unwrap();
+        }
+        let after = Paths::of(&policy).unwrap();
+        assert_eq!(after.writable, [name(&repo)]);
+        assert_eq!(after.readable, [name(&git.join("config"))]);
+        assert_eq!(after.denied, [name(&git.join("key"))]);
+        assert_eq!(after.held, [repo, git]);
+    }
 }

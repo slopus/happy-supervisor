@@ -700,6 +700,44 @@ fn twenty_commands_at_once() {
     }
 }
 
+/// A file denied for reading stays denied when another program makes it, and the directory it is
+/// in, while the command runs.
+#[test]
+fn a_denied_file_made_while_the_command_runs_cannot_be_read() {
+    if !container() {
+        return;
+    }
+    let tree = Tree::new();
+    let data = tree.path("data");
+    let policy = grants(&[&data], &[]).read_deny(&tree.path("data/later/key.txt"));
+    let script =
+        r"for /l %i in (0,0,1) do @if exist go (type seen.txt & type later\key.txt & exit)";
+    let mut started = start(
+        &policy,
+        &tree.path("state"),
+        &data,
+        &cmd(script.to_string()),
+    );
+    let mut status = Vec::new();
+    // It ends once the command has started.
+    started.status.read_to_end(&mut status).unwrap();
+    assert_eq!(helper::parse_exec_status(&status), Ok(()));
+    assert!(
+        !tree.path("data/later").exists(),
+        "nothing is made in its place"
+    );
+    std::fs::create_dir(tree.path("data/later")).unwrap();
+    std::fs::write(tree.path("data/later/key.txt"), "key\n").unwrap();
+    std::fs::write(tree.path("data/seen.txt"), "seen\n").unwrap();
+    std::fs::write(tree.path("data/go"), "").unwrap();
+    let output = started.child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "seen\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "Access is denied."
+    );
+}
+
 /// Agents' workspaces as Happy Cloud lays them out and states them: below a denied folder, with
 /// reads allowed by default, also when the person's whole folder is allowed around the denied
 /// one. PowerShell works in its own, and neither reads the other's.

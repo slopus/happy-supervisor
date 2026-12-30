@@ -44,9 +44,8 @@ the service error and run the installer without a token to retry the start.
 
 A system install runs the supervisor as root and every command, file operation and watch as a
 separate, unprivileged workload user (policy.md, Workload user). A supervisor without
-`--workload-user` runs its work as itself: as root, when it runs as root. A control plane may
-refuse that, as happy-cluster does for a shared computer; on a private one it is its owner's
-choice.
+`--workload-user` runs its work as itself: as root, when it runs as root. Whoever sets
+the computer up decides.
 
 1. Install the binary and bubblewrap 0.8 or later:
 

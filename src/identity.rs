@@ -32,8 +32,8 @@ impl Identity {
 
     /// The supervisor's own user, and the workload user named, if any. The node refuses to
     /// start when that user does not exist, is root, or cannot be switched to because the
-    /// supervisor is not root. A root supervisor that names none runs its work as root: the
-    /// control plane decides whether it takes such a node (SECURITY.md).
+    /// supervisor is not root. A root supervisor that names none runs its work as root
+    /// (SECURITY.md).
     pub fn resolve(workload_user: Option<&str>) -> Result<Identity> {
         let (supervisor_user, root) = current();
         let workload = match workload_user {

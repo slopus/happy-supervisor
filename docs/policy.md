@@ -377,8 +377,8 @@ it may read, write and run as that user, beneath any policy. NodeInfo `identity`
 (node-info.md), so a control plane can refuse to share a node whose work would run as root.
 
 * The node refuses to start if the user does not exist, is root (uid 0), or the supervisor is
-  not root. On Linux it also refuses to start as root without a workload user, so raw and
-  sandboxed work there never runs as root (install.md); only system access does (below). A Linux supervisor that is not root runs work as itself.
+  not root. A supervisor without a workload user runs its work as itself, so one running as root
+  without a workload user runs raw and sandboxed work as root.
 * On macOS, where the supervisor is a daemon in launchd's System domain, a command moves to that
   user's own domain (`user/<uid>`, the Background session, which needs no login) before it runs:
   the node starts it through `<exe> __sandbox user-domain`, which sets its bootstrap port to that

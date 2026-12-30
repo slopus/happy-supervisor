@@ -1,5 +1,5 @@
-//! On Linux a supervisor running as root refuses to start without `--workload-user`
-//! (SECURITY.md; install.md).
+//! What a Linux supervisor running as root reports of who its work runs as, with and without
+//! `--workload-user` (SECURITY.md; node-info.md).
 #![cfg(target_os = "linux")]
 
 use std::process::{Command, Output};
@@ -24,20 +24,19 @@ fn as_root(state: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn a_root_supervisor_without_a_workload_user_refuses_to_start() {
+fn a_root_supervisor_without_a_workload_user_says_its_work_is_roots() {
     let state = tempfile::tempdir().unwrap();
-    for args in [&["info"][..], &["run"]] {
-        let output = as_root(state.path(), args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert_eq!(output.stdout, b"");
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap(),
-            "happy-supervisor: on Linux a supervisor running as root needs --workload-user, the \
-             unprivileged user its commands and file operations run as: see docs/install.md \
-             (https://github.com/slopus/happy-supervisor/blob/main/docs/install.md)\n",
-            "{args:?}"
-        );
-    }
+    let output = as_root(state.path(), &["info"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        info["identity"],
+        serde_json::json!({ "supervisorUser": "root", "workloadUser": null, "root": true })
+    );
 }
 
 #[test]

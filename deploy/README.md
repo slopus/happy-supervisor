@@ -288,10 +288,24 @@ triggers and `release.yml` do.
   stays compressed in the same DEFLATE stream, so commands and process output keep their shared
   context. A control plane needs no change: a receiver inflates only what has RSV1 set (api.md,
   Compression).
-* **Unreleased.** On Windows, sandboxed commands run in Windows 11's process container instead of
+* **0.2.23.** On Windows, sandboxed commands run in Windows 11's process container instead of
   local accounts with NTFS permissions and firewall filters: nothing to install, no administrator,
   and `write.default: "deny"` no longer breaks TLS in PowerShell and .NET. It needs Windows 11 24H2
   or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could
-  sandbox, now report the sandbox as unavailable. `localhost` is open both ways to a sandboxed
+  sandbox, now report the sandbox as unavailable, decided by the version alone and decided again
+  at each start. `localhost` is open both ways to a sandboxed
   command (docs/policy.md, Windows, lists every gap). `install-sandbox` is gone, and the accounts,
-  groups and filters it created stay as they are, unused.
+  groups and filters it created stay as they are, unused. Windows needs no Visual C++
+  Redistributable, opens no console window for a command whatever started the supervisor, and a
+  stop or a timeout now reaches what a command left running. `defaultEnv` carries what Windows
+  programs expect (`PATHEXT`, `PSModulePath`, `ComSpec`, `SystemDrive`, `windir`, `ProgramData`,
+  `ProgramFiles`, `ProgramFiles(x86)`, `APPDATA`, `LOCALAPPDATA`), and a `read.default: "deny"`
+  policy allows `C:\Program Files\WindowsPowerShell`, without which PowerShell 5.1 reports its own
+  commands as missing. On macOS a policy may grant `services: ["simulators"]`, opening
+  CoreSimulator for `xcrun simctl` alone, not `xcodebuild test`; it is an escape from the sandbox,
+  to be granted only where the command could as well run raw, and NodeInfo `sandbox.services`
+  lists what a node accepts (docs/policy.md, Services). On a personal link a connect token now
+  authorizes no work: the host app approves it over its own control channel, for the link or for
+  one task, and the supervisor keeps live approvals across a restart and kills that link's
+  commands, watches and streams when one expires, is denied or is revoked (docs/personal.md,
+  Approval; api.md, `personal.access`). Earlier nodes answer that command `unknown_kind`.

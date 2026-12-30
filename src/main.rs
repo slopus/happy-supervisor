@@ -45,8 +45,8 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Run every command, file operation and watch as this user (Unix, supervisor running
-        /// as root). Overrides `private/workload-user` in the state directory. Without one,
-        /// a supervisor running as root runs its work as root.
+        /// as root). Overrides `private/workload-user` in the state directory. Required on Linux
+        /// when the supervisor runs as root.
         #[arg(long)]
         workload_user: Option<String>,
     },

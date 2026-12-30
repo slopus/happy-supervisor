@@ -374,7 +374,7 @@ with `--workload-user <name>`, or the name on the first line of `private/workloa
 state directory, which an installer writes. Every command, raw or sandboxed, and every file
 operation then runs with that user's uid, gid and supplementary groups, so the OS checks what
 it may read, write and run as that user, beneath any policy. NodeInfo `identity` reports it
-(node-info.md), so a control plane knows whether a node's work runs as root.
+(node-info.md), so a control plane can refuse to share a node whose work would run as root.
 
 * The node refuses to start if the user does not exist, is root (uid 0), or the supervisor is
   not root. A supervisor without a workload user runs its work as itself, so one running as root

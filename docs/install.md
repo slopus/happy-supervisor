@@ -42,10 +42,11 @@ the service error and run the installer without a token to retry the start.
 
 ## Linux
 
-On Linux the supervisor's work never runs as root (SECURITY.md). The supervisor runs as root and
-runs every command, file operation and watch as a separate, unprivileged workload user (policy.md,
-Workload user). A supervisor running as root refuses to start without `--workload-user`. One
-that is not root runs its work as itself, which is already a separate user.
+A system install runs the supervisor as root and every command, file operation and watch as a
+separate, unprivileged workload user (policy.md, Workload user). A supervisor without
+`--workload-user` runs its work as itself: as root, when it runs as root. A control plane may
+refuse that, as happy-cluster does for a shared computer; on a private one it is its owner's
+choice.
 
 1. Install the binary and bubblewrap 0.8 or later:
 

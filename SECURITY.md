@@ -48,8 +48,9 @@ and how to install the node is in [docs/install.md](docs/install.md).
    Unix, a Job Object on Windows. This applies to raw commands too.
 9. A supervisor with a workload user never runs raw or sandboxed work as itself. It refuses to
    start if that user is missing or is root, and it refuses an operation it cannot yet run as
-   that user. On Linux, a root supervisor requires a workload user, so only system access ever
-   runs as root there.
+   that user. A root supervisor without one runs its work as root, which NodeInfo `identity`
+   reports: the control plane takes such a node only for its owner's own work, never a shared
+   one. The installers always set a workload user for a system install.
 
 ## The policy
 

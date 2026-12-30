@@ -29,8 +29,8 @@ and the endpoint to connect to. `run` connects and serves the control plane unti
 credential is revoked (exit code 3). `serve` listens instead of dialing, for tests and local
 programs that drive the node with `happy_supervisor::Controller`. With `--workload-user`, a
 supervisor running as root runs every command, file operation and watch as that user
-([docs/policy.md](docs/policy.md), Workload user). On Linux a supervisor running as root
-refuses to start without one; [docs/install.md](docs/install.md) sets it up. `info` prints this
+([docs/policy.md](docs/policy.md), Workload user); without it,
+as itself. [docs/install.md](docs/install.md) sets one up. `info` prints this
 machine's NodeInfo as JSON. `system enable` lets the control plane run chosen commands as the
 account that installs software, `happy-system` on Linux ([docs/policy.md](docs/policy.md), System access). On Windows
 the sandbox needs Windows 11 24H2 or later with the October 2026 update, and nothing to install.

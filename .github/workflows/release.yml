@@ -66,7 +66,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64, arch: x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64, arch: aarch64 }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64, arch: aarch64 }
+          - { os: namespace-profile-desktop-mac, target: aarch64-apple-darwin, name: macos-aarch64, arch: aarch64 }
           - { os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x86_64, arch: x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64, arch: x86_64, exe: .exe }
     runs-on: ${{ matrix.os }}
@@ -94,7 +94,7 @@ jobs:
           mkdir "$RUNNER_TEMP/zig"
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild@0.24.1
+          cargo install --locked cargo-zigbuild@0.25.1
       - name: Build
         shell: bash
         env:

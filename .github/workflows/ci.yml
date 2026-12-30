@@ -12,11 +12,19 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+        include:
+          - { name: ubuntu-latest, os: ubuntu-latest }
+          - { name: ubuntu-24.04-arm, os: ubuntu-24.04-arm }
+          # Apple silicon runs on Namespace: GitHub's hosted arm64 pool left the job unacquired
+          # for its whole 15 minutes when a release queued two of them at once.
+          - { name: macos-aarch64, os: namespace-profile-desktop-mac }
+          # x86_64 stays on GitHub's Intel runner, so the binary is built and started natively.
+          - { name: macos-15-intel, os: macos-15-intel }
+          - { name: windows-latest, os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

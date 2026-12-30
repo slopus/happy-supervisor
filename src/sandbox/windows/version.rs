@@ -1,9 +1,7 @@
-//! Why this Windows has no container that can enforce a policy, in words for the computer's owner
-//! (policy.md, Windows). Only the container's own answer decides whether there is a sandbox. When
-//! there is none, the version decides whether there should be one, and what the owner is told.
+//! Whether this Windows is too old to have the sandbox, in words for the computer's owner
+//! (policy.md, Windows).
 
 use crate::node_info::windows::{CURRENT_VERSION, registry};
-use crate::protocol::SandboxStatus;
 
 const NOT_ELEVEN: &str = "The sandbox needs Windows 11.";
 /// Its first sentence is fixed, and no other reason starts with it: control planes read it
@@ -19,30 +17,16 @@ const FIRST: [(u32, u32); 4] = [
     (28000, 3086), // 26H1, for new ARM computers
 ];
 
-fn not_offered(detail: &str) -> String {
-    format!("Windows does not offer the sandbox on this computer ({detail}).")
-}
-
-/// The status when Windows says it lacks the container, or part of it, and what to tell the
-/// owner. It is unsupported only on a version known to be too old. `detail` is what Windows said.
-pub(super) fn without_container(detail: &str) -> SandboxStatus {
+/// What to tell the owner of a Windows too old to have the sandbox. `None` on every other one, and
+/// where the version cannot be read.
+pub(super) fn too_old() -> Option<&'static str> {
     let kind = registry::string(CURRENT_VERSION, "InstallationType");
-    let build = registry::string(CURRENT_VERSION, "CurrentBuildNumber");
-    let explained = build.and_then(|build| {
-        let update = registry::dword(CURRENT_VERSION, "UBR")?;
-        too_old(kind.as_deref(), build.parse().ok()?, update)
-    });
-    match explained {
-        Some(text) => SandboxStatus::Unsupported {
-            reason: text.to_string(),
-        },
-        None => SandboxStatus::Unavailable {
-            reason: not_offered(detail),
-        },
-    }
+    let build = registry::string(CURRENT_VERSION, "CurrentBuildNumber")?;
+    let update = registry::dword(CURRENT_VERSION, "UBR")?;
+    judge(kind.as_deref(), build.parse().ok()?, update)
 }
 
-fn too_old(kind: Option<&str>, build: u32, update: u32) -> Option<&'static str> {
+fn judge(kind: Option<&str>, build: u32, update: u32) -> Option<&'static str> {
     const WINDOWS_11: u32 = 22000;
     if build < WINDOWS_11 || kind.is_some_and(|kind| kind != "Client") {
         return Some(NOT_ELEVEN);
@@ -56,14 +40,13 @@ fn too_old(kind: Option<&str>, build: u32, update: u32) -> Option<&'static str> 
 
 #[cfg(test)]
 mod tests {
-    use super::{NOT_ELEVEN, TOO_OLD, not_offered, too_old};
+    use super::{NOT_ELEVEN, TOO_OLD, judge};
 
     #[test]
     fn only_an_old_windows_starts_with_the_sentence_control_planes_read() {
         const FIXED: &str = "Update Windows to turn on the sandbox.";
         assert!(TOO_OLD.starts_with(FIXED));
         assert!(!NOT_ELEVEN.starts_with(FIXED));
-        assert!(!not_offered("PSEC is not enabled").starts_with(FIXED));
     }
 
     #[test]
@@ -83,11 +66,11 @@ mod tests {
             ("Client", 29000, 1, None),
         ] {
             assert_eq!(
-                too_old(Some(kind), build, update),
+                judge(Some(kind), build, update),
                 expected,
                 "{kind} {build}.{update}"
             );
         }
-        assert_eq!(too_old(None, 26200, 10251), None);
+        assert_eq!(judge(None, 26200, 10251), None);
     }
 }

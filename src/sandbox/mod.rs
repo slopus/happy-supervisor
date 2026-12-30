@@ -4,7 +4,7 @@
 //! Each backend exports:
 //!
 //! * `probe() -> SandboxInfo`: what this node can enforce, decided by running a sandboxed
-//!   `true` (node-info.md). Called once at startup.
+//!   `true`, or on Windows by its version (node-info.md). Called once at startup.
 //! * `prepare(&Plan, &Job) -> Result<Prepared>`: the command whose stdin receives
 //!   [`encode_job`](crate::helper::encode_job), with what must live until the operation ends.
 //!   The caller adds stdio, the process group, and for exec jobs the status pipe.

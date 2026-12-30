@@ -20,10 +20,9 @@ use std::process::Command;
 
 use windows_sys::Win32::Foundation::HANDLE;
 
-use crate::error::{ErrorKind, Result};
-use crate::fs::FsRequest;
+use crate::error::Result;
 use crate::helper::{EXIT_BAD_JOB, EXIT_EXEC_FAILED, HELPER_ARG, Job, JobOp, STATUS_MAGIC};
-use crate::protocol::{AbsPath, FsReadParams, Mechanism, SandboxInfo, SandboxStatus};
+use crate::protocol::{Mechanism, SandboxInfo, SandboxStatus};
 use crate::wire::to_cbor;
 
 use self::paths::Paths;
@@ -49,73 +48,22 @@ const GAPS: &[&str] = &[
     "TEMP, TMP and LOCALAPPDATA are Windows' own folder for the command, whatever its environment says",
 ];
 
-/// How long the probe's container may take, normally 0.1 s. The node connects only after it, and
-/// boot gives a new version 120 s to connect.
-const CHECK_TIMEOUT_MS: u32 = 30_000;
-
-/// How often the probe tries to start one: Windows has refused a container and started the next.
-const CHECK_TRIES: usize = 3;
-
+/// Whether this Windows has the sandbox, by its version alone. Nothing is tried: where it should
+/// work and does not, each sandboxed command fails with the reason and never starts.
 pub fn probe() -> SandboxInfo {
-    let status = match container::supported() {
-        Err(detail) => version::without_container(&detail),
-        Ok(()) => match check() {
-            Ok(()) => SandboxStatus::Available,
-            Err(reason) => SandboxStatus::Unavailable { reason },
-        },
-    };
-    let gaps = match status {
-        SandboxStatus::Available => GAPS.iter().map(|gap| gap.to_string()).collect(),
-        _ => Vec::new(),
+    let (status, gaps) = match version::too_old() {
+        None => (SandboxStatus::Available, GAPS),
+        Some(reason) => {
+            let reason = reason.to_string();
+            (SandboxStatus::Unavailable { reason }, &[][..])
+        }
     };
     SandboxInfo {
         mechanism: Mechanism::Windows,
         status,
         baseline_read: super::baseline_read(),
-        gaps,
+        gaps: gaps.iter().map(|gap| gap.to_string()).collect(),
         services: Vec::new(),
-    }
-}
-
-/// Whether a Windows that says it has the container enforces a policy: one real file operation in
-/// one must be refused the one file it is denied, which every app may read otherwise. Only the
-/// helper's own code can report that refusal, so it also shows that the helper runs there and
-/// answers. A container that does not start is tried again; one that reads the file is not.
-fn check() -> std::result::Result<(), String> {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let denied = format!(r"{root}\System32\cmd.exe");
-    let request = FsRequest::Read(FsReadParams {
-        path: AbsPath::try_from(denied.as_str()).map_err(|err| err.to_string())?,
-        offset: 0,
-        length: Some(1),
-        beneath: None,
-        file: None,
-    });
-    let paths = Paths {
-        denied: vec![denied],
-        ..Default::default()
-    };
-    let exe = crate::helper::exe().map_err(|err| err.to_string())?;
-    let mut tries = 1;
-    loop {
-        match container::perform(paths.clone(), &exe, &request, Some(CHECK_TIMEOUT_MS)) {
-            Err(err) if err.kind == ErrorKind::PermissionDenied => return Ok(()),
-            Err(_) if tries < CHECK_TRIES => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "The sandbox did not start on this computer: {err}."
-                ));
-            }
-            Ok(_) => {
-                return Err(
-                    "The sandbox is off: Windows let a command in it read a file it was denied."
-                        .to_string(),
-                );
-            }
-        }
     }
 }
 
@@ -155,7 +103,7 @@ pub fn helper_main() -> ! {
         }
         JobOp::Fs(request) => crate::helper::reply_fs(paths.and_then(|paths| {
             let exe = std::env::current_exe()?;
-            container::perform(paths, &exe, &request, None)
+            container::perform(paths, &exe, &request)
         })),
     }
 }

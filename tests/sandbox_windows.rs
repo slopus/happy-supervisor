@@ -193,7 +193,7 @@ fn container() -> bool {
     use_built_helper();
     match sandbox::probe().status {
         SandboxStatus::Available => true,
-        SandboxStatus::Unavailable { reason } | SandboxStatus::Unsupported { reason } => {
+        SandboxStatus::Unavailable { reason } => {
             assert!(
                 std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
                 "{reason}"
@@ -385,8 +385,7 @@ fn the_probe_says_whether_this_windows_can_enforce_a_policy() {
     assert_eq!(info.mechanism, Mechanism::Windows);
     match info.status {
         SandboxStatus::Available => assert_eq!(info.gaps.len(), 10),
-        SandboxStatus::Unavailable { reason } => panic!("{reason}"),
-        SandboxStatus::Unsupported { reason } => {
+        SandboxStatus::Unavailable { reason } => {
             assert!(
                 std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
                 "{reason}"

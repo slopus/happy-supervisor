@@ -23,32 +23,6 @@ use crate::helper::{HELPER_ARG, UNCONFINED_FS_ARG};
 use crate::policy::{Network, ResolvedPolicy, resolve_path};
 use crate::protocol::{AbsPath, Argv};
 
-/// Whether this Windows has the container, with everything [`Paths`] and [`network`] ask of it;
-/// else what it says about that.
-pub(super) fn supported() -> std::result::Result<(), String> {
-    let probe = v1::probe(None).map_err(|err| err.message)?;
-    if let Some(err) = probe.error {
-        return Err(err.to_string());
-    }
-    let facts = probe.probes;
-    for (has, what) in [
-        (facts.base_container_supports_deny_paths, "denied paths"),
-        (
-            facts.base_container_supports_enumerate_paths,
-            "listed paths",
-        ),
-        (
-            facts.base_container_supports_ingress_host_loopback_allow,
-            "localhost",
-        ),
-    ] {
-        if !has {
-            return Err(format!("its process container does not support {what}"));
-        }
-    }
-    Ok(())
-}
-
 /// A command in its container. Dropping it ends the command and everything it started.
 pub(super) struct Command {
     process: MxcProcess,
@@ -123,20 +97,13 @@ pub(super) fn start(
     })
 }
 
-/// Performs one file operation: `<exe> __sandbox fs` in a container without a network. Windows
-/// ends it after `timeout_ms`.
-pub(super) fn perform(
-    paths: Paths,
-    exe: &Path,
-    request: &FsRequest,
-    timeout_ms: Option<u32>,
-) -> Result<FsResponse> {
+/// Performs one file operation: `<exe> __sandbox fs` in a container without a network.
+pub(super) fn perform(paths: Paths, exe: &Path, request: &FsRequest) -> Result<FsResponse> {
     let failed = |why: String| Error::sandbox_unavailable(format!("the sandbox failed: {why}"));
     let _held = paths.hold()?;
     let args = [HELPER_ARG, UNCONFINED_FS_ARG].map(str::to_string);
     let line = command_line::of(&exe.to_string_lossy(), &args)?;
-    let mut container = self::request(paths, line, BTreeMap::new(), NetworkPolicy::default());
-    container.timeout_ms = timeout_ms;
+    let container = self::request(paths, line, BTreeMap::new(), NetworkPolicy::default());
     let mut process =
         v1::spawn(container, Default::default()).map_err(|err| failed(err.to_string()))?;
     let mut stdin = process.take_stdin().expect("stdin is piped");
@@ -146,9 +113,6 @@ pub(super) fn perform(
     let output = process
         .wait_with_output()
         .map_err(|err| failed(err.to_string()))?;
-    if matches!(output.outcome, WaitResult::TimedOut) {
-        return Err(failed("it did not finish in time".to_string()));
-    }
     if output.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(failed(format!("{:?} {}", output.outcome, stderr.trim())));
@@ -260,28 +224,6 @@ fn os_error(message: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn an_operation_over_its_time_fails() {
-        if supported().is_err() {
-            return;
-        }
-        // Stands in for a helper that hangs: PowerShell takes far longer than this to start.
-        let root = std::env::var("SystemRoot").unwrap();
-        let slow = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
-        let request = FsRequest::Read(crate::protocol::FsReadParams {
-            path: AbsPath::try_from(root.as_str()).unwrap(),
-            offset: 0,
-            length: None,
-            beneath: None,
-            file: None,
-        });
-        let err = perform(Paths::default(), Path::new(&slow), &request, Some(1)).unwrap_err();
-        assert_eq!(err.kind, crate::error::ErrorKind::SandboxUnavailable);
-        assert_eq!(err.message, "the sandbox failed: it did not finish in time");
-    }
-
     #[test]
     fn the_windows_error_is_read_from_the_sdks_words() {
         let message = "CreateProcessW failed with error code 2 (0x00000002). (CreateProcessW(PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT) failed: WIN32_ERROR(2))";

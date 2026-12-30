@@ -131,7 +131,7 @@ async fn a_command_opens_no_window() {
     set_exe(env!("CARGO_BIN_EXE_happy-supervisor").into());
     match happy_supervisor::sandbox::probe().status {
         SandboxStatus::Available => accesses.push(("sandboxed", reads_everything())),
-        SandboxStatus::Unavailable { reason } | SandboxStatus::Unsupported { reason } => {
+        SandboxStatus::Unavailable { reason } => {
             assert!(
                 std::env::var_os("HAPPY_TEST_CONTAINER").is_none(),
                 "{reason}"

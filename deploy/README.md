@@ -288,7 +288,7 @@ triggers and `release.yml` do.
   stays compressed in the same DEFLATE stream, so commands and process output keep their shared
   context. A control plane needs no change: a receiver inflates only what has RSV1 set (api.md,
   Compression).
-* **0.2.23.** On Windows, sandboxed commands run in Windows 11's process container instead of
+* **0.2.24.** On Windows, sandboxed commands run in Windows 11's process container instead of
   local accounts with NTFS permissions and firewall filters: nothing to install, no administrator,
   and `write.default: "deny"` no longer breaks TLS in PowerShell and .NET. It needs Windows 11 24H2
   or later with the October 2026 update; older Windows and Windows Server, where 0.2.22 could

@@ -748,7 +748,7 @@ travel as text, like `net.bindDenied`.
 Params `{ "nodeToken": "nt_…", "endpoint": "wss://edge-5.control.example.com/nodes/connect" }`.
 Both fields are optional, and at least one is required. The node stores them durably in
 `credentials.json`, then replies `{}`. Later connections use them, and the current connection
-stays open. A stored update is never lost. If the reply is lost, the session's resend delivers
+stays open. Updates are stored in the order they arrive, one at a time. A stored update is never lost. If the reply is lost, the session's resend delivers
 it, or the control plane should accept both the old and new token until the node next
 connects with the new one.
 

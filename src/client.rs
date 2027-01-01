@@ -314,8 +314,9 @@ type Received = (MsgId, String, Value, Option<Grants>);
 
 /// Runs every received message through `dispatch` and queues the replies. Each handler is a
 /// task of its own, so handlers run in parallel and replies may come back in any order (api.md,
-/// Commands and replies), except that the messages of one process, watch or stream are handled
-/// one at a time, in delivery order (api.md, Lanes).
+/// Commands and replies), except that the messages of one process, watch or stream, and every
+/// `node.update`, are handled one at a time, in delivery order (api.md, Lanes and
+/// `node.update`).
 async fn serve(node: Arc<Node>, outbox: Outbox, mut messages: mpsc::UnboundedReceiver<Received>) {
     let mut running: FuturesUnordered<Handler> = FuturesUnordered::new();
     // Entities with a handler running, and their messages waiting behind it.
@@ -340,6 +341,9 @@ async fn serve(node: Arc<Node>, outbox: Outbox, mut messages: mpsc::UnboundedRec
                 let Some(message) = message else { return };
                 let lane = match lane_of(&message.1, &message.2) {
                     lane @ (Lane::Exec(_) | Lane::Watch(_) | Lane::Stream(_)) => lane,
+                    // Each reads the stored credentials and replaces them, so the one sent last
+                    // has to be stored last.
+                    Lane::Control if message.1 == "node.update" => Lane::Control,
                     Lane::Control | Lane::Own => {
                         running.push(start(None, message));
                         continue;
@@ -827,5 +831,63 @@ mod tests {
                 "{d:?}"
             );
         }
+    }
+
+    /// Two `node.update`s that arrive together are stored in the order they were sent: the
+    /// control plane may accept only the last token once it is acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn updates_are_stored_in_the_order_they_arrive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDir::open(Some(tmp.path().to_path_buf())).unwrap();
+        let credentials = crate::state::Credentials {
+            endpoint: "wss://control.example.com/connect".to_string(),
+            node_id: "n_1".to_string(),
+            node_token: "nt_0".to_string(),
+            name: "box".to_string(),
+        };
+        state.store_credentials(&credentials).unwrap();
+        let identity = NodeIdentity {
+            node_id: "n_1".to_string(),
+            installation_id: state.installation_id().unwrap(),
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let (_session, outbox) = Session::new(Role::Node(identity), clock);
+        let node = Arc::new(Node::open(state.clone(), outbox.clone()).unwrap());
+        let (messages, received) = mpsc::unbounded_channel();
+        let handlers = tokio::spawn(serve(node, outbox, received));
+        for round in 0..20 {
+            for token in ["first", "last"] {
+                let update = serde_json::json!({ "nodeToken": format!("{token}-{round}") });
+                let id = MsgId(uuid::Uuid::now_v7());
+                let message = (
+                    id,
+                    "node.update".to_owned(),
+                    crate::wire::to_value(&update),
+                    None,
+                );
+                messages.send(message).unwrap();
+            }
+            // Until both are stored: nothing is being written, for a while.
+            let mut calm = 0;
+            let held = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let held = state.credentials().unwrap().unwrap().node_token;
+                    let writing = std::fs::read_dir(state.private_dir())
+                        .unwrap()
+                        .filter_map(std::result::Result::ok)
+                        .any(|file| file.file_name().to_string_lossy().starts_with(".tmp-"));
+                    let stored = held.ends_with(&format!("-{round}"));
+                    calm = if stored && !writing { calm + 1 } else { 0 };
+                    if calm == 5 {
+                        return held;
+                    }
+                }
+            })
+            .await
+            .expect("both are stored");
+            assert_eq!(held, format!("last-{round}"));
+        }
+        handlers.abort();
     }
 }

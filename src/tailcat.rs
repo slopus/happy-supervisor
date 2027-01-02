@@ -28,8 +28,8 @@ pub const SCHEME: &str = "tailcat";
 /// The `Host` header of requests over Tailcat, whose address must not be repeated in them.
 pub const HOST: &str = "server.tailcat";
 
-/// With the `testing` feature, the program to run in place of the embedded Tailcat.
-#[cfg(feature = "testing")]
+/// With the `tailcat-testing` feature, the program to run in place of the embedded Tailcat.
+#[cfg(feature = "tailcat-testing")]
 pub const PROGRAM_ENV: &str = "HAPPY_SUPERVISOR_TAILCAT";
 
 /// How long Tailcat may take to say where its SOCKS proxy listens.
@@ -149,7 +149,7 @@ pub async fn connect(url: &Url, dir: &Path) -> Result<Stream, String> {
 
 /// The Tailcat to run: the embedded one, unpacked into `dir` unless an intact copy is there.
 fn program(dir: &Path) -> Result<PathBuf, String> {
-    #[cfg(feature = "testing")]
+    #[cfg(feature = "tailcat-testing")]
     if let Some(program) = std::env::var_os(PROGRAM_ENV) {
         return Ok(program.into());
     }

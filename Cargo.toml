@@ -78,7 +78,9 @@ node = [
     "dep:url",
     "dep:windows-sys",
 ]
-testing = ["node", "dep:axum", "yawc/axum"]
+testing = ["node", "tailcat-testing", "dep:axum", "yawc/axum"]
+# Tests may put a stand-in in Tailcat's place. Never in a release build.
+tailcat-testing = ["tailcat"]
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

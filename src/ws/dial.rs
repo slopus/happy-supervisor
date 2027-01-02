@@ -1,6 +1,7 @@
 //! The node's side of the upgrade: dialing the control plane (or a `serve` node, for
 //! [`Controller`](crate::Controller)) over `wss://`, `ws://` or `unix:`.
 
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
@@ -14,6 +15,8 @@ use tokio::net::TcpStream;
 use url::Url;
 use yawc::{HttpStream, Role, WebSocket};
 
+use crate::tailcat;
+
 use super::{DEFLATE_OFFER, SUBPROTOCOL, Socket, node_level, options};
 
 /// How a dial ended.
@@ -24,10 +27,15 @@ pub enum Dialed {
 }
 
 /// Opens the link WebSocket to `endpoint` with `token` as a bearer credential: `wss://`, or
-/// `ws://` for tests and local listeners, or `unix:PATH` for a local listener's socket (serve.md).
+/// `ws://` for tests and local listeners, `unix:PATH` for a local listener's socket (serve.md), or
+/// `tailcat://` through a Tailcat kept in `tailcat_dir` (api.md, Tailcat).
 /// `Err` describes a failure worth retrying.
-pub async fn dial(endpoint: &Url, token: &str) -> Result<Dialed, String> {
-    let (io, host_header, target) = connect(endpoint).await?;
+pub async fn dial(
+    endpoint: &Url,
+    token: &str,
+    tailcat_dir: Option<&Path>,
+) -> Result<Dialed, String> {
+    let (io, host_header, target) = connect(endpoint, tailcat_dir).await?;
     let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::now_v7().as_bytes());
     let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| "the token is not a valid header value".to_string())?;
@@ -100,7 +108,16 @@ pub async fn dial(endpoint: &Url, token: &str) -> Result<Dialed, String> {
 }
 
 /// The stream to `endpoint`, its `Host` header and the request target.
-async fn connect(endpoint: &Url) -> Result<(Box<dyn Io>, String, String), String> {
+pub(crate) async fn connect(
+    endpoint: &Url,
+    tailcat_dir: Option<&Path>,
+) -> Result<(Box<dyn Io>, String, String), String> {
+    if endpoint.scheme() == tailcat::SCHEME {
+        let dir = tailcat_dir.ok_or("tailcat:// is not supported here")?;
+        let stream = tailcat::connect(endpoint, dir).await?;
+        let target = endpoint[url::Position::BeforePath..].to_string();
+        return Ok((Box::new(stream), tailcat::HOST.to_string(), target));
+    }
     #[cfg(unix)]
     if endpoint.scheme() == "unix" {
         let unix = tokio::net::UnixStream::connect(endpoint.path())
@@ -152,7 +169,7 @@ pub fn accept(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(sha.finalize())
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
 
 /// TLS trusting the platform's store (api.md, Joining).

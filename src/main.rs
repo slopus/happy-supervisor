@@ -213,7 +213,8 @@ async fn run(command: Command) -> happy_supervisor::Result<ExitCode> {
             let credentials = enroll::join(&url, &token, name, &state).await?;
             println!(
                 "joined as {}, endpoint {}",
-                credentials.node_id, credentials.endpoint
+                credentials.node_id,
+                happy_supervisor::tailcat::shown(&credentials.endpoint)
             );
             Ok(ExitCode::SUCCESS)
         }

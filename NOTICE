@@ -8,3 +8,7 @@ Copyright 2025 OpenAI
 
 The derived files are under src/sandbox/macos/; each says at its top what it took and
 what it changed.
+
+The binary embeds Tailcat (https://github.com/tailscale/tailcat, built from
+https://github.com/slopus/tailcat), licensed under the BSD 3-Clause License
+(vendor/tailcat/LICENSE).

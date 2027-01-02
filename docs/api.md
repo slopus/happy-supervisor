@@ -56,11 +56,37 @@ The supervisor does not derive any path from it.
 
 Joining again replaces the stored credentials. The installation ID is kept.
 
-The join URL must be `https://`, and `endpoint` must be `wss://`. Plain `http://` and `ws://`
-are accepted only for a loopback host, for tests. Neither may carry user credentials. TLS uses
-the platform's trust store.
+The join URL must be `https://`, and `endpoint` must be `wss://`, or either may be a
+`tailcat://` URL (below). Plain `http://` and `ws://` are accepted only for a loopback host, for
+tests. None may carry user credentials. TLS uses the platform's trust store.
 
 The control plane can later change the token, the endpoint, or both, with `node.update` (below).
+
+### Tailcat
+
+```
+tailcat://<address>:<port>/<path>
+```
+
+A control plane without a public address, such as a Happy Agent on someone's computer, hands out
+`tailcat://` URLs instead. [Tailcat](https://github.com/slopus/tailcat) carries one TCP stream to
+the address's server over WireGuard, through NATs, or through a relay when no direct path works.
+The stream carries the same HTTP/1.1 join request and the same WebSocket as `https://` and
+`wss://` do, with `Host: server.tailcat`. Nothing above the stream differs: the same tokens,
+subprotocol, compression, resume and refusals.
+
+* The **address** is a Tailcat address as `tailcat genkey` prints it (`tc…`), case kept. The port is
+  required. The address proves the server and encrypts the stream, so there is no TLS.
+* An address lets its reader reach the server's socket, **never act as a node**: the join token and
+  the node token still decide that. It is still kept private: logs and errors show `[address]`,
+  and Tailcat gets it in a SOCKS5 request over loopback, never as an argument `ps` would show.
+  (`join --url` is an argument of this program, for as long as joining takes.)
+* The supervisor carries Tailcat inside its own binary, so a verified supervisor (boot.md) is a
+  verified Tailcat. It unpacks it once, owner-only, into `private/` and checks its SHA-256 before
+  each start. Builds have it for Linux and macOS on x86_64 and aarch64, and Windows on x86_64. Any
+  other build refuses `tailcat://` and still takes `https://`.
+* Each connection starts a Tailcat of its own with a new client key, and ends it. It is given none
+  of the supervisor's `HAPPY_*` variables. It ends with the supervisor too, even a killed one.
 
 ## Connection
 

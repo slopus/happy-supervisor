@@ -49,6 +49,8 @@ pub mod state;
 pub mod streams;
 #[cfg(all(feature = "node", target_os = "linux"))]
 pub mod system_account;
+#[cfg(feature = "tailcat")]
+pub mod tailcat;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(feature = "node")]

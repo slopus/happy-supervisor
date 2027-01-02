@@ -26,6 +26,10 @@ name = "e2e"
 required-features = ["testing"]
 
 [[test]]
+name = "e2e_tailcat"
+required-features = ["testing"]
+
+[[test]]
 name = "e2e_tunnels"
 required-features = ["testing"]
 
@@ -42,9 +46,13 @@ default = ["node"]
 # The control plane's side of the link (api.md, Control-plane library): protocol types, the
 # codec, link::Session, ws::upgrade and server::ControlPlaneLink. No node runtime.
 control-plane = []
+# Reaching a control plane over Tailcat (src/tailcat.rs), with this target's Tailcat embedded.
+# happy-tunnel uses it too.
+tailcat = ["tokio/net", "tokio/io-util", "tokio/process", "dep:flate2", "dep:ring", "dep:url"]
 # The supervisor itself.
 node = [
     "control-plane",
+    "tailcat",
     "tokio/full",
     "hyper/client",
     "hyper/server",
@@ -85,6 +93,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
 url = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
+ring = { version = "0.17", optional = true }
 notify = { version = "8", optional = true }
 sysinfo = { version = "0.37", optional = true }
 cuid2 = { version = "0.1", optional = true }

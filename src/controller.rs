@@ -137,7 +137,7 @@ async fn redial(link: Arc<ControlPlaneLink>, mut events: LinkEvents, url: Url, t
 }
 
 async fn dial(url: &Url, token: &str) -> Result<Socket> {
-    match crate::ws::dial(url, token).await {
+    match crate::ws::dial(url, token, None).await {
         Ok(Dialed::Open(socket)) => Ok(*socket),
         Ok(Dialed::Refused(status)) => Err(Error::new(
             ErrorKind::PermissionDenied,

@@ -504,11 +504,17 @@ impl Driver {
             }
         };
         let endpoint = crate::enroll::check_url(&endpoint, "wss", "ws")?;
-        let dial = tokio::time::timeout(DIAL_TIMEOUT, crate::ws::dial(&endpoint, &token));
+        // Where a Tailcat endpoint's program is kept: once for every link.
+        let tailcat_dir = self.state.hidden_dir();
+        let dial = tokio::time::timeout(
+            DIAL_TIMEOUT,
+            crate::ws::dial(&endpoint, &token, Some(&tailcat_dir)),
+        );
         let dialed = tokio::select! {
             dialed = dial => dialed,
             _ = self.stop.wait_for(|stopped| *stopped) => return Ok(Ended::Stopped),
         };
+        let endpoint = crate::tailcat::shown(endpoint.as_str());
         let retry = Ok(Ended::Retry { up: Duration::ZERO });
         let socket = match dialed {
             Err(_) => {

@@ -487,7 +487,7 @@ pub struct Credentials {
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &crate::tailcat::shown(&self.endpoint))
             .field("node_id", &self.node_id)
             .field("node_token", &"<redacted>")
             .field("name", &self.name)

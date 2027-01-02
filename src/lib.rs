@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod sandbox;
 #[cfg(feature = "node")]
 pub mod serve;
+#[cfg(feature = "control-plane")]
 pub mod server;
 #[cfg(feature = "node")]
 pub mod state;
@@ -58,6 +59,7 @@ pub mod tunnel;
 #[cfg(feature = "node")]
 pub mod watch;
 pub mod wire;
+#[cfg(feature = "control-plane")]
 pub mod ws;
 
 /// JSON literals for CBOR values, for this crate's tests and for tests of a control plane.

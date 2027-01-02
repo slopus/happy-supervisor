@@ -10,7 +10,7 @@ repository = "https://github.com/slopus/happy-supervisor"
 # happy-supervisor-boot (boot/, docs/boot.md): the service's entry point, which starts this binary.
 members = ["boot"]
 # yawc 0.5.0 with one patch (vendor/yawc/PATCHED.md), a crate of its own.
-exclude = ["vendor/yawc"]
+exclude = ["vendor/yawc", "wasm"]
 
 [lib]
 name = "happy_supervisor"

@@ -6,6 +6,9 @@ depends on for its side of the link (feature `control-plane` alone: `protocol`, 
 `ws`, `server`; api.md, Control-plane library). The in-process test control plane is `testing`,
 behind the `testing` feature.
 
+`wasm/` is a package of its own that wraps `link::Session` for JavaScript control planes (api.md,
+From JavaScript). It uses the library with neither feature: `protocol`, `wire`, `link`, `policy`.
+
 Targets: `x86_64`/`aarch64` × `linux` (gnu), `apple-darwin`, `pc-windows-msvc`.
 
 On an installed node the service runs `happy-supervisor-boot` (`boot/`, a package of its own;

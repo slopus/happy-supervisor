@@ -1317,3 +1317,12 @@ feature is the supervisor. Two pieces connect the link to a server:
 
 One `ControlPlaneLink` serves one node for as long as the control plane wants it, across
 connections and sessions. `Controller` (serve.md) is the same link over a WebSocket it dials.
+
+### From JavaScript
+
+`wasm/` builds the same `link::Session`, in the control-plane role, as WebAssembly for a control
+plane written in JavaScript, such as Happy Agent. `wasm/build.sh <folder>` writes the module, its
+loader and its types. The host keeps the WebSocket: it hands each binary message to `receive`,
+writes what `pollTransmit` returns (compressed only where `compress` says so), drains
+`pollIncoming`, and calls `tick` at `deadline`. It also answers the upgrade (Connection),
+authenticates it first, and sends the pings. No link rule is written a second time.
